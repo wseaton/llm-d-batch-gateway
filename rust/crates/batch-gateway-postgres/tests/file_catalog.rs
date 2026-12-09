@@ -25,7 +25,10 @@ use batch_gateway_core::{
     pagination::SortOrder,
 };
 use batch_gateway_postgres::{
-    files::{FileCatalogInitError, PostgresFileCatalog, QUOTA_LOCK_SQL, schema::files_table},
+    files::{
+        FileCatalogInitError, PostgresFileCatalog, QUOTA_LOCK_SQL,
+        schema::{files_table, usage_table},
+    },
     pool::{PostgresSettings, SslMode},
 };
 use common::{Postgres, completion, fid, new_file, owner, ready, system_file, test_store};
@@ -386,8 +389,14 @@ async fn reservation_is_capped_by_the_remaining_quota() {
         100,
         "another tenant has its own quota"
     );
-    pg.exec(&c, &format!("DELETE FROM {{f}} WHERE id = '{}'", fid(1)))
-        .await;
+    pg.exec(
+        &c,
+        &format!(
+            "DELETE FROM {{f}} WHERE id = '{}'; INSERT INTO {{f}}_usage VALUES ('t1', -30)",
+            fid(1)
+        ),
+    )
+    .await;
     assert_eq!(
         c.create_pending(&new_file(&fid(2), &a, 500)).await.unwrap(),
         70,
@@ -470,6 +479,52 @@ async fn complete_upload_transitions_settles_and_retries() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_upload_charges_against_the_bytes_it_replaces() {
+    let pg = Postgres::start().await;
+    let c = Arc::new(pg.catalog(LIMIT).await);
+    let a = owner("t1", "alice");
+    c.create_pending(&new_file(&fid(1), &a, 100)).await.unwrap();
+    let mut writer = pg.pool.begin().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "UPDATE {f} SET bytes = 60 WHERE id = '{id}'; INSERT INTO {u} VALUES ('t1', -40)",
+        f = c.table(),
+        u = usage_table(c.table()),
+        id = fid(1)
+    )))
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let completing = {
+        let (c, a) = (Arc::clone(&c), a.clone());
+        tokio::spawn(async move {
+            c.complete_upload(&a, &fid(1), &completion(50, FilePurpose::Batch))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&pg.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the completion must wait on the writer's row lock");
+    writer.commit().await.unwrap();
+    assert_eq!(completing.await.unwrap().unwrap().bytes, 50);
+    assert_eq!(pg.row(&c, &fid(1)).await.unwrap(), ("ready".to_owned(), 50));
+    assert_eq!(pg.usage(&c, "t1").await, 50);
+}
+
 #[tokio::test]
 async fn fail_upload_is_idempotent_and_never_demotes() {
     let pg = Postgres::start().await;
@@ -545,6 +600,266 @@ async fn concurrent_reservations_never_exceed_quota() {
     }
     assert_eq!((full, empty), (10, 20));
     assert_eq!(pg.usage(&c, "t1").await, 1_000);
+    pg.assert_within_quota(&c, LIMIT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reservations_and_completions_keep_the_ledger_exact() {
+    let pg = Postgres::start().await;
+    let c = Arc::new(pg.catalog(LIMIT).await);
+    let mut tasks = JoinSet::new();
+    for i in 0..30 {
+        let c = Arc::clone(&c);
+        tasks.spawn(async move {
+            let o = owner("t1", &format!("subject-{}", i % 5));
+            let reserved = c.create_pending(&new_file(&fid(i), &o, 100)).await?;
+            let actual = if i % 3 == 0 { reserved } else { reserved / 2 };
+            c.complete_upload(&o, &fid(i), &completion(actual, FilePurpose::Batch))
+                .await
+                .map(|_| ())
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap().unwrap();
+    }
+    let usage = pg.usage(&c, "t1").await;
+    assert!(usage <= 1_000, "{usage}");
+    pg.assert_within_quota(&c, LIMIT).await;
+    let more = u64::try_from(1_000 - usage).unwrap();
+    assert_eq!(
+        c.create_pending(&new_file(&fid(100), &owner("t1", "s"), 1_000))
+            .await
+            .unwrap(),
+        more,
+        "the next reservation sees every completion's release"
+    );
+    pg.assert_within_quota(&c, LIMIT).await;
+}
+
+/// Bytes of the tenant's rows reserved by uploads, which reservations keep
+/// within the limit whatever output files are charged.
+async fn reserved_rows(pg: &Postgres, c: &PostgresFileCatalog, tenant: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT coalesce(sum(bytes), 0)::bigint FROM {} \
+         WHERE tenant_id = $1 AND NOT charge_on_completion",
+        c.table()
+    )))
+    .bind(tenant)
+    .fetch_one(&pg.pool)
+    .await
+    .unwrap()
+}
+
+/// Claim and purge every due cleanup row; the number purged.
+async fn reap(c: &PostgresFileCatalog) -> usize {
+    c.fail_abandoned_uploads(100).await.unwrap();
+    let mut purged = 0;
+    for claim in c.claim_cleanup(LONG, 100).await.unwrap() {
+        purged += usize::from(c.complete_cleanup(&claim).await.unwrap());
+    }
+    purged
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn reservations_output_charges_and_purges_keep_the_ledger_exact() {
+    let pg = Arc::new(Postgres::start().await);
+    let c = Arc::new(pg.catalog(LIMIT).await);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = JoinSet::new();
+    for task in 0..8_u32 {
+        let c = Arc::clone(&c);
+        writers.spawn(async move {
+            let o = owner(if task < 6 { "t1" } else { "t2" }, &format!("s{task}"));
+            let mut grants = Vec::new();
+            for n in 0..12 {
+                let id = fid(task * 100 + n);
+                let reserved = c.create_pending(&new_file(&id, &o, 150)).await.unwrap();
+                grants.push(reserved);
+                if n % 4 == 3 {
+                    c.fail_upload(&o, &id).await.unwrap();
+                    continue;
+                }
+                let actual = if n % 2 == 0 { reserved } else { reserved / 3 };
+                c.complete_upload(&o, &id, &completion(actual, FilePurpose::Batch))
+                    .await
+                    .unwrap();
+                if n % 3 != 2 {
+                    c.mark_for_deletion(&o, &id).await.unwrap();
+                }
+            }
+            grants
+        });
+    }
+    for task in 0..3_u32 {
+        let c = Arc::clone(&c);
+        writers.spawn(async move {
+            let o = owner("t1", "worker");
+            for n in 0..10 {
+                let id = fid(10_000 + task * 100 + n);
+                c.create_pending(&system_file(&id, &o)).await.unwrap();
+                c.complete_upload(&o, &id, &completion(60, FilePurpose::BatchOutput))
+                    .await
+                    .unwrap();
+                if n % 2 == 0 {
+                    c.mark_for_deletion(&o, &id).await.unwrap();
+                }
+            }
+            Vec::new()
+        });
+    }
+    let reaper = {
+        let (c, done) = (Arc::clone(&c), Arc::clone(&done));
+        tokio::spawn(async move {
+            let mut purged = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                purged += reap(&c).await;
+                tokio::task::yield_now().await;
+            }
+            purged
+        })
+    };
+    let monitor = {
+        let (pg, c, done) = (Arc::clone(&pg), Arc::clone(&c), Arc::clone(&done));
+        tokio::spawn(async move {
+            let mut checks = 0_u32;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                for tenant in ["t1", "t2"] {
+                    let reserved = reserved_rows(&pg, &c, tenant).await;
+                    assert!(
+                        reserved <= i64::try_from(LIMIT).unwrap(),
+                        "{tenant}: {reserved}"
+                    );
+                }
+                checks += 1;
+            }
+            checks
+        })
+    };
+    let mut grants = Vec::new();
+    while let Some(result) = writers.join_next().await {
+        grants.extend(result.unwrap());
+    }
+    assert!(
+        grants.contains(&150),
+        "some reservations are granted in full"
+    );
+    assert!(grants.contains(&0), "some reservations meet the limit");
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        reaper.await.unwrap() > 0,
+        "the reaper purged while writers ran"
+    );
+    assert!(monitor.await.unwrap() > 0);
+    pg.assert_ledger_matches_rows(&c).await;
+    pg.exec(&c, "UPDATE {f} SET lease_until = 1").await;
+    while reap(&c).await > 0 {}
+    pg.assert_ledger_matches_rows(&c).await;
+    let kept: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} WHERE state <> 'ready'",
+        c.table()
+    )))
+    .fetch_one(&pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, 0, "only files never deleted remain");
+    for (n, tenant) in [(90_000, "t1"), (90_001, "t2")] {
+        let usage = pg.usage(&c, tenant).await;
+        assert!(reserved_rows(&pg, &c, tenant).await <= i64::try_from(LIMIT).unwrap());
+        assert_eq!(
+            c.create_pending(&new_file(&fid(n), &owner(tenant, "last"), LIMIT))
+                .await
+                .unwrap(),
+            u64::try_from((i64::try_from(LIMIT).unwrap() - usage).max(0)).unwrap(),
+            "{tenant}: the next reservation sees exactly what the rows hold"
+        );
+    }
+    pg.assert_ledger_matches_rows(&c).await;
+}
+
+#[tokio::test]
+async fn the_usage_ledger_is_folded_by_each_reservation() {
+    let pg = Postgres::start().await;
+    let c = pg.catalog(LIMIT * 100).await;
+    let a = owner("t1", "alice");
+    for i in 0..40 {
+        assert_eq!(
+            c.create_pending(&new_file(&fid(i), &a, 100)).await.unwrap(),
+            100
+        );
+        c.complete_upload(&a, &fid(i), &completion(10, FilePurpose::Batch))
+            .await
+            .unwrap();
+    }
+    let entries: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} WHERE tenant_id = 't1'",
+        usage_table(c.table())
+    )))
+    .fetch_one(&pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(entries, 2, "the folded entry and the last completion");
+    assert_eq!(pg.usage(&c, "t1").await, 400);
+    c.create_pending(&system_file(&fid(50), &a)).await.unwrap();
+    c.complete_upload(&a, &fid(50), &completion(7, FilePurpose::BatchOutput))
+        .await
+        .unwrap();
+    assert_eq!(pg.usage(&c, "t1").await, 407);
+}
+
+/// The per-tenant ledger rebuild documented for operators.
+fn documented_rebuild() -> &'static str {
+    let doc = include_str!("../../../docs/operations.md");
+    let section = doc.split("### Storage quota ledger").nth(1).unwrap();
+    let block = section.split("```sql\n").nth(1).unwrap();
+    block.split("```").next().unwrap()
+}
+
+#[tokio::test]
+async fn the_documented_ledger_rebuild_repairs_outside_writes() {
+    let pg = Postgres::start().await;
+    let c = pg.catalog(LIMIT).await;
+    let a = owner("t1", "alice");
+    ready(&c, &a, &fid(1), 100, FilePurpose::Batch).await;
+    ready(&c, &a, &fid(2), 200, FilePurpose::Batch).await;
+    ready(&c, &owner("t2", "bob"), &fid(3), 50, FilePurpose::Batch).await;
+    pg.exec(
+        &c,
+        &format!(
+            "UPDATE {{f}} SET bytes = 30 WHERE id = '{}'; DELETE FROM {{f}} WHERE id = '{}'",
+            fid(1),
+            fid(2)
+        ),
+    )
+    .await;
+    assert_eq!(
+        c.create_pending(&new_file(&fid(4), &a, LIMIT))
+            .await
+            .unwrap(),
+        LIMIT - 300,
+        "the ledger still holds what the gateway last wrote"
+    );
+    c.fail_upload(&a, &fid(4)).await.unwrap();
+    pg.exec(
+        &c,
+        "UPDATE {f} SET bytes = 0 WHERE id = (SELECT id FROM {f} WHERE state = 'failed')",
+    )
+    .await;
+    let rebuild = documented_rebuild()
+        .replace("batch_gateway_files", c.table().as_str())
+        .replace("TENANT", "t1");
+    sqlx::raw_sql(AssertSqlSafe(rebuild))
+        .execute(&pg.pool)
+        .await
+        .unwrap();
+    pg.assert_ledger_matches_rows(&c).await;
+    assert_eq!(pg.usage(&c, "t1").await, 30);
+    assert_eq!(pg.usage(&c, "t2").await, 50, "other tenants are untouched");
+    assert_eq!(
+        c.create_pending(&new_file(&fid(5), &a, LIMIT))
+            .await
+            .unwrap(),
+        LIMIT - 30
+    );
     pg.assert_within_quota(&c, LIMIT).await;
 }
 
@@ -943,6 +1258,61 @@ async fn closed_pool_fails_fast_as_unavailable() {
 }
 
 #[tokio::test]
+async fn a_dead_pooled_connection_is_replaced_before_use() {
+    let pg = Postgres::start().await;
+    let db = PostgresSettings {
+        ssl_mode: SslMode::Disable,
+        max_connections: 2,
+        ..PostgresSettings::new(Secret::new(pg.url.clone()))
+    }
+    .connect()
+    .await
+    .unwrap();
+    let table = files_table(&pg.table_name("files_dead")).unwrap();
+    let c = PostgresFileCatalog::new(db.clone(), table, LIMIT, &test_store())
+        .await
+        .unwrap();
+    let a = owner("t1", "alice");
+    let info = ready(&c, &a, &fid(1), 10, FilePurpose::Batch).await;
+    let kill = || async {
+        let killed: Vec<bool> = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+               AND backend_type = 'client backend'",
+        )
+        .fetch_all(&pg.pool)
+        .await
+        .unwrap();
+        assert!(!killed.is_empty() && killed.iter().all(|ok| *ok));
+    };
+    for round in 0..5 {
+        kill().await;
+        assert!(
+            c.claim_cleanup(LONG, 10).await.unwrap().is_empty(),
+            "round {round}: an unretried sweep gets a live connection"
+        );
+        kill().await;
+        assert_eq!(
+            c.get_ready(&a, &fid(1)).await.unwrap().unwrap().info,
+            info,
+            "round {round}"
+        );
+        kill().await;
+        assert_eq!(
+            c.list_ready(&a, &query(SortOrder::Asc, 10))
+                .await
+                .unwrap()
+                .data,
+            std::slice::from_ref(&info),
+            "round {round}"
+        );
+        kill().await;
+        assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 0);
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_non_retryable_error_is_a_backend_error() {
     let pg = Postgres::start().await;
     let c = pg.catalog(LIMIT).await;
@@ -1265,10 +1635,13 @@ async fn statements_use_their_indexes() {
     let plan = explain(
         &pg,
         &c,
-        "SELECT coalesce(sum(bytes), 0) FROM {f} WHERE tenant_id = 'tenant7'",
+        &format!(
+            "DELETE FROM {} WHERE tenant_id = 'tenant7' RETURNING bytes",
+            usage_table(c.table())
+        ),
     )
     .await;
-    assert_uses(&plan, &c, "_list_idx", false);
+    assert_uses(&plan, &c, "_usage_idx", false);
 
     for order in [SortOrder::Asc, SortOrder::Desc] {
         for purpose in [None, Some("batch")] {

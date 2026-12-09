@@ -33,14 +33,14 @@ use batch_gateway_core::{
     },
     files::catalog::CatalogBackendError,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 use crate::{
     batches::{
         schema::{claim_statement, initialize_batches_schema},
         worker::schema::{attempts_table, initialize_worker_schema, ledger_table},
     },
-    pool::Database,
+    pool::{BEGIN_WORKER, Database},
     schema::{SchemaError, TableName},
 };
 
@@ -125,11 +125,6 @@ impl PostgresWorkerCatalog {
         ledger::stranded_sql(self.batches.as_str(), &self.ledger)
     }
 
-    /// The connection pool.
-    fn pool(&self) -> &PgPool {
-        self.db.pool()
-    }
-
     /// A classified backend error for `error`, with connection secrets
     /// removed.
     fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
@@ -138,19 +133,7 @@ impl PostgresWorkerCatalog {
 
     /// Open a transaction with local lock and statement timeouts.
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, CatalogBackendError> {
-        let mut tx = self
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| self.backend_error(&e))?;
-        sqlx::raw_sql(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
-             SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| self.backend_error(&e))?;
-        Ok(tx)
+        self.db.begin(BEGIN_WORKER).await
     }
 }
 

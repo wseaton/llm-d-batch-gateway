@@ -9,15 +9,19 @@ use batch_gateway_core::files::store::StoreIdentity;
 use sqlx::PgPool;
 
 use crate::schema::{
-    ExpectedTable, SchemaError, TableName, begin_initialization, check_schema_version, run_ddl,
-    validate_table,
+    ExpectedTable, SchemaError, TableName, begin_initialization, run_ddl, stamp_schema_version,
+    stored_schema_version, validate_table,
 };
 
 /// Default name of the files table.
 pub const DEFAULT_FILES_TABLE: &str = "batch_gateway_files";
 
 /// Current files schema version. Bump it when the DDL changes.
-pub const FILES_SCHEMA_VERSION: i64 = 1;
+pub const FILES_SCHEMA_VERSION: i64 = 2;
+
+/// The files schema version before the usage ledger, which initialization
+/// upgrades in place.
+pub const FILES_SCHEMA_VERSION_WITHOUT_LEDGER: i64 = 1;
 
 /// Suffix of the schema version table, the longest derived name.
 const VERSION_SUFFIX: &str = "_schema_version";
@@ -28,7 +32,13 @@ const STORE_BINDING_SUFFIX: &str = "_store_binding";
 /// Suffix of the store binding table primary-key constraint.
 const STORE_BINDING_KEY_SUFFIX: &str = "_store_pkey";
 
-/// Suffix of the listing index, which also serves the tenant quota sum.
+/// Suffix of the tenant usage ledger table.
+const USAGE_SUFFIX: &str = "_usage";
+
+/// Suffix of the usage ledger's tenant index.
+const USAGE_INDEX_SUFFIX: &str = "_usage_idx";
+
+/// Suffix of the listing index.
 const LIST_INDEX_SUFFIX: &str = "_list_idx";
 
 /// Suffix of the partial index behind the expiry sweep.
@@ -82,6 +92,13 @@ const STORE_BINDING_TABLE: ExpectedTable = ExpectedTable {
     unique_indexes: &[],
 };
 
+/// The usage ledger contract: tenant and signed byte change, no keys.
+const USAGE_TABLE: ExpectedTable = ExpectedTable {
+    columns: &["tenant_id", "bytes"],
+    primary_key: &[],
+    unique_indexes: &[],
+};
+
 /// Validate a files table name, leaving room for every derived name.
 ///
 /// # Errors
@@ -96,6 +113,13 @@ pub fn files_table(name: &str) -> Result<TableName, SchemaError> {
 #[must_use]
 pub fn version_table(files: &TableName) -> String {
     files.derived(VERSION_SUFFIX)
+}
+
+/// The usage ledger of a files table: signed byte changes per tenant whose
+/// sum is the tenant's `sum(bytes)` over its file rows.
+#[must_use]
+pub fn usage_table(files: &TableName) -> String {
+    files.derived(USAGE_SUFFIX)
 }
 
 /// The store binding table of a files table.
@@ -143,6 +167,8 @@ pub(crate) fn dependent_ddl(files: &TableName) -> Vec<String> {
     let version_key = files.derived(VERSION_KEY_SUFFIX);
     let binding = store_binding_table(files);
     let binding_key = files.derived(STORE_BINDING_KEY_SUFFIX);
+    let usage = usage_table(files);
+    let usage_index = files.derived(USAGE_INDEX_SUFFIX);
     vec![
         format!("CREATE INDEX IF NOT EXISTS {list} ON {files} (tenant_id, state, created_at, id)"),
         format!(
@@ -164,13 +190,39 @@ pub(crate) fn dependent_ddl(files: &TableName) -> Vec<String> {
              singleton BOOLEAN CONSTRAINT {binding_key} PRIMARY KEY DEFAULT true CHECK (singleton), \
              store_id TEXT NOT NULL)"
         ),
+        format!(
+            "CREATE TABLE IF NOT EXISTS {usage} (tenant_id TEXT NOT NULL, bytes BIGINT NOT NULL)"
+        ),
+        format!("CREATE INDEX IF NOT EXISTS {usage_index} ON {usage} (tenant_id)"),
+    ]
+}
+
+/// The statements that bring a validated catalog at
+/// [`FILES_SCHEMA_VERSION_WITHOUT_LEDGER`] to [`FILES_SCHEMA_VERSION`]: fill
+/// the usage ledger from the rows, then set the version.
+pub(crate) fn ledger_upgrade(files: &TableName) -> Vec<String> {
+    let usage = usage_table(files);
+    let versions = version_table(files);
+    vec![
+        format!("DELETE FROM {usage}"),
+        format!(
+            "INSERT INTO {usage} (tenant_id, bytes) \
+             SELECT tenant_id, sum(bytes)::bigint FROM {files} \
+             GROUP BY tenant_id HAVING sum(bytes) <> 0"
+        ),
+        format!("UPDATE {versions} SET version = {FILES_SCHEMA_VERSION}"),
     ]
 }
 
 /// Create the files table if needed and check it against its contract,
-/// create its indexes, stamp or check the schema version, and bind the
-/// catalog to `store` or check the existing binding, in one transaction under
-/// the schema lock.
+/// create its indexes and usage ledger, stamp, upgrade or check the schema
+/// version, and bind the catalog to `store` or check the existing binding,
+/// in one transaction under the schema lock.
+///
+/// A catalog at [`FILES_SCHEMA_VERSION_WITHOUT_LEDGER`] is upgraded: its
+/// usage ledger is filled with one entry per tenant holding the tenant's
+/// nonzero `sum(bytes)` over its rows in every state, then the version is
+/// set to [`FILES_SCHEMA_VERSION`].
 ///
 /// The first initialization records `store`; every later one must name the
 /// same store, so a catalog never points at rows whose bytes live elsewhere.
@@ -178,9 +230,9 @@ pub(crate) fn dependent_ddl(files: &TableName) -> Vec<String> {
 /// # Errors
 ///
 /// Returns [`FilesSchemaError::Schema`] for a failed statement, an older
-/// server, an incompatible existing table, or a version mismatch, and
-/// [`FilesSchemaError::StoreMismatch`] when the catalog is bound to another
-/// store.
+/// server, an incompatible existing table, or a stored version other than
+/// these two, and [`FilesSchemaError::StoreMismatch`] when the catalog is
+/// bound to another store.
 pub async fn initialize_files_schema(
     pool: &PgPool,
     files: &TableName,
@@ -192,7 +244,23 @@ pub async fn initialize_files_schema(
     run_ddl(&mut tx, &dependent_ddl(files)).await?;
     let binding = store_binding_table(files);
     validate_table(&mut tx, &binding, STORE_BINDING_TABLE).await?;
-    check_schema_version(&mut tx, &version_table(files), FILES_SCHEMA_VERSION).await?;
+    validate_table(&mut tx, &usage_table(files), USAGE_TABLE).await?;
+    let versions = version_table(files);
+    match stored_schema_version(&mut tx, &versions).await? {
+        None => stamp_schema_version(&mut tx, &versions, FILES_SCHEMA_VERSION).await?,
+        Some(FILES_SCHEMA_VERSION) => {}
+        Some(FILES_SCHEMA_VERSION_WITHOUT_LEDGER) => {
+            run_ddl(&mut tx, &ledger_upgrade(files)).await?
+        }
+        Some(stored) => {
+            return Err(SchemaError::VersionMismatch {
+                table: versions,
+                stored,
+                expected: FILES_SCHEMA_VERSION,
+            }
+            .into());
+        }
+    }
     let bound: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "WITH bound AS (INSERT INTO {binding} (store_id) VALUES ($1) \
          ON CONFLICT (singleton) DO NOTHING RETURNING store_id) \
@@ -236,8 +304,8 @@ mod tests {
         files::schema::{
             DEFAULT_FILES_TABLE, EXPIRY_INDEX_SUFFIX, LEASE_INDEX_SUFFIX, LIST_INDEX_SUFFIX,
             PENDING_INDEX_SUFFIX, PRIMARY_KEY_SUFFIX, STORAGE_KEY_UNIQUE_SUFFIX,
-            STORE_BINDING_KEY_SUFFIX, STORE_BINDING_SUFFIX, VERSION_KEY_SUFFIX, VERSION_SUFFIX,
-            dependent_ddl, files_table, table_ddl,
+            STORE_BINDING_KEY_SUFFIX, STORE_BINDING_SUFFIX, USAGE_INDEX_SUFFIX, USAGE_SUFFIX,
+            VERSION_KEY_SUFFIX, VERSION_SUFFIX, dependent_ddl, files_table, table_ddl,
         },
         schema::{MAX_SUFFIX_LEN, POSTGRES_MAX_IDENTIFIER_LEN},
     };
@@ -257,6 +325,8 @@ mod tests {
             PRIMARY_KEY_SUFFIX,
             STORAGE_KEY_UNIQUE_SUFFIX,
             VERSION_KEY_SUFFIX,
+            USAGE_SUFFIX,
+            USAGE_INDEX_SUFFIX,
         ] {
             assert!(suffix.len() <= MAX_SUFFIX_LEN, "{suffix}");
             assert!(longest.derived(suffix).len() <= POSTGRES_MAX_IDENTIFIER_LEN);
@@ -272,7 +342,17 @@ mod tests {
         let files = files_table("f1").unwrap();
         let table = table_ddl(&files);
         let ddl = dependent_ddl(&files);
-        let [list, expiry, pending, lease, versions, binding] = ddl.as_slice() else {
+        let [
+            list,
+            expiry,
+            pending,
+            lease,
+            versions,
+            binding,
+            usage,
+            usage_index,
+        ] = ddl.as_slice()
+        else {
             panic!("unexpected statement count {}", ddl.len());
         };
         assert!(table.starts_with("CREATE TABLE IF NOT EXISTS f1 ("));
@@ -295,6 +375,14 @@ mod tests {
         assert_eq!(
             versions,
             "CREATE TABLE IF NOT EXISTS f1_schema_version (version BIGINT CONSTRAINT f1_ver_pkey PRIMARY KEY)"
+        );
+        assert_eq!(
+            usage,
+            "CREATE TABLE IF NOT EXISTS f1_usage (tenant_id TEXT NOT NULL, bytes BIGINT NOT NULL)"
+        );
+        assert_eq!(
+            usage_index,
+            "CREATE INDEX IF NOT EXISTS f1_usage_idx ON f1_usage (tenant_id)"
         );
         for statement in ddl.iter().chain([&table]) {
             assert_eq!(

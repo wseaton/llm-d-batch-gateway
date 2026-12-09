@@ -6,6 +6,7 @@
 pub mod cloud;
 pub mod crypto;
 pub mod object_store_adapter;
+pub mod observed;
 
 use std::fmt;
 
@@ -32,6 +33,27 @@ pub enum FileStoreError {
     /// Writing to the object store's buffered writer failed.
     #[error("object store write failed")]
     Io(#[source] std::io::Error),
+}
+
+impl FileStoreError {
+    /// Whether a retry could get past this failure: anything but a missing
+    /// or existing object, a precondition, an invalid key or path, or a size
+    /// limit.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        match self {
+            Self::UploadTooLarge | Self::NotFound | Self::InvalidKey => false,
+            Self::ObjectStore(error) => !matches!(
+                error,
+                object_store::Error::NotFound { .. }
+                    | object_store::Error::AlreadyExists { .. }
+                    | object_store::Error::Precondition { .. }
+                    | object_store::Error::NotModified { .. }
+                    | object_store::Error::InvalidPath { .. }
+            ),
+            Self::Io(_) => true,
+        }
+    }
 }
 
 /// Stable name of the place a [`FileStore`] keeps its objects: scheme and

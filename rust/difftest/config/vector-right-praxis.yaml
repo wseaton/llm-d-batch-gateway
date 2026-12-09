@@ -1,0 +1,13 @@
+# The `right` source of config/vector.yaml for the praxis filters served on
+# the host by `just praxis-serve`, whose admin listener binds 0.0.0.0:18281.
+# `praxis` resolves to the host (compose `extra_hosts`).
+
+sources:
+  right:
+    type: prometheus_scrape
+    endpoints:
+      - http://praxis:18281/metrics
+    scrape_interval_secs: 1
+    scrape_timeout_secs: 0.9
+    instance_tag: instance
+    endpoint_tag: endpoint

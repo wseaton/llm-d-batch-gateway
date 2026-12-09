@@ -292,29 +292,43 @@ fn table_deviations(
     errors
 }
 
+/// The version stamped in `version_table`, if any.
+pub(crate) async fn stored_schema_version(
+    connection: &mut PgConnection,
+    version_table: &str,
+) -> Result<Option<i64>, SchemaError> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT version FROM {version_table}"
+    )))
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(SchemaError::Database)
+}
+
+/// Stamp `version` in an empty `version_table`.
+pub(crate) async fn stamp_schema_version(
+    connection: &mut PgConnection,
+    version_table: &str,
+    version: i64,
+) -> Result<(), SchemaError> {
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {version_table} (version) VALUES ($1) ON CONFLICT (version) DO NOTHING"
+    )))
+    .bind(version)
+    .execute(connection)
+    .await
+    .map_err(SchemaError::Database)?;
+    Ok(())
+}
+
 /// Stamp the schema version on first use, or check it matches.
 pub(crate) async fn check_schema_version(
     connection: &mut PgConnection,
     version_table: &str,
     expected: i64,
 ) -> Result<(), SchemaError> {
-    let stored: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT version FROM {version_table}"
-    )))
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(SchemaError::Database)?;
-    match stored {
-        None => {
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {version_table} (version) VALUES ($1) ON CONFLICT (version) DO NOTHING"
-            )))
-            .bind(expected)
-            .execute(connection)
-            .await
-            .map_err(SchemaError::Database)?;
-            Ok(())
-        }
+    match stored_schema_version(connection, version_table).await? {
+        None => stamp_schema_version(connection, version_table, expected).await,
         Some(version) if version == expected => Ok(()),
         Some(stored) => Err(SchemaError::VersionMismatch {
             table: version_table.to_owned(),

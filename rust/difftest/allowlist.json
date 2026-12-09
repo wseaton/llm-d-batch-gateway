@@ -619,6 +619,120 @@
       "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
     },
     {
+      "check": "family_missing_on_right",
+      "family": "jobs_processed_total",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "job_processing_duration_seconds",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "job_queue_wait_duration_seconds",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "total_workers",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "active_workers",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "request_errors_by_model_total",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "model_request_execution_duration_seconds",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_request_prompt_tokens_total",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_request_generation_tokens_total",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_job_e2e_latency_seconds",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_cancellation_total",
+      "right_kind": "praxis",
+      "reason": "The praxis filters serve HTTP only; batches are processed by a batch-gateway worker, which this run does not start, so its processor families are absent."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_body_buffer_bytes",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (bytes held in request body buffers); not a gateway family."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_filter_active",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (filter hooks running, per filter); not a gateway family."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_http_active_requests",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (requests in progress per listener); not a gateway family."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_http_request_body_bytes",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (request body sizes); not a gateway family."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_http_request_duration_seconds",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (request durations per route); not a gateway family."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_http_requests_total",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (requests per route and status class); not a gateway family."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "praxis_http_response_body_bytes",
+      "right_kind": "praxis",
+      "reason": "Exported by the praxis process the filters are embedded in (response body sizes); not a gateway family."
+    },
+    {
+      "check": "family_shape",
+      "family": "http_request_duration_seconds",
+      "right_kind": "praxis",
+      "reason": "The praxis Prometheus recorder sets buckets only for its body-size histograms, so the filters' durations render as a summary (same labels, count and sum); its request counts are compared through http_requests_total."
+    },
+    {
       "check": "delta",
       "family": "file_storage_operations_total",
       "scenario": "files-crud",
@@ -642,6 +756,7 @@
       },
       "left": 0,
       "right": 1,
+      "right_kind": "standalone",
       "reason": "Go's apiserver deletes the object inside DELETE /v1/files/{file_id}; the Rust API marks the file deleted and the gc role's reaper deletes the object."
     },
     {
@@ -668,6 +783,7 @@
       },
       "left": 9,
       "right": 10,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted purpose-invalid status (Go 400, Rust 200 with an empty list)."
     },
     {
@@ -694,6 +810,7 @@
       },
       "left": 6,
       "right": 4,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted purpose-invalid (Go 400, Rust 200) and after-not-an-id (Go 400, Rust 404) statuses."
     },
     {
@@ -720,6 +837,7 @@
       },
       "left": 0,
       "right": 1,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
     },
     {
@@ -746,6 +864,7 @@
       },
       "left": 0,
       "right": 3,
+      "right_kind": "standalone",
       "reason": "The Rust gateway streams uploads into the store before it can reject them and its gc role deletes the rejected bytes; Go rejects before storing."
     },
     {
@@ -772,6 +891,7 @@
       },
       "left": 3,
       "right": 4,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted too-many-lines status (Go 400, Rust 200)."
     },
     {
@@ -798,6 +918,7 @@
       },
       "left": 10,
       "right": 9,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted too-many-lines status (Go 400, Rust 200)."
     },
     {
@@ -824,6 +945,7 @@
       },
       "left": 1,
       "right": 0,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted cancel-completed status (Go 400, Rust 409)."
     },
     {
@@ -850,6 +972,7 @@
       },
       "left": 0,
       "right": 1,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted cancel-completed status (Go 400, Rust 409)."
     },
     {
@@ -1006,6 +1129,7 @@
       },
       "left": 4,
       "right": 3,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
     },
     {
@@ -1032,6 +1156,7 @@
       },
       "left": 0,
       "right": 1,
+      "right_kind": "standalone",
       "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
     },
     {
@@ -1069,6 +1194,7 @@
       },
       "left": 1,
       "right": 0,
+      "right_kind": "standalone",
       "reason": "Go counts a wrong method on a known path under its catch-all route / with 404; the Rust gateway answers 405 under the route template (allowlisted transcript difference)."
     },
     {
@@ -1091,6 +1217,7 @@
       },
       "left": 0,
       "right": 1,
+      "right_kind": "standalone",
       "reason": "Go counts a wrong method on a known path under its catch-all route / with 404; the Rust gateway answers 405 under the route template (allowlisted transcript difference)."
     }
   ]

@@ -120,10 +120,12 @@ pub trait BatchCatalog: Send + Sync {
 
     /// Request cancellation and return the batch as left by the request:
     ///
-    /// * `validating` and unclaimed: `cancelled`, with `cancelling_at` and
-    ///   `cancelled_at` both set.
-    /// * `validating` and claimed, or `in_progress`: `cancelling`, with
-    ///   `cancelling_at` set; the owning worker finishes the cancellation.
+    /// * `validating` and never claimed by a worker: `cancelled`, with
+    ///   `cancelling_at` and `cancelled_at` both set.
+    /// * `validating` and claimed now or before, including a batch a worker
+    ///   released at shutdown, or `in_progress`: `cancelling`, with
+    ///   `cancelling_at` set; the next worker to own it finishes the
+    ///   cancellation.
     /// * `cancelling` or `cancelled`: unchanged.
     ///
     /// Missing and other tenants' batches return `None`.

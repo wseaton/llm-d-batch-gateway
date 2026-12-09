@@ -152,19 +152,24 @@ pub(crate) async fn complete_once(
     c: &PostgresFileCatalog,
     claim: &CleanupClaim,
 ) -> Result<bool, CatalogBackendError> {
+    let (files, usage) = (&c.files, &c.usage);
     let mut tx = c.begin().await?;
-    let deleted = sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM {} WHERE id = $1 AND state = $2 AND storage_key = $3 AND claim_token = $4",
-        c.files
+    let deleted: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "WITH purged AS ( \
+           DELETE FROM {files} \
+           WHERE id = $1 AND state = $2 AND storage_key = $3 AND claim_token = $4 \
+           RETURNING tenant_id, bytes), \
+         released AS (INSERT INTO {usage} (tenant_id, bytes) \
+                      SELECT tenant_id, -bytes FROM purged WHERE bytes <> 0) \
+         SELECT count(*) FROM purged"
     )))
     .bind(claim.id.as_str())
     .bind(state_name(claim.state))
     .bind(&claim.storage_key)
     .bind(&claim.claim_token)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| c.backend_error(&e))?
-    .rows_affected();
+    .map_err(|e| c.backend_error(&e))?;
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
     Ok(deleted == 1)
 }

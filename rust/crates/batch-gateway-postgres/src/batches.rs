@@ -2,8 +2,8 @@
 //! batch ownership and request ledger.
 //!
 //! Each transition is one conditional statement in its own transaction.
-//! `create` and `request_cancel` are retried on retryable failures. Reads are
-//! not retried.
+//! `create`, `request_cancel` and the reads are retried on retryable
+//! failures.
 
 mod request;
 pub mod schema;
@@ -18,11 +18,11 @@ use batch_gateway_core::{
     files::catalog::CatalogBackendError,
     owner::StateOwner,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 use crate::{
     batches::schema::initialize_batches_schema,
-    pool::Database,
+    pool::{BEGIN_REQUEST, Database},
     retry::with_retry,
     schema::{SchemaError, TableName},
 };
@@ -63,11 +63,6 @@ impl PostgresBatchCatalog {
         request::page_sql(self.batches.as_str(), paged)
     }
 
-    /// The connection pool.
-    fn pool(&self) -> &PgPool {
-        self.db.pool()
-    }
-
     /// A classified catalog error for `error`, with connection secrets
     /// removed.
     fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
@@ -76,19 +71,7 @@ impl PostgresBatchCatalog {
 
     /// Open a transaction with local lock and statement timeouts.
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, CatalogBackendError> {
-        let mut tx = self
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| self.backend_error(&e))?;
-        sqlx::raw_sql(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
-             SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '30s'",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| self.backend_error(&e))?;
-        Ok(tx)
+        self.db.begin(BEGIN_REQUEST).await
     }
 }
 
@@ -131,7 +114,7 @@ impl BatchCatalog for PostgresBatchCatalog {
         owner: &StateOwner,
         id: &BatchId,
     ) -> Result<Option<BatchInfo>, BatchCatalogError> {
-        request::get(self, owner, id)
+        with_retry(|| request::get(self, owner, id))
             .await
             .map_err(BatchCatalogError::Backend)
     }
@@ -141,7 +124,7 @@ impl BatchCatalog for PostgresBatchCatalog {
         owner: &StateOwner,
         query: &BatchListQuery,
     ) -> Result<BatchPage, BatchCatalogError> {
-        finish(request::list(self, owner, query).await)
+        finish(with_retry(|| request::list(self, owner, query)).await)
     }
 
     async fn request_cancel(

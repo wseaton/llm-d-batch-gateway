@@ -6,9 +6,12 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use batch_gateway_core::{
     api::{
-        owner::Tenancy,
+        owner::{OwnerSource, Tenancy},
         response::ApiResponse,
-        routes::{ApiFamily, MatchedRoute, Operation, RouteMatch, match_route, route_family},
+        routes::{
+            ApiFamily, MatchedRoute, Operation, RouteMatch, match_route, method_label,
+            route_family, route_label,
+        },
         service::Api,
     },
     error::{ErrorResponse, ErrorType, HttpError},
@@ -23,6 +26,7 @@ use tracing::Instrument as _;
 
 use crate::{
     config::{FilterSettings, RequestLimits},
+    instrumentation::{RequestGuard, default_tenant_request},
     response::terminal,
     services::{Services, SharedServices},
     upload::BufferedForm,
@@ -31,13 +35,19 @@ use crate::{
 /// Header carrying the request id.
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
+/// A request of the filter's family counted as started in the request-head
+/// phase, kept in the request extensions until it is answered.
+struct StartedRequest(RequestGuard);
+
 /// Serves the operations of one API family locally and passes every other
 /// request to the rest of the chain.
 ///
 /// A known path with an unsupported method is answered with 405. The owner
 /// comes from the configured trusted tenant header. Request bodies are read
 /// through praxis `StreamBuffer` pre-read, bounded by the listener body
-/// ceiling and the filter's own limits.
+/// ceiling and the filter's own limits. A request of the family counts as
+/// started in the request-head phase, before its body is read, and as
+/// finished once it is answered (see [`crate::response`]).
 pub(crate) struct BatchGatewayFilter {
     /// The registered filter name.
     name: &'static str,
@@ -78,11 +88,29 @@ impl BatchGatewayFilter {
         }
     }
 
+    /// Count the request as started if its path belongs to this filter's
+    /// family.
+    fn start(&self, ctx: &HttpFilterContext<'_>) -> Option<RequestGuard> {
+        let path = ctx.request.uri.path();
+        if route_family(path) != Some(self.family) {
+            return None;
+        }
+        let route = route_label(path)?;
+        Some(RequestGuard::start(
+            method_label(ctx.request.method.as_str()),
+            route,
+        ))
+    }
+
     /// Answer a request of this filter's family.
     async fn answer(&self, ctx: &HttpFilterContext<'_>, route: MatchedRoute<'_>) -> ApiResponse {
         let headers = header_pairs(&ctx.request.headers);
-        let owner = match self.tenancy.resolve(&headers) {
-            Ok(owner) => owner,
+        let owner = match self.tenancy.resolve_with_source(&headers) {
+            Ok((owner, OwnerSource::TrustedHeader)) => owner,
+            Ok((owner, OwnerSource::DefaultTenant)) => {
+                default_tenant_request();
+                owner
+            }
             Err(error) => return ApiResponse::error(error),
         };
         let api = match self.services.api().await {
@@ -134,21 +162,47 @@ impl HttpFilter for BatchGatewayFilter {
         }
     }
 
+    fn runs_request_head(&self) -> bool {
+        true
+    }
+
+    fn repeats_request_head(&self) -> bool {
+        true
+    }
+
+    async fn on_request_head(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        if let Some(request) = self.start(ctx) {
+            ctx.extensions.insert(StartedRequest(request));
+        }
+        Ok(FilterAction::Continue)
+    }
+
     async fn on_request(
         &self,
         ctx: &mut HttpFilterContext<'_>,
     ) -> Result<FilterAction, FilterError> {
-        let method = ctx.request.method.as_str();
         let path = ctx.request.uri.path();
         if route_family(path) != Some(self.family) {
             return Ok(FilterAction::Continue);
         }
+        let started = ctx
+            .extensions
+            .remove::<StartedRequest>()
+            .map(|StartedRequest(request)| request);
+        let Some(request) = started.or_else(|| self.start(ctx)) else {
+            return Ok(FilterAction::Continue);
+        };
+        let method = ctx.request.method.as_str();
         let route = match match_route(method, path) {
             RouteMatch::Matched(route) => route,
             RouteMatch::MethodNotAllowed { allow } => {
                 return Ok(terminal(
                     ApiResponse::method_not_allowed(method, path, &allow),
                     request_id(ctx),
+                    request,
                 ));
             }
             RouteMatch::NotFound => return Ok(FilterAction::Continue),
@@ -161,7 +215,7 @@ impl HttpFilter for BatchGatewayFilter {
         );
         let response = self.answer(ctx, route).instrument(span.clone()).await;
         tracing::debug!(parent: &span, status = response.status, "request answered");
-        Ok(terminal(response, request_id(ctx)))
+        Ok(terminal(response, request_id(ctx), request))
     }
 }
 

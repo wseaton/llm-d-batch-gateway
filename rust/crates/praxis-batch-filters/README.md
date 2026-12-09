@@ -8,7 +8,8 @@ gateway core services:
 | `batch_gateway_files` | `/v1/files`, `/v1/files/{file_id}`, `/v1/files/{file_id}/content` |
 | `batch_gateway_batches` | `/v1/batches`, `/v1/batches/{batch_id}`, `/v1/batches/{batch_id}/cancel` |
 
-praxis-ai reserves the name `openai_files` for its own Files filter, and
+praxis-ai reserves the name `openai_files` for its own Files filter (it
+defines the filter but does not register it at the pinned revision), and
 praxis panics at startup when two filters share a name. That is why these
 filters use the `batch_gateway_` prefix.
 
@@ -36,9 +37,32 @@ crate that carries `[package.metadata.praxis-filters]` gets its
 `tests/praxis-ai.sh build` runs these steps in `target/praxis-ai`.
 `just praxis-e2e` builds the binary and runs `tests/praxis_e2e.rs` against
 it, over a Postgres container. `just praxis-serve` serves the filters on
-`127.0.0.1:18280`, so `just difftest --right http://127.0.0.1:18280 --no-metrics`
-can compare them with the Go gateway. The metrics comparison does not apply:
-praxis filters have no metrics registry of their own (see `docs/metrics.md`).
+`127.0.0.1:18280` with the praxis admin listener on `0.0.0.0:18281` (for local
+testing only), so `just diff-up-praxis` and `just difftest-praxis` can compare
+them with the Go gateway, metrics included.
+
+The crate depends on the `metrics` crate at the version praxis uses (0.24).
+Both must resolve to one copy in the praxis-ai build, or the filters record
+into a different recorder than the one praxis serves; `cargo tree -d` in the
+praxis-ai checkout lists no second `metrics`.
+
+## Metrics
+
+The filters record the API server families of the standalone binary
+(`http_requests_total`, `http_request_duration_seconds`,
+`http_requests_in_flight`, `file_storage_operations_total` with
+`component="apiserver"`, and the upload, download and default-tenant
+counters) through the `metrics` facade. The facade's recorder is
+process-global by design and belongs to praxis: praxis installs it when
+`admin.metrics_address` (or `admin.address`) is set and serves it at
+`/metrics` on the admin metrics address. This crate installs no recorder and
+holds no statics; without a praxis recorder the calls are no-ops.
+
+`http_request_duration_seconds` renders as a summary, not a histogram:
+praxis's recorder sets buckets only for its own body-size histograms and only
+the code installing a recorder can set them. `docs/metrics.md` lists this and
+the other differences from the standalone binary, and the praxis-side change
+that restores the buckets.
 
 ## Configuration
 
@@ -65,8 +89,9 @@ When the sections change, the reload builds new services.
   Otherwise every request on the chain is buffered before the filters run.
 - Put the filters in a top-level chain, not a branch chain. Branch chains
   never get a buffered body.
-- Put praxis `request_id` before the filters. The filters echo its id in
-  `x-request-id`.
+- Put praxis `request_id` before the filters. The filters stamp the id it
+  resolved, client-supplied or generated, in `x-request-id` on their
+  responses themselves: praxis echoes only a client-supplied id.
 - Do not use the praxis-ai `state_owner` filter with these filters. It strips
   its identity headers before they run. The owner comes from the trusted
   tenant header in `tenancy`.
@@ -84,6 +109,7 @@ When the sections change, the reload builds new services.
 | Download | `content-length` | chunked, no `content-length`; cut at `body_limits.max_response_bytes` |
 | Unknown route | 404 OpenAI envelope | passed down the chain; the configuration picks the answer |
 | Known path, wrong method | 405 with `Allow` | same |
-| `x-request-id` | generated or echoed | echoed from praxis `request_id`; absent without it |
+| `x-request-id` | generated or echoed | stamped by the filters with the id praxis `request_id` resolved (client-supplied or generated); without that filter, the request id praxis tracks, if any |
 | Owner | trusted tenant header | same (no praxis `StateOwner`) |
 | `/health` | served | not served; praxis has `/healthy` and `/ready` on its admin address |
+| Metrics | `/metrics` on the observability listener, own registry | praxis admin `/metrics`, praxis recorder; duration is a summary; praxis 413s not counted |

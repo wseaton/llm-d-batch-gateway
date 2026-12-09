@@ -22,7 +22,6 @@ bytes = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
 hyper-util = { workspace = true }
-object_store = { workspace = true }
 openssl = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
@@ -42,6 +41,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 llm-d-async-producer = { workspace = true }
+object_store = { workspace = true }
 reqwest = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }

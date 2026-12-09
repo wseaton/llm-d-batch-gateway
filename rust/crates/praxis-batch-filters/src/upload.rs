@@ -1,11 +1,14 @@
 //! [`FormSource`] over a request body that praxis has already buffered,
-//! parsed with `multer`.
+//! parsed with `multer`. The bytes of file parts are counted as uploaded as
+//! they are read.
 
 use std::convert::Infallible;
 
 use batch_gateway_core::api::upload::{FormError, FormPart, FormSource};
 use bytes::Bytes;
 use futures::{future, stream};
+
+use crate::instrumentation::uploaded;
 
 /// The message for a missing or invalid `multipart/form-data` boundary.
 const INVALID_BOUNDARY: &str = "Invalid `boundary` for `multipart/form-data` request";
@@ -62,7 +65,17 @@ impl FormPart for BufferedPart {
     }
 
     async fn chunk(&mut self) -> Result<Option<Bytes>, FormError> {
-        self.field.chunk().await.map_err(|error| form_error(&error))
+        let chunk = self
+            .field
+            .chunk()
+            .await
+            .map_err(|error| form_error(&error))?;
+        if let Some(bytes) = &chunk
+            && self.field.file_name().is_some()
+        {
+            uploaded(bytes.len());
+        }
+        Ok(chunk)
     }
 }
 

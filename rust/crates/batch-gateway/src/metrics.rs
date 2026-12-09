@@ -6,6 +6,9 @@
 
 use std::time::{Duration, Instant};
 
+use batch_gateway_core::files::store::observed::{
+    StoreComponent, StoreObserver, StoreOperation, StoreStatus,
+};
 use prometheus::{
     Encoder as _, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts,
     Registry, TextEncoder,
@@ -50,76 +53,6 @@ pub struct MetricsError(#[source] pub prometheus::Error);
 #[derive(Debug, thiserror::Error)]
 #[error("encode metrics")]
 pub struct EncodeError(#[source] prometheus::Error);
-
-/// The `operation` label of `file_storage_operations_total`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StoreOperation {
-    /// An object write.
-    Store,
-    /// An object read.
-    Retrieve,
-    /// An object deletion.
-    Delete,
-}
-
-impl StoreOperation {
-    /// The label value.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Store => "store",
-            Self::Retrieve => "retrieve",
-            Self::Delete => "delete",
-        }
-    }
-}
-
-/// The `component` label of `file_storage_operations_total`: the role
-/// performing the operation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StoreComponent {
-    /// The `api` role.
-    Apiserver,
-    /// The `worker` role.
-    Processor,
-    /// The `gc` role.
-    GarbageCollector,
-}
-
-impl StoreComponent {
-    /// The label value.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Apiserver => "apiserver",
-            Self::Processor => "processor",
-            Self::GarbageCollector => "garbage-collector",
-        }
-    }
-}
-
-/// The `status` label of `file_storage_operations_total`. The object store
-/// client retries transient failures internally and does not report them,
-/// so the `retry` status of the replaced client is never emitted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StoreStatus {
-    /// The operation succeeded.
-    Success,
-    /// The operation failed with a transient error after the client's
-    /// retries.
-    Exhausted,
-}
-
-impl StoreStatus {
-    /// The label value.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Exhausted => "exhausted",
-        }
-    }
-}
 
 impl Metrics {
     /// Create and register every family in a new registry.
@@ -248,18 +181,6 @@ impl Metrics {
             .observe(elapsed.as_secs_f64());
     }
 
-    /// Count a byte store operation.
-    pub fn file_storage(
-        &self,
-        operation: StoreOperation,
-        component: StoreComponent,
-        status: StoreStatus,
-    ) {
-        self.file_storage
-            .with_label_values(&[operation.as_str(), component.as_str(), status.as_str()])
-            .inc();
-    }
-
     /// Count received upload bytes.
     pub fn uploaded(&self, bytes: usize) {
         self.upload_bytes
@@ -304,6 +225,19 @@ impl Metrics {
             .encode(&self.registry.gather(), &mut buffer)
             .map_err(EncodeError)?;
         Ok(buffer)
+    }
+}
+
+impl StoreObserver for Metrics {
+    fn file_storage(
+        &self,
+        operation: StoreOperation,
+        component: StoreComponent,
+        status: StoreStatus,
+    ) {
+        self.file_storage
+            .with_label_values(&[operation.as_str(), component.as_str(), status.as_str()])
+            .inc();
     }
 }
 
@@ -352,7 +286,11 @@ impl Drop for RequestGuard {
 
 #[cfg(test)]
 mod tests {
-    use crate::metrics::{Metrics, StoreComponent, StoreOperation, StoreStatus};
+    use batch_gateway_core::files::store::observed::{
+        StoreComponent, StoreObserver as _, StoreOperation, StoreStatus,
+    };
+
+    use crate::metrics::Metrics;
 
     fn exposition(metrics: &Metrics) -> String {
         String::from_utf8(metrics.encode().unwrap()).unwrap()

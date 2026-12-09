@@ -208,9 +208,12 @@ services:
     profiles: [metrics]
     image: docker.io/timberio/vector:0.63.0-debian
     restart: unless-stopped
-    command: ["--config", "/etc/vector/vector.yaml"]
+    command: ["--config", "/etc/vector/vector.yaml", "--config", "/etc/vector/right.yaml"]
+    extra_hosts:
+      - "praxis:host-gateway"
     volumes:
       - ./config/vector.yaml:/etc/vector/vector.yaml:ro
+      - ./config/vector-right-${DIFFTEST_RIGHT_KIND:-standalone}.yaml:/etc/vector/right.yaml:ro
       - ../target/difftest/vector:/recordings
     ports:
       - "127.0.0.1:${DIFFTEST_VECTOR_PORT:-18686}:8687"

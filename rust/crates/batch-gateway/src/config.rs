@@ -545,7 +545,11 @@ fn validate_listener(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        net::SocketAddr,
+        time::Duration,
+    };
 
     use batch_gateway_config::{
         secrets::SecretError,
@@ -909,7 +913,11 @@ store:
                     example.lease_ttl_ms,
                     example.lease_renew_interval_ms,
                     example.poll_interval_ms,
-                    example.retry_backoff_ms,
+                    (
+                        example.retry_backoff_ms,
+                        example.max_retry_backoff_ms,
+                        example.step_retry_budget_ms,
+                    ),
                     &example.ingest,
                     &example.dispatch,
                     &example.results,
@@ -926,7 +934,11 @@ store:
                     defaults.lease_ttl_ms,
                     defaults.lease_renew_interval_ms,
                     defaults.poll_interval_ms,
-                    defaults.retry_backoff_ms,
+                    (
+                        defaults.retry_backoff_ms,
+                        defaults.max_retry_backoff_ms,
+                        defaults.step_retry_budget_ms,
+                    ),
                     &defaults.ingest,
                     &defaults.dispatch,
                     &defaults.results,
@@ -960,6 +972,76 @@ store:
                 orphaned_output_grace: std::time::Duration::from_secs(7_200),
                 limit: 100,
             })
+        );
+    }
+
+    /// Field names in a derived `Debug` rendering: the identifiers
+    /// followed by `: `.
+    fn debug_fields(debug: &str) -> BTreeSet<String> {
+        debug
+            .match_indices(": ")
+            .filter_map(|(end, _)| {
+                let name: String = debug[..end]
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                name.starts_with(|c: char| c.is_ascii_lowercase())
+                    .then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_example_file_shows_every_worker_key() {
+        let example = include_str!("../config.example.yaml");
+        let section: Vec<&str> = example
+            .lines()
+            .skip_while(|line| *line != "worker:")
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with([' ', '#']))
+            .collect();
+        let shown: BTreeSet<String> = section
+            .iter()
+            .filter_map(|line| {
+                let key = line.trim_start_matches([' ', '#']);
+                key.split_once(':').map(|(key, _)| key.to_owned())
+            })
+            .collect();
+        let mut fields = BTreeSet::new();
+        for transport in [
+            "{kind: redis, url: redis://r, result_queue: r}",
+            "{kind: sql, url: postgres://p, result_queue: r}",
+        ] {
+            let defaults: batch_gateway_worker::config::WorkerConfig =
+                serde_yaml::from_str(&format!(
+                    "routing: {{models: {{m: {{queue: q}}}}, default_route: {{queue: q}}}}\n\
+                     transport: {transport}\n"
+                ))
+                .unwrap();
+            fields.extend(debug_fields(&format!("{defaults:?}")));
+        }
+        for key in [
+            "max_retry_backoff_ms",
+            "step_retry_budget_ms",
+            "max_chunk_bytes",
+            "body_cache_bytes",
+            "page_bytes",
+            "max_connections",
+            "inference_objective",
+        ] {
+            assert!(
+                fields.contains(key),
+                "{key} is not read from Debug: {fields:?}"
+            );
+        }
+        let missing: Vec<&String> = fields.difference(&shown).collect();
+        assert!(
+            missing.is_empty(),
+            "keys missing from the example: {missing:?}"
         );
     }
 

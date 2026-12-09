@@ -3,7 +3,8 @@
 # /recordings (rust/target/difftest/vector on the host):
 #
 #   metrics/left/<target>.ndjson     Go apiserver, processor and gc
-#   metrics/right/<target>.ndjson    the gateway under test
+#   metrics/right/<target>.ndjson    the gateway under test, scraped by the
+#                                    `right` source of vector-right-<kind>.yaml
 #   metrics/shared/<target>.ndjson   llm-d-async workers and vcr, not compared
 #   markers.ndjson                   runner markers, with Vector's timestamp
 #
@@ -21,15 +22,6 @@ sources:
       - http://go-apiserver:8081/metrics
       - http://go-processor:9090/metrics
       - http://go-gc:9091/metrics
-    scrape_interval_secs: 1
-    scrape_timeout_secs: 0.9
-    instance_tag: instance
-    endpoint_tag: endpoint
-
-  right:
-    type: prometheus_scrape
-    endpoints:
-      - http://rust-gateway:9090/metrics
     scrape_interval_secs: 1
     scrape_timeout_secs: 0.9
     instance_tag: instance

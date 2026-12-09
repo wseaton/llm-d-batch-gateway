@@ -4,7 +4,8 @@
 #
 #   praxis-ai.sh build   copy a praxis-ai checkout, add this crate, build praxis-ai
 #   praxis-ai.sh test    build, then run tests/praxis_e2e.rs against the binary
-#   praxis-ai.sh serve   build, then serve on PRAXIS_E2E_PORT over a Postgres container, for difftest
+#   praxis-ai.sh serve   build, then serve on PRAXIS_E2E_PORT over a Postgres container, for difftest;
+#                        one warm-up request starts the services so /metrics is not empty
 #   praxis-ai.sh clean   delete PRAXIS_AI_WORK
 #
 # Environment:
@@ -12,6 +13,11 @@
 #   PRAXIS_AI_REV      praxis-ai revision to clone (default below)
 #   PRAXIS_AI_WORK     writable work directory (default rust/target/praxis-ai)
 #   PRAXIS_E2E_PORT    listener port of `serve` (default 18280; admin on the next port)
+#   PRAXIS_E2E_ADMIN_HOST
+#                      address `serve` binds the admin listener (/metrics) to (default
+#                      0.0.0.0, so the difftest Vector container can scrape it; praxis
+#                      answers a loopback-bound admin listener only for a loopback Host).
+#                      For local testing only: set 127.0.0.1 on a shared network.
 #   PRAXIS_E2E_PG_PORT host port of the `serve` Postgres container (default 15433)
 set -euo pipefail
 
@@ -82,10 +88,10 @@ EOF
 }
 
 serve_config() {
-    local port=$1 pg_port=$2
+    local port=$1 pg_port=$2 admin_host=$3
     cat <<EOF
 admin:
-  metrics_address: "127.0.0.1:$((port + 1))"
+  metrics_address: "$admin_host:$((port + 1))"
 listeners:
   - name: api
     address: "127.0.0.1:$port"
@@ -112,6 +118,7 @@ serve() {
     build
     local port="${PRAXIS_E2E_PORT:-18280}"
     local pg_port="${PRAXIS_E2E_PG_PORT:-15433}"
+    local admin_host="${PRAXIS_E2E_ADMIN_HOST:-0.0.0.0}"
     local pg=praxis-batch-filters-serve-pg
     docker rm -f "$pg" >/dev/null 2>&1 || true
     rm -rf "$work/serve-store"
@@ -121,9 +128,16 @@ serve() {
     until docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do
         sleep 0.5
     done
-    serve_config "$port" "$pg_port" >"$work/serve.yaml"
-    echo "praxis-ai serving on http://127.0.0.1:$port (config $work/serve.yaml)"
-    "$work/target/debug/praxis-ai" -c "$work/serve.yaml"
+    serve_config "$port" "$pg_port" "$admin_host" >"$work/serve.yaml"
+    "$work/target/debug/praxis-ai" -c "$work/serve.yaml" &
+    local praxis=$!
+    trap 'kill '"$praxis"' 2>/dev/null; docker rm -f praxis-batch-filters-serve-pg >/dev/null 2>&1 || true' EXIT
+    until curl -sf -o /dev/null -H 'X-MaaS-Username: praxis-serve-warmup' "http://127.0.0.1:$port/v1/files"; do
+        kill -0 "$praxis" 2>/dev/null || exit 1
+        sleep 0.5
+    done
+    echo "praxis-ai serving on http://127.0.0.1:$port, metrics on http://$admin_host:$((port + 1))/metrics (config $work/serve.yaml)"
+    wait "$praxis"
 }
 
 case "${1:-}" in

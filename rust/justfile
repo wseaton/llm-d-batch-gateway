@@ -34,6 +34,10 @@ diff-up-rust:
 diff-up-rust-sql:
     difftest/stack.sh up rust-sql
 
+# Like diff-up, with Vector recording the praxis filters of `just praxis-serve` (admin port 18281 on the host) as the right side.
+diff-up-praxis:
+    DIFFTEST_RIGHT_KIND=praxis difftest/stack.sh up
+
 # Stop the difftest stack and remove its volumes.
 diff-down:
     difftest/stack.sh down
@@ -45,6 +49,10 @@ difftest *args:
 # Diff the Go gateway against itself with an empty allowlist to prove the harness; both sides share one set of metrics, so they are not compared.
 difftest-self *args:
     cargo run --quiet -p difftest -- --right http://127.0.0.1:18080 --left-tenant-prefix self-left --right-tenant-prefix self-right --no-allowlist --no-metrics {{args}}
+
+# Diff the Go gateway against the praxis filters of `just praxis-serve`, transcripts and metrics (after `just diff-up-praxis`), on the scenarios that need no worker; args go to the runner.
+difftest-praxis *args:
+    cargo run --quiet -p difftest -- --right http://127.0.0.1:18280 --right-kind praxis -s files-crud -s files-list-pagination -s files-upload-validation -s batches-create-validation -s batches-cancel-before-start -s unknown-ids {{args}}
 
 # Run the OpenAI Python SDK suite against each reachable gateway.
 difftest-sdk *args:
@@ -96,7 +104,7 @@ e2e-delete-namespace context namespace:
 praxis-e2e:
     crates/praxis-batch-filters/tests/praxis-ai.sh test
 
-# Serve the embedded filters from praxis-ai on 127.0.0.1:18280 over a Postgres container, for `just difftest --right http://127.0.0.1:18280 --no-metrics`.
+# Serve the embedded filters from praxis-ai on 127.0.0.1:18280 (admin and /metrics on 0.0.0.0:18281, for local testing only) over a Postgres container, for `just difftest-praxis`.
 praxis-serve:
     crates/praxis-batch-filters/tests/praxis-ai.sh serve
 

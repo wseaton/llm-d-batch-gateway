@@ -8,7 +8,7 @@ use axum::{
     Router,
     body::{Body, Bytes, HttpBody as _},
     extract::{DefaultBodyLimit, FromRequest as _, Multipart, Request, State, multipart::Field},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
 };
@@ -16,7 +16,9 @@ use batch_gateway_core::{
     api::{
         owner::{OwnerSource, Tenancy},
         response::{ApiBody, ApiResponse, ResponseHeader},
-        routes::{HttpMethod, MatchedRoute, Operation, RouteMatch, match_route, route_label},
+        routes::{
+            HttpMethod, MatchedRoute, Operation, RouteMatch, match_route, method_label, route_label,
+        },
         service::Api,
         upload::{FormError, FormPart, FormSource},
     },
@@ -164,7 +166,7 @@ impl MakeRequestId for RequestIds {
 /// parent, and record its metrics. A request whose response body is
 /// streamed counts as finished when the body ends.
 pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Next) -> Response {
-    let method = method_label(request.method());
+    let method = method_label(request.method().as_str());
     let path = request.uri().path();
     let route = if path == HEALTH_PATH {
         HEALTH_PATH
@@ -207,20 +209,6 @@ pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Nex
             chunk
         }))
     })
-}
-
-/// A bounded method label: standard methods by name, others as `OTHER`.
-fn method_label(method: &Method) -> &'static str {
-    match *method {
-        Method::GET => "GET",
-        Method::POST => "POST",
-        Method::PUT => "PUT",
-        Method::DELETE => "DELETE",
-        Method::PATCH => "PATCH",
-        Method::HEAD => "HEAD",
-        Method::OPTIONS => "OPTIONS",
-        _ => "OTHER",
-    }
 }
 
 /// Route a request through the core route table.

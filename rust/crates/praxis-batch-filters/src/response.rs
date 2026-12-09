@@ -1,6 +1,8 @@
 //! Conversion of neutral [`ApiResponse`]s into praxis terminal actions: JSON
 //! bodies as a [`TerminalResponse`], file downloads as a
 //! [`StreamingTerminalResponse`] pulled chunk by chunk from the byte store.
+//! A request is finished, for its metrics, once its JSON response is built
+//! or its download ends.
 
 use async_trait::async_trait;
 use batch_gateway_core::{
@@ -14,12 +16,18 @@ use praxis_filter::{
     FilterAction, FilterError, StreamingResponseBody, StreamingTerminalResponse, TerminalResponse,
 };
 
+use crate::instrumentation::{RequestGuard, downloaded};
+
 /// Header echoing the praxis request id on every response.
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 
-/// The terminal action answering a request with `response`, carrying
+/// The terminal action answering `request` with `response`, carrying
 /// `request_id` in `x-request-id` when it is a valid header value.
-pub(crate) fn terminal(response: ApiResponse, request_id: Option<&str>) -> FilterAction {
+pub(crate) fn terminal(
+    response: ApiResponse,
+    request_id: Option<&str>,
+    mut request: RequestGuard,
+) -> FilterAction {
     let status = if (200..=599).contains(&response.status) {
         response.status
     } else {
@@ -29,6 +37,7 @@ pub(crate) fn terminal(response: ApiResponse, request_id: Option<&str>) -> Filte
         );
         500
     };
+    request.respond(status);
     let mut headers = header_map(response.headers);
     if let Some(id) = request_id.and_then(|id| HeaderValue::from_str(id).ok()) {
         headers.insert(REQUEST_ID_HEADER, id);
@@ -45,6 +54,7 @@ pub(crate) fn terminal(response: ApiResponse, request_id: Option<&str>) -> Filte
                 headers,
                 body: Box::new(FileBody {
                     content: Some(content),
+                    request: Some(request),
                 }),
             }))
         }
@@ -82,6 +92,16 @@ const fn header_name(name: ResponseHeader) -> HeaderName {
 struct FileBody {
     /// The remaining content; `None` once finished, suppressed or cancelled.
     content: Option<FileStream<FileServiceError>>,
+    /// The request being answered; `None` once finished.
+    request: Option<RequestGuard>,
+}
+
+impl FileBody {
+    /// Drop the remaining content and finish the request.
+    fn finish(&mut self) {
+        self.content = None;
+        self.request = None;
+    }
 }
 
 #[async_trait]
@@ -90,24 +110,27 @@ impl StreamingResponseBody for FileBody {
         while let Some(content) = self.content.as_mut() {
             match content.next().await {
                 Some(Ok(chunk)) if chunk.is_empty() => {}
-                Some(Ok(chunk)) => return Ok(Some(chunk)),
+                Some(Ok(chunk)) => {
+                    downloaded(chunk.len());
+                    return Ok(Some(chunk));
+                }
                 Some(Err(error)) => {
-                    self.content = None;
+                    self.finish();
                     return Err(Box::new(error));
                 }
-                None => self.content = None,
+                None => self.finish(),
             }
         }
         Ok(None)
     }
 
     async fn suppress(&mut self) -> Result<(), FilterError> {
-        self.content = None;
+        self.finish();
         Ok(())
     }
 
     async fn cancel(&mut self) {
-        self.content = None;
+        self.finish();
     }
 }
 
@@ -124,7 +147,11 @@ mod tests {
     use futures::stream;
     use praxis_filter::FilterAction;
 
-    use crate::response::terminal;
+    use crate::{instrumentation::RequestGuard, response::terminal};
+
+    fn request() -> RequestGuard {
+        RequestGuard::start("GET", "/v1/files")
+    }
 
     #[test]
     fn json_responses_keep_status_headers_and_body() {
@@ -133,7 +160,8 @@ mod tests {
             "/v1/files",
             &[HttpMethod::Get, HttpMethod::Post],
         );
-        let FilterAction::TerminalResponse(terminal) = terminal(response, Some("req-1")) else {
+        let FilterAction::TerminalResponse(terminal) = terminal(response, Some("req-1"), request())
+        else {
             panic!("expected a terminal response");
         };
         assert_eq!(terminal.status, 405);
@@ -159,7 +187,9 @@ mod tests {
             ],
             body: ApiBody::Json(b"{}".to_vec()),
         };
-        let FilterAction::TerminalResponse(terminal) = terminal(response, Some("bad\nid")) else {
+        let FilterAction::TerminalResponse(terminal) =
+            terminal(response, Some("bad\nid"), request())
+        else {
             panic!("expected a terminal response");
         };
         assert_eq!(terminal.status, 500);
@@ -180,7 +210,8 @@ mod tests {
             headers: vec![(ResponseHeader::ContentLength, "3".to_owned())],
             body: ApiBody::File(Box::pin(stream::iter(chunks))),
         };
-        let FilterAction::StreamingTerminalResponse(mut streaming) = terminal(response, None)
+        let FilterAction::StreamingTerminalResponse(mut streaming) =
+            terminal(response, None, request())
         else {
             panic!("expected a streaming response");
         };
@@ -204,7 +235,8 @@ mod tests {
             headers: Vec::new(),
             body: ApiBody::File(Box::pin(stream::iter(failing))),
         };
-        let FilterAction::StreamingTerminalResponse(mut streaming) = terminal(response, None)
+        let FilterAction::StreamingTerminalResponse(mut streaming) =
+            terminal(response, None, request())
         else {
             panic!("expected a streaming response");
         };
@@ -222,7 +254,8 @@ mod tests {
                 Bytes::from_static(b"x"),
             )]))),
         };
-        let FilterAction::StreamingTerminalResponse(mut streaming) = terminal(response, None)
+        let FilterAction::StreamingTerminalResponse(mut streaming) =
+            terminal(response, None, request())
         else {
             panic!("expected a streaming response");
         };

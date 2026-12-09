@@ -5,7 +5,7 @@ use std::{fmt, path::PathBuf, time::Duration};
 use batch_gateway_core::{files::catalog::CatalogBackendError, secret::Secret};
 use serde::Deserialize;
 use sqlx::{
-    PgPool,
+    PgPool, Postgres, Transaction,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
@@ -49,6 +49,16 @@ const fn default_max_connections() -> u32 {
 const fn default_acquire_timeout() -> Duration {
     Duration::from_secs(10)
 }
+
+/// Opens a request-path catalog transaction: read committed, with a short
+/// lock timeout so a contended tenant quota lock fails fast.
+pub(crate) const BEGIN_REQUEST: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
+     SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '30s'";
+
+/// Opens a worker transaction: read committed, with longer lock and
+/// statement timeouts than the request path.
+pub(crate) const BEGIN_WORKER: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
+     SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'";
 
 /// Settings of the Postgres connection pool.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -140,6 +150,18 @@ impl Database {
     /// removed from its message.
     pub(crate) fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
         CatalogBackendError::new(classify(error), self.redactor.redact(&error.to_string()))
+    }
+
+    /// Open a transaction with `begin`, one of [`BEGIN_REQUEST`] and
+    /// [`BEGIN_WORKER`], in a single round trip.
+    pub(crate) async fn begin(
+        &self,
+        begin: &'static str,
+    ) -> Result<Transaction<'static, Postgres>, CatalogBackendError> {
+        self.pool
+            .begin_with(begin)
+            .await
+            .map_err(|error| self.backend_error(&error))
     }
 }
 

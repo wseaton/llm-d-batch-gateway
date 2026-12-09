@@ -6,8 +6,8 @@
 //! Request-path operations run one conditional statement per transition and
 //! are retried only where a repeat is a no-op by state check:
 //! `create_pending`, `complete_upload`, `fail_upload`, `mark_for_deletion` and
-//! `complete_cleanup`. Claims and sweeps are not retried; the reaper repeats
-//! them on its next pass.
+//! `complete_cleanup`. Reads are retried too. Claims and sweeps are not
+//! retried; the reaper repeats them on its next pass.
 
 mod cleanup;
 mod request;
@@ -27,18 +27,20 @@ use batch_gateway_core::{
     },
     owner::StateOwner,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 use crate::{
-    files::schema::{FilesSchemaError, initialize_files_schema},
-    pool::Database,
+    files::schema::{FilesSchemaError, initialize_files_schema, usage_table},
+    pool::{BEGIN_REQUEST, Database},
     retry::{invalid, with_retry},
     schema::TableName,
 };
 
 /// Postgres-backed file catalog. One table holds every file row across all
-/// tenants; tenant usage is derived as `sum(bytes)` and a per-tenant advisory
-/// lock serializes each tenant's reservations.
+/// tenants. Tenant usage is `sum(bytes)` over the tenant's rows, kept in a
+/// usage ledger: every statement that changes a row's bytes appends the
+/// change, and a reservation folds the tenant's entries into one under a
+/// per-tenant advisory lock that serializes the tenant's reservations.
 ///
 /// Requires Postgres 13 or newer. A delete whose commit acknowledgment is
 /// lost is retried, and the retry finds the row already marked, so the
@@ -49,6 +51,8 @@ pub struct PostgresFileCatalog {
     db: Database,
     /// Files table.
     files: TableName,
+    /// Usage ledger table of `files`.
+    usage: String,
     /// Per-tenant byte limit enforced at reservation time.
     tenant_limit_bytes: i64,
 }
@@ -89,6 +93,7 @@ impl PostgresFileCatalog {
         tracing::info!(files = %files, store = %store, "postgres file catalog initialized");
         Ok(Self {
             db,
+            usage: usage_table(&files),
             files,
             tenant_limit_bytes: limit,
         })
@@ -108,11 +113,6 @@ impl PostgresFileCatalog {
         request::page_sql(self.files.as_str(), query)
     }
 
-    /// The connection pool.
-    fn pool(&self) -> &PgPool {
-        self.db.pool()
-    }
-
     /// A classified catalog error for `error`, with connection secrets
     /// removed.
     fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
@@ -122,19 +122,7 @@ impl PostgresFileCatalog {
     /// Open a transaction with local lock and statement timeouts. The short
     /// lock timeout makes a contended tenant quota lock fail fast.
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, CatalogBackendError> {
-        let mut tx = self
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| self.backend_error(&e))?;
-        sqlx::raw_sql(
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
-             SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '30s'",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| self.backend_error(&e))?;
-        Ok(tx)
+        self.db.begin(BEGIN_REQUEST).await
     }
 }
 
@@ -222,7 +210,7 @@ impl FileCatalog for PostgresFileCatalog {
         owner: &StateOwner,
         id: &FileId,
     ) -> Result<Option<StoredFile>, CatalogError> {
-        backend(request::get_ready(self, owner, id).await)
+        backend(with_retry(|| request::get_ready(self, owner, id)).await)
     }
 
     async fn list_ready(
@@ -230,7 +218,7 @@ impl FileCatalog for PostgresFileCatalog {
         owner: &StateOwner,
         query: &FileListQuery,
     ) -> Result<FilePage, CatalogError> {
-        finish(request::list_ready(self, owner, query).await)
+        finish(with_retry(|| request::list_ready(self, owner, query)).await)
     }
 
     async fn mark_for_deletion(

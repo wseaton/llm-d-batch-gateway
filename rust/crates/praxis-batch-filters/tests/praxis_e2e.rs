@@ -1,7 +1,8 @@
 //! End-to-end tests of the filters inside a praxis-ai server binary linking
 //! this crate, over a disposable Postgres container and a filesystem byte
-//! store. `tests/praxis-ai.sh test` builds the binary and runs them with
-//! `PRAXIS_AI_BIN` set.
+//! store, including the metric families the filters record into the praxis
+//! recorder, read from the praxis admin `/metrics`. `tests/praxis-ai.sh test`
+//! builds the binary and runs them with `PRAXIS_AI_BIN` set.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,6 +11,7 @@
 )]
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -47,6 +49,7 @@ use tokio::process::{Child, Command};
 const TENANT_HEADER: &str = "x-tenant";
 const MAX_JSON_BODY_BYTES: usize = 4096;
 const FILES_TABLE: &str = "e2e_files";
+const DEFAULT_TENANT: &str = "anonymous";
 
 struct Postgres {
     _container: ContainerAsync<GenericImage>,
@@ -120,7 +123,16 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn filter_entry(filter: &str, prefix: &str, postgres_url: &str, root: &Path) -> String {
+fn filter_entry(
+    filter: &str,
+    prefix: &str,
+    default_tenant: Option<&str>,
+    postgres_url: &str,
+    root: &Path,
+) -> String {
+    let default_tenant = default_tenant
+        .map(|tenant| format!("\n          default_tenant: {tenant}"))
+        .unwrap_or_default();
     format!(
         r#"      - filter: {filter}
         conditions:
@@ -129,7 +141,7 @@ fn filter_entry(filter: &str, prefix: &str, postgres_url: &str, root: &Path) -> 
         api:
           max_json_body_bytes: {MAX_JSON_BODY_BYTES}
         tenancy:
-          header: {TENANT_HEADER}
+          header: {TENANT_HEADER}{default_tenant}
         postgres:
           url: "{postgres_url}"
           ssl_mode: disable
@@ -171,14 +183,21 @@ filter_chains:
             value: application/json
         body: '{{"error": "not found"}}'
 "#,
-        files = filter_entry("batch_gateway_files", "/v1/files", postgres_url, root),
-        batches = filter_entry("batch_gateway_batches", "/v1/batches", postgres_url, root),
+        files = filter_entry("batch_gateway_files", "/v1/files", None, postgres_url, root),
+        batches = filter_entry(
+            "batch_gateway_batches",
+            "/v1/batches",
+            Some(DEFAULT_TENANT),
+            postgres_url,
+            root
+        ),
     )
 }
 
 struct Praxis {
     _child: Child,
     base: String,
+    admin: String,
     log: PathBuf,
     client: Client,
 }
@@ -186,11 +205,12 @@ struct Praxis {
 impl Praxis {
     async fn start(dir: &Path, postgres_url: &str) -> Self {
         let port = free_port();
+        let admin_port = free_port();
         let root = dir.join("store");
         let config = dir.join("praxis.yaml");
         std::fs::write(
             &config,
-            praxis_config(port, free_port(), postgres_url, &root),
+            praxis_config(port, admin_port, postgres_url, &root),
         )
         .unwrap();
         let log = dir.join("praxis.log");
@@ -206,6 +226,7 @@ impl Praxis {
         let praxis = Self {
             _child: child,
             base: format!("http://127.0.0.1:{port}"),
+            admin: format!("http://127.0.0.1:{admin_port}"),
             log,
             client: Client::new(),
         };
@@ -228,6 +249,33 @@ impl Praxis {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    async fn scrape(&self) -> Exposition {
+        let response = self
+            .client
+            .get(format!("{}/metrics", self.admin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        Exposition::parse(&response.text().await.unwrap())
+    }
+
+    /// The exposition once no request of the filters is in flight.
+    async fn settled_scrape(&self) -> Exposition {
+        for _ in 0..40 {
+            let exposition = self.scrape().await;
+            if exposition
+                .series("http_requests_in_flight")
+                .values()
+                .all(|value| *value == 0.0)
+            {
+                return exposition;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("requests stayed in flight:\n{:?}", self.scrape().await);
+    }
+
     fn request(&self, method: Method, path: &str, tenant: Option<&str>) -> reqwest::RequestBuilder {
         let builder = self.client.request(method, format!("{}{path}", self.base));
         match tenant {
@@ -235,6 +283,137 @@ impl Praxis {
             None => builder,
         }
     }
+}
+
+type Labels = BTreeMap<String, String>;
+
+/// A Prometheus text exposition: family types and sample values.
+#[derive(Debug)]
+struct Exposition {
+    types: BTreeMap<String, String>,
+    samples: Vec<(String, Labels, f64)>,
+}
+
+impl Exposition {
+    fn parse(text: &str) -> Self {
+        let mut types = BTreeMap::new();
+        let mut samples = Vec::new();
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if let Some(declaration) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = declaration.split_once(' ').unwrap();
+                types.insert(name.to_owned(), kind.to_owned());
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            let value: f64 = value.parse().unwrap();
+            let (name, labels) = match series.split_once('{') {
+                Some((name, rest)) => (name, parse_labels(rest.strip_suffix('}').unwrap())),
+                None => (series, Labels::new()),
+            };
+            samples.push((name.to_owned(), labels, value));
+        }
+        Self { types, samples }
+    }
+
+    fn kind(&self, family: &str) -> Option<&str> {
+        self.types.get(family).map(String::as_str)
+    }
+
+    fn series(&self, name: &str) -> BTreeMap<Labels, f64> {
+        self.samples
+            .iter()
+            .filter(|(sample, _labels, _value)| sample == name)
+            .map(|(_name, labels, value)| (labels.clone(), *value))
+            .collect()
+    }
+
+    fn names(&self) -> BTreeSet<&str> {
+        self.samples
+            .iter()
+            .map(|(name, _labels, _value)| name.as_str())
+            .collect()
+    }
+}
+
+fn parse_labels(text: &str) -> Labels {
+    let mut labels = Labels::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (name, after) = rest.split_once("=\"").unwrap();
+        let mut value = String::new();
+        let mut chars = after.char_indices();
+        let end = loop {
+            match chars.next().unwrap() {
+                (_, '\\') => value.push(chars.next().unwrap().1),
+                (index, '"') => break index,
+                (_, other) => value.push(other),
+            }
+        };
+        labels.insert(name.to_owned(), value);
+        rest = after
+            .get(end + 1..)
+            .unwrap()
+            .strip_prefix(',')
+            .unwrap_or_default();
+    }
+    labels
+}
+
+fn labels(pairs: &[(&str, &str)]) -> Labels {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn request_series(requests: &[(&str, &str, &str, f64)]) -> BTreeMap<Labels, f64> {
+    requests
+        .iter()
+        .map(|(method, path, status, count)| {
+            (
+                labels(&[("method", method), ("path", path), ("status", status)]),
+                *count,
+            )
+        })
+        .collect()
+}
+
+/// The HTTP families hold exactly `requests`, as `(method, path, status,
+/// count)`, with every request finished. The duration is a summary: the
+/// praxis recorder configures no buckets for it.
+fn assert_requests(exposition: &Exposition, requests: &[(&str, &str, &str, f64)]) {
+    let expected = request_series(requests);
+    assert_eq!(exposition.kind("http_requests_total"), Some("counter"));
+    assert_eq!(exposition.series("http_requests_total"), expected);
+    assert_eq!(
+        exposition.kind("http_request_duration_seconds"),
+        Some("summary")
+    );
+    assert_eq!(
+        exposition.series("http_request_duration_seconds_count"),
+        expected
+    );
+    assert_eq!(
+        exposition
+            .series("http_request_duration_seconds_sum")
+            .keys()
+            .collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !exposition
+            .names()
+            .contains("http_request_duration_seconds_bucket")
+    );
+    assert_eq!(exposition.kind("http_requests_in_flight"), Some("gauge"));
+    let in_flight: BTreeMap<Labels, f64> = requests
+        .iter()
+        .map(|(method, path, _status, _count)| (labels(&[("method", method), ("path", path)]), 0.0))
+        .collect();
+    assert_eq!(exposition.series("http_requests_in_flight"), in_flight);
 }
 
 async fn json_of(response: Response) -> (StatusCode, reqwest::header::HeaderMap, Value) {
@@ -727,6 +906,90 @@ async fn files_and_batches_are_served_inside_praxis() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _headers, body) = json_of(
+        praxis
+            .request(Method::GET, "/v1/batches", None)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the batches filter serves the default tenant: {body}"
+    );
+    assert_eq!(body["data"], json!([]));
+
+    let exposition = praxis.settled_scrape().await;
+    assert_requests(
+        &exposition,
+        &[
+            ("PUT", "/v1/files", "405", 1.0),
+            ("PATCH", "/v1/batches/{batch_id}", "405", 1.0),
+            ("GET", "/v1/files", "401", 1.0),
+            ("GET", "/v1/files", "200", 3.0),
+            ("GET", "/v1/files", "400", 1.0),
+            ("GET", "/v1/files/{file_id}", "200", 1.0),
+            ("GET", "/v1/files/{file_id}", "404", 1.0),
+            ("GET", "/v1/files/{file_id}/content", "200", 2.0),
+            ("GET", "/v1/files/{file_id}/content", "404", 1.0),
+            ("POST", "/v1/files", "200", 2.0),
+            ("POST", "/v1/files", "400", 3.0),
+            ("DELETE", "/v1/files/{file_id}", "200", 1.0),
+            ("GET", "/v1/batches", "200", 3.0),
+            ("POST", "/v1/batches", "400", 1.0),
+            ("POST", "/v1/batches", "200", 1.0),
+            ("GET", "/v1/batches/{batch_id}", "200", 1.0),
+            ("GET", "/v1/batches/{batch_id}", "404", 1.0),
+            ("POST", "/v1/batches/{batch_id}/cancel", "200", 1.0),
+        ],
+    );
+    assert_eq!(
+        exposition.kind("file_storage_operations_total"),
+        Some("counter")
+    );
+    assert_eq!(
+        exposition.series("file_storage_operations_total"),
+        BTreeMap::from([
+            (
+                labels(&[
+                    ("operation", "store"),
+                    ("component", "apiserver"),
+                    ("status", "success")
+                ]),
+                2.0
+            ),
+            (
+                labels(&[
+                    ("operation", "retrieve"),
+                    ("component", "apiserver"),
+                    ("status", "success")
+                ]),
+                2.0
+            ),
+        ]),
+        "uploads store, downloads retrieve, and a deleted file's bytes are left to the gc role"
+    );
+    #[expect(clippy::cast_precision_loss, reason = "a few bytes")]
+    let bytes = (2 * INPUT.len()) as f64;
+    for (family, value) in [
+        ("batch_gateway_file_upload_bytes_total", bytes),
+        ("batch_gateway_file_download_bytes_total", bytes),
+        ("batch_gateway_default_tenant_requests_total", 1.0),
+    ] {
+        assert_eq!(exposition.kind(family), Some("counter"), "{family}");
+        assert_eq!(
+            exposition.series(family),
+            BTreeMap::from([(Labels::new(), value)]),
+            "{family}"
+        );
+    }
+    assert!(
+        exposition.names().contains("praxis_http_requests_total"),
+        "the filters record into the praxis recorder"
+    );
 }
 
 #[tokio::test]
@@ -774,6 +1037,20 @@ async fn unreachable_postgres_answers_503_without_breaking_other_routes() {
         "405 needs no services"
     );
     assert_eq!(headers["allow"], "POST, GET");
+
+    let exposition = praxis.settled_scrape().await;
+    assert_requests(
+        &exposition,
+        &[
+            ("GET", "/v1/files", "503", 1.0),
+            ("PUT", "/v1/batches", "405", 1.0),
+        ],
+    );
+    assert!(
+        exposition
+            .series("file_storage_operations_total")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

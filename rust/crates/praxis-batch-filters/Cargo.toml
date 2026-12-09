@@ -22,6 +22,7 @@ batch-gateway-core = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+metrics = { workspace = true }
 multer = { workspace = true }
 praxis-filter = { workspace = true }
 serde = { workspace = true }
@@ -32,6 +33,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 batch-gateway-postgres = { workspace = true }
+metrics-util = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

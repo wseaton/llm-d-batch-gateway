@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context;
 use clap::Parser;
 
-use crate::allowlist::Allowlist;
+use crate::allowlist::{Allowlist, RightKind};
 use crate::client::GatewayClient;
 use crate::clock::Nanos;
 use crate::context::PollSettings;
@@ -52,6 +52,10 @@ struct Cli {
     /// Base URL of the gateway under test.
     #[arg(long, env = "DIFFTEST_RIGHT", default_value = "http://127.0.0.1:18180")]
     right: String,
+    /// Kind of the gateway under test; allowlist entries limited to another
+    /// kind are ignored.
+    #[arg(long, env = "DIFFTEST_RIGHT_KIND", value_enum, default_value_t = RightKind::Standalone)]
+    right_kind: RightKind,
     /// Tenant header sent to the left gateway.
     #[arg(long, default_value = "X-MaaS-Username")]
     left_tenant_header: String,
@@ -180,7 +184,8 @@ async fn run(mut cli: Cli) -> anyhow::Result<ExitCode> {
         Allowlist::empty()
     } else {
         Allowlist::load(&cli.allowlist)?
-    };
+    }
+    .for_right_kind(cli.right_kind);
     let request_timeout = Duration::from_secs(cli.request_timeout_secs);
     let left = Target {
         side: Side::Left,

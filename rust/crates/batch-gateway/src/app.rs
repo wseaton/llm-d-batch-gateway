@@ -4,7 +4,10 @@ use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
 use batch_gateway_config::services::{ServiceSet, ServiceSetError};
-use batch_gateway_core::sealing::{Sealer, SealingConfigError};
+use batch_gateway_core::{
+    files::store::observed::{ObservedFileStore, StoreComponent},
+    sealing::{Sealer, SealingConfigError},
+};
 use batch_gateway_postgres::{
     batches::{
         schema as batch_schema,
@@ -31,10 +34,9 @@ use crate::{
     gc::{FileSweep, Gc, OrphanedOutputSweep, StrandedLedgerSweep},
     http::{self, ApiState, UploadTasks},
     listener::{self, Listener, Tls, TlsError},
-    metrics::{Metrics, MetricsError, StoreComponent},
+    metrics::{Metrics, MetricsError},
     observability::{self, ObservabilityState},
     shutdown::{Shutdown, ShutdownTrigger},
-    store::ObservedFileStore,
 };
 
 /// The process could not start.
@@ -225,7 +227,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         services
             .files_over(Arc::new(ObservedFileStore::new(
                 Arc::clone(&services.store) as _,
-                metrics.clone(),
+                Arc::new(metrics.clone()),
                 component,
             )))
             .map_err(StartupError::Services)

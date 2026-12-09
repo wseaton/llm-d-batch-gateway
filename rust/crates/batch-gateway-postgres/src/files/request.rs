@@ -67,40 +67,39 @@ pub(crate) fn record_from_row(row: &PgRow) -> Result<FileInfo, CatalogBackendErr
 }
 
 /// One attempt of `create_pending`. A reserving upload takes the tenant
-/// quota lock, accepts an identical retry, then reserves
-/// `min(max_bytes, remaining quota)`, which is zero for a tenant at its
-/// limit. An upload charged on completion reserves nothing and skips the
-/// lock.
+/// quota lock, then in one statement folds the tenant's usage ledger and
+/// inserts the row with `min(max_bytes, remaining quota)` reserved, which is
+/// zero for a tenant at its limit. An upload charged on completion reserves
+/// nothing and skips the lock. When the ID exists, an identical retry gets
+/// the existing reservation and anything else is a conflict.
 pub(crate) async fn create_pending_once(c: &PostgresFileCatalog, file: &NewFile) -> Attempt<u64> {
-    let tenant = file.owner.tenant_id();
     let abandon_after = secs_ceil(file.abandon_after)?;
     let mut tx = c.begin().await?;
-    if let FileCharge::Reserve { .. } = file.charge {
-        sqlx::query(QUOTA_LOCK_SQL)
-            .bind(c.files.as_str())
-            .bind(tenant)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| c.backend_error(&e))?;
-    }
-    if let Some(outcome) = identical_pending(c, &mut tx, file).await? {
-        return Ok(outcome);
-    }
-    let reserve = match file.charge {
+    let inserted = match file.charge {
         FileCharge::Reserve { max_bytes } => {
-            let used = tenant_usage(c, &mut tx, tenant).await?;
-            let remaining = c.tenant_limit_bytes.saturating_sub(used).max(0);
-            remaining.min(i64::try_from(max_bytes).unwrap_or(i64::MAX))
+            sqlx::query(QUOTA_LOCK_SQL)
+                .bind(c.files.as_str())
+                .bind(file.owner.tenant_id())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| c.backend_error(&e))?;
+            let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+            insert_reserved(c, &mut tx, file, max_bytes, abandon_after).await
         }
-        FileCharge::OnCompletion => 0,
+        FileCharge::OnCompletion => insert_unreserved(c, &mut tx, file, abandon_after).await,
     };
-    match insert_pending(c, &mut tx, file, reserve, abandon_after).await {
-        Ok(()) => {}
+    let reserved = match inserted {
+        Ok(Some(reserved)) => reserved,
+        Ok(None) => {
+            return Ok(identical_pending(c, &mut tx, file)
+                .await?
+                .unwrap_or(Err(Domain::Conflict)));
+        }
         Err(e) if is_unique_violation(&e) => return Ok(Err(Domain::Conflict)),
         Err(e) => return Err(c.backend_error(&e)),
-    }
+    };
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
-    Ok(Ok(to_u64(reserve, "reserve")?))
+    Ok(Ok(to_u64(reserved, "reserve")?))
 }
 
 /// If a row with the same `id` exists: its reservation when it is a pending
@@ -143,34 +142,59 @@ async fn identical_pending(
     Ok(Some(Ok(to_u64(bytes, "bytes")?)))
 }
 
-/// The tenant's usage: `sum(bytes)` over all its rows.
-async fn tenant_usage(
-    c: &PostgresFileCatalog,
-    tx: &mut Tx<'_>,
-    tenant: &str,
-) -> Result<i64, CatalogBackendError> {
-    sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT coalesce(sum(bytes), 0)::bigint FROM {} WHERE tenant_id = $1",
-        c.files
-    )))
-    .bind(tenant)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| c.backend_error(&e))
-}
-
-/// Insert the pending row, abandoned `abandon_after` seconds from now.
-async fn insert_pending(
+/// Fold the tenant's usage ledger into one entry and insert the pending row
+/// reserving `min(max_bytes, remaining quota)`, adding the reservation to the
+/// folded entry. `None` when a row with the same ID exists. Runs under the
+/// tenant quota lock, so the fold sees every earlier reservation.
+async fn insert_reserved(
     c: &PostgresFileCatalog,
     tx: &mut Tx<'_>,
     file: &NewFile,
-    reserve: i64,
+    max_bytes: i64,
     abandon_after: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(AssertSqlSafe(format!(
+) -> Result<Option<i64>, sqlx::Error> {
+    let (files, usage) = (&c.files, &c.usage);
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "WITH folded AS (DELETE FROM {usage} WHERE tenant_id = $2 RETURNING bytes), \
+              used AS (SELECT coalesce(sum(bytes), 0)::bigint AS bytes FROM folded), \
+              inserted AS ( \
+                INSERT INTO {files} (id, tenant_id, owner_issuer, owner_subject, storage_key, \
+                                     filename, state, bytes, charge_on_completion, abandon_at) \
+                SELECT $1, $2, $3, $4, $5, $6, 'pending', \
+                       least(greatest($7 - used.bytes, 0), $8), false, {NOW} + $9 FROM used \
+                ON CONFLICT (id) DO NOTHING RETURNING bytes), \
+              total AS (SELECT used.bytes + coalesce((SELECT bytes FROM inserted), 0) AS bytes \
+                        FROM used), \
+              recorded AS (INSERT INTO {usage} (tenant_id, bytes) \
+                           SELECT $2, bytes FROM total WHERE bytes <> 0) \
+         SELECT bytes FROM inserted"
+    )))
+    .bind(file.id.as_str())
+    .bind(file.owner.tenant_id())
+    .bind(file.owner.issuer())
+    .bind(file.owner.subject())
+    .bind(&file.storage_key)
+    .bind(&file.filename)
+    .bind(c.tenant_limit_bytes)
+    .bind(max_bytes)
+    .bind(abandon_after)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Insert a pending row charged on completion, reserving nothing. `None`
+/// when a row with the same ID exists.
+async fn insert_unreserved(
+    c: &PostgresFileCatalog,
+    tx: &mut Tx<'_>,
+    file: &NewFile,
+    abandon_after: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
         "INSERT INTO {} (id, tenant_id, owner_issuer, owner_subject, storage_key, filename, state, \
          bytes, charge_on_completion, abandon_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, {NOW} + $9)",
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0, true, {NOW} + $7) \
+         ON CONFLICT (id) DO NOTHING RETURNING bytes",
         c.files
     )))
     .bind(file.id.as_str())
@@ -179,15 +203,14 @@ async fn insert_pending(
     .bind(file.owner.subject())
     .bind(&file.storage_key)
     .bind(&file.filename)
-    .bind(reserve)
-    .bind(matches!(file.charge, FileCharge::OnCompletion))
     .bind(abandon_after)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
-    .map(|_| ())
 }
 
-/// One attempt of `complete_upload`.
+/// One attempt of `complete_upload`: one statement locks the row, moves it
+/// to ready with the actual size, and appends the difference from the bytes
+/// the locked row held to the usage ledger.
 pub(crate) async fn complete_upload_once(
     c: &PostgresFileCatalog,
     owner: &StateOwner,
@@ -196,13 +219,22 @@ pub(crate) async fn complete_upload_once(
 ) -> Attempt<FileInfo> {
     let actual = to_i64(completion.bytes, "bytes")?;
     let expires_after = completion.expires_after.map(secs_ceil).transpose()?;
+    let (files, usage) = (&c.files, &c.usage);
     let mut tx = c.begin().await?;
     let updated = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {} SET state = 'ready', bytes = $3, purpose = $4, \
-         expires_at = CASE WHEN $5::bigint IS NULL THEN NULL ELSE created_at + $5::bigint END \
-         WHERE tenant_id = $1 AND id = $2 AND state = 'pending' AND (charge_on_completion OR bytes >= $3) \
-         RETURNING {RECORD_COLUMNS}",
-        c.files
+        "WITH previous AS MATERIALIZED ( \
+           SELECT id, bytes FROM {files} WHERE tenant_id = $1 AND id = $2 FOR UPDATE), \
+         completed AS ( \
+           UPDATE {files} f SET state = 'ready', bytes = $3, purpose = $4, \
+             expires_at = CASE WHEN $5::bigint IS NULL THEN NULL ELSE f.created_at + $5::bigint END \
+           FROM previous \
+           WHERE f.tenant_id = $1 AND f.id = $2 AND f.id = previous.id AND f.state = 'pending' \
+             AND (f.charge_on_completion OR f.bytes >= $3) \
+           RETURNING f.id, f.bytes, f.created_at, f.expires_at, f.filename, f.purpose, f.tenant_id, \
+                     f.bytes - previous.bytes AS charge), \
+         charged AS (INSERT INTO {usage} (tenant_id, bytes) \
+                     SELECT tenant_id, charge FROM completed WHERE charge <> 0) \
+         SELECT {RECORD_COLUMNS} FROM completed"
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())

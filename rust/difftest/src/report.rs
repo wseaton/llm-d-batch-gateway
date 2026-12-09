@@ -226,7 +226,8 @@ pub fn evaluate(
     for run in runs {
         let metrics_verdict = run.windows.as_ref().map(|windows| {
             for (flag, entry) in metric_exercised.iter_mut().zip(allowlist.metrics()) {
-                *flag |= entry.scenario.as_deref() == Some(run.name);
+                *flag |= entry.applies_to(allowlist.right_kind())
+                    && entry.scenario.as_deref() == Some(run.name);
             }
             let unmasked = compared
                 .iter()
@@ -247,7 +248,7 @@ pub fn evaluate(
             verdict
         });
         for (flag, entry) in exercised.iter_mut().zip(allowlist.entries()) {
-            *flag |= entry.scenario.matches(run.name);
+            *flag |= entry.applies_to(allowlist.right_kind()) && entry.scenario.matches(run.name);
         }
         let left_side = side_report(run.left);
         let right_side = side_report(run.right);
@@ -306,7 +307,8 @@ pub fn evaluate(
         .collect();
     let metrics = metrics.map(|metrics| {
         for (flag, entry) in metric_exercised.iter_mut().zip(allowlist.metrics()) {
-            *flag |= entry.check.is_family_level()
+            *flag |= entry.applies_to(allowlist.right_kind())
+                && entry.check.is_family_level()
                 && (metrics.left.contains(&entry.family) || metrics.right.contains(&entry.family));
         }
         let families = judge_metrics(

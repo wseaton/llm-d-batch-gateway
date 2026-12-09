@@ -80,7 +80,9 @@ llm-d-async requirements:
 share batches through Postgres leases, each running up to `worker.max_concurrent_batches`. `gc`
 needs one replica; more are safe. To run everything in one process, disable `api`, `worker` and
 `gc` and enable `combined`. Budget Postgres connections: pods times `postgres.max_connections`,
-plus `worker.transport.max_connections` per worker pod on `sql`. The filesystem store needs a
+plus, for each worker pod on `sql`, `worker.transport.max_connections` (default 8) for every
+distinct request queue in `worker.routing`: the worker opens one pool per queue against
+`worker.transport.url`. The filesystem store needs a
 single combined replica and a volume (`extraVolumes`, `extraVolumeMounts`).
 
 ## Embedded in praxis

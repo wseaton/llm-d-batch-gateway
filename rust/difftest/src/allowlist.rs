@@ -1,6 +1,7 @@
 //! The allowlist of intentional differences between the left and right
 //! gateways: transcript entries, and metrics entries that name one family
-//! exactly.
+//! exactly. An entry may be limited to one kind of right-hand gateway; it
+//! neither covers nor goes stale in runs against the other kind.
 
 use std::path::Path;
 
@@ -41,6 +42,22 @@ pub enum AllowlistError {
         /// What is wrong.
         problem: &'static str,
     },
+}
+
+/// The kind of gateway on the right-hand side of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum RightKind {
+    /// The standalone `batch-gateway` binary.
+    #[default]
+    Standalone,
+    /// The filters embedded in praxis-ai.
+    Praxis,
+}
+
+/// Whether an entry limited to `only` applies to a run against `kind`.
+fn applies(only: Option<RightKind>, kind: RightKind) -> bool {
+    only.is_none_or(|only| only == kind)
 }
 
 /// A scenario or step name pattern: an exact name, or `*` for any.
@@ -109,6 +126,10 @@ pub struct AllowEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub right: Option<Value>,
+    /// The kind of right-hand gateway the entry is limited to; every kind
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_kind: Option<RightKind>,
     /// One sentence explaining why the difference is intended.
     pub reason: String,
 }
@@ -118,6 +139,11 @@ fn present_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Va
 }
 
 impl AllowEntry {
+    /// Reports whether this entry applies to runs against `kind`.
+    pub fn applies_to(&self, kind: RightKind) -> bool {
+        applies(self.right_kind, kind)
+    }
+
     /// Reports whether this entry covers `difference` in `scenario`.
     pub fn covers(&self, scenario: &str, difference: &Difference) -> bool {
         self.scenario.matches(scenario)
@@ -165,11 +191,20 @@ pub struct MetricEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub right: Option<Value>,
+    /// The kind of right-hand gateway the entry is limited to; every kind
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_kind: Option<RightKind>,
     /// One sentence explaining why the difference is intended.
     pub reason: String,
 }
 
 impl MetricEntry {
+    /// Reports whether this entry applies to runs against `kind`.
+    pub fn applies_to(&self, kind: RightKind) -> bool {
+        applies(self.right_kind, kind)
+    }
+
     /// Reports whether this entry covers `difference`, found in `scenario`
     /// or, for family checks, over the whole run.
     pub fn covers(&self, scenario: Option<&str>, difference: &MetricDifference) -> bool {
@@ -214,11 +249,13 @@ struct AllowlistFile {
     metrics: Vec<MetricEntry>,
 }
 
-/// A loaded allowlist.
+/// A loaded allowlist, applied to runs against one kind of right-hand
+/// gateway.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Allowlist {
     entries: Vec<AllowEntry>,
     metrics: Vec<MetricEntry>,
+    right_kind: RightKind,
 }
 
 impl Allowlist {
@@ -262,7 +299,22 @@ impl Allowlist {
         Ok(Self {
             entries: file.entries,
             metrics: file.metrics,
+            right_kind: RightKind::default(),
         })
+    }
+
+    /// This allowlist applied to runs against `kind`.
+    #[must_use]
+    pub fn for_right_kind(self, kind: RightKind) -> Self {
+        Self {
+            right_kind: kind,
+            ..self
+        }
+    }
+
+    /// The kind of right-hand gateway the allowlist is applied to.
+    pub fn right_kind(&self) -> RightKind {
+        self.right_kind
     }
 
     /// All entries, in file order.
@@ -270,11 +322,12 @@ impl Allowlist {
         &self.entries
     }
 
-    /// Index of the first entry covering `difference` in `scenario`.
+    /// Index of the first applicable entry covering `difference` in
+    /// `scenario`.
     pub fn find(&self, scenario: &str, difference: &Difference) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| entry.covers(scenario, difference))
+        self.entries.iter().position(|entry| {
+            entry.applies_to(self.right_kind) && entry.covers(scenario, difference)
+        })
     }
 
     /// All metrics entries, in file order.
@@ -282,15 +335,15 @@ impl Allowlist {
         &self.metrics
     }
 
-    /// Index of the first metrics entry covering `difference`.
+    /// Index of the first applicable metrics entry covering `difference`.
     pub fn find_metric(
         &self,
         scenario: Option<&str>,
         difference: &MetricDifference,
     ) -> Option<usize> {
-        self.metrics
-            .iter()
-            .position(|entry| entry.covers(scenario, difference))
+        self.metrics.iter().position(|entry| {
+            entry.applies_to(self.right_kind) && entry.covers(scenario, difference)
+        })
     }
 }
 
@@ -298,7 +351,7 @@ impl Allowlist {
 mod tests {
     use serde_json::{Value, json};
 
-    use crate::allowlist::{Allowlist, AllowlistError, NamePattern};
+    use crate::allowlist::{Allowlist, AllowlistError, NamePattern, RightKind};
     use crate::diff::{DiffKind, Difference};
     use crate::metrics::{Labels, MetricCheck, MetricDifference};
     use crate::runner::Side;
@@ -568,6 +621,58 @@ mod tests {
             allowlist.find_metric(Some("batches-happy-path"), &gauge(Side::Left)),
             None
         );
+    }
+
+    #[test]
+    fn entries_limited_to_a_right_kind_cover_only_its_runs() {
+        let raw = r#"{
+            "entries": [
+                {"scenario": "*", "step": "*", "path": "/status", "right_kind": "praxis", "reason": "praxis"},
+                {"scenario": "*", "step": "*", "path": "/status", "reason": "any"}
+            ],
+            "metrics": [
+                {"check": "family_missing_on_left", "family": "praxis_http_requests_total",
+                 "right_kind": "praxis", "reason": "praxis"},
+                {"check": "family_missing_on_right", "family": "jobs_processed_total",
+                 "right_kind": "standalone", "reason": "standalone"}
+            ]
+        }"#;
+        let status = difference("s", "/status", DiffKind::ValueMismatch, json!(1), json!(2));
+        let praxis_family = metric(
+            MetricCheck::FamilyMissingOnLeft,
+            "praxis_http_requests_total",
+            &[],
+            None,
+            None,
+            None,
+        );
+        let worker_family = metric(
+            MetricCheck::FamilyMissingOnRight,
+            "jobs_processed_total",
+            &[],
+            None,
+            None,
+            None,
+        );
+
+        let standalone = Allowlist::from_json(raw).unwrap();
+        assert_eq!(standalone.right_kind(), RightKind::Standalone);
+        assert_eq!(standalone.find("x", &status), Some(1));
+        assert_eq!(standalone.find_metric(None, &praxis_family), None);
+        assert_eq!(standalone.find_metric(None, &worker_family), Some(1));
+
+        let praxis = Allowlist::from_json(raw)
+            .unwrap()
+            .for_right_kind(RightKind::Praxis);
+        assert_eq!(praxis.find("x", &status), Some(0));
+        assert_eq!(praxis.find_metric(None, &praxis_family), Some(0));
+        assert_eq!(praxis.find_metric(None, &worker_family), None);
+
+        let bad = r#"{"entries": [{"scenario": "*", "step": "*", "path": "/status", "right_kind": "sidecar", "reason": "r"}]}"#;
+        assert!(matches!(
+            Allowlist::from_json(bad),
+            Err(AllowlistError::Parse(_))
+        ));
     }
 
     #[test]

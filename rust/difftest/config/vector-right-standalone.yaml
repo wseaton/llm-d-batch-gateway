@@ -1,0 +1,12 @@
+# The `right` source of config/vector.yaml for the standalone gateway: the
+# rust-gateway service of the stack.
+
+sources:
+  right:
+    type: prometheus_scrape
+    endpoints:
+      - http://rust-gateway:9090/metrics
+    scrape_interval_secs: 1
+    scrape_timeout_secs: 0.9
+    instance_tag: instance
+    endpoint_tag: endpoint

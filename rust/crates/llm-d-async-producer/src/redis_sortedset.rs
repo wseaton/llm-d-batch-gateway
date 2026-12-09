@@ -119,7 +119,8 @@ struct Scripts {
 /// the script writes (`LOADING`, `BUSY`, `NOSCRIPT`, `READONLY`, `OOM`, `MISCONF`,
 /// `NOREPLICAS`, `MASTERDOWN`, `TRYAGAIN`, `CLUSTERDOWN`, `NOAUTH`, `NOPERM`, `WRONGPASS`) are
 /// [`SubmitOutcome::Unknown`], any other error is [`SubmitOutcome::Rejected`]. Same-token
-/// idempotency rests on the worker's enqueue guard key, which lives two minutes.
+/// idempotency rests on the enqueue guard key the submit script sets with `SET NX` as its first
+/// command, which lives two minutes.
 ///
 /// `receive` reads the pending list length, then leases through one pipeline of receive-script
 /// calls. If that pipeline's reply is lost, the leases it took are stranded until their TTL

@@ -11,8 +11,14 @@ use batch_gateway_config::{
     sections::ServiceSettings,
     services::{ServiceSet, ServiceSetError},
 };
-use batch_gateway_core::{api::service::Api, sealing::Sealer};
+use batch_gateway_core::{
+    api::service::Api,
+    files::store::observed::{ObservedFileStore, StoreComponent},
+    sealing::Sealer,
+};
 use tokio::sync::OnceCell;
+
+use crate::instrumentation::{self, FacadeStoreObserver};
 
 /// Time after a failed start during which requests fail at once instead of
 /// starting again.
@@ -85,20 +91,30 @@ impl Services {
             .is_some_and(|failed| failed.elapsed() < RETRY_AFTER)
     }
 
-    /// Connect to Postgres and the byte store, open the catalogs and build
-    /// the operations.
+    /// Connect to Postgres and the byte store, open the catalogs, build the
+    /// operations over a byte store counting its operations and register
+    /// the metric families with the praxis recorder, which is installed by
+    /// the time a request arrives.
     async fn start(&self) -> Result<Arc<Api>, StartError> {
         let services = ServiceSet::start(&self.settings)
             .await
             .map_err(StartError::Services)?;
+        let files = services
+            .files_over(Arc::new(ObservedFileStore::new(
+                Arc::clone(&services.store) as _,
+                Arc::new(FacadeStoreObserver),
+                StoreComponent::Apiserver,
+            )))
+            .map_err(StartError::Services)?;
         let api = services
-            .api(Arc::clone(&self.sealer))
+            .api_over(Arc::clone(&self.sealer), files)
             .map_err(StartError::Services)?;
         tracing::info!(
             files = %self.settings.files_table,
             batches = %self.settings.batches_table,
             "batch gateway services started"
         );
+        instrumentation::register();
         Ok(Arc::new(api))
     }
 }

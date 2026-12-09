@@ -33,6 +33,8 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 futures = "0.3.34"
 http = "1.6.0"
 hyper-util = { version = "0.1.21", default-features = false, features = ["server", "server-auto", "server-graceful", "service", "http1", "http2", "tokio"] }
+metrics = "0.24.6"
+metrics-util = { version = "0.20.4", default-features = false, features = ["debugging"] }
 multer = "3.1.0"
 object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws-base", "gcp-base"] }
 openssl = "0.10.82"

@@ -310,6 +310,22 @@ pub fn route_label(path: &str) -> Option<&'static str> {
     Resource::parse(path).map(|(resource, _id)| resource.template())
 }
 
+/// The method label of a request for metrics and spans: a standard method
+/// by name, anything else as `OTHER`, so the label set stays bounded.
+#[must_use]
+pub fn method_label(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "PATCH" => "PATCH",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 /// The API a request path (without its query string) belongs to, or `None`
 /// for a path outside the route table.
 #[must_use]
@@ -323,8 +339,28 @@ mod tests {
 
     use crate::api::routes::{
         ApiFamily, HttpMethod, MatchedRoute, Operation, RequestBodyKind, RouteMatch, allow_header,
-        match_route, route_family, route_label,
+        match_route, method_label, route_family, route_label,
     };
+
+    #[test]
+    fn methods_outside_the_standard_set_share_one_label() {
+        for (method, label) in [
+            ("GET", "GET"),
+            ("POST", "POST"),
+            ("PUT", "PUT"),
+            ("DELETE", "DELETE"),
+            ("PATCH", "PATCH"),
+            ("HEAD", "HEAD"),
+            ("OPTIONS", "OPTIONS"),
+            ("TRACE", "OTHER"),
+            ("CONNECT", "OTHER"),
+            ("PURGE", "OTHER"),
+            ("get", "OTHER"),
+            ("", "OTHER"),
+        ] {
+            assert_eq!(method_label(method), label, "{method:?}");
+        }
+    }
 
     #[test]
     fn route_families_follow_the_path() {

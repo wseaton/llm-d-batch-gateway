@@ -24,7 +24,10 @@ use batch_gateway_core::{
     secret::Secret,
 };
 use batch_gateway_postgres::{
-    files::{PostgresFileCatalog, schema::files_table},
+    files::{
+        PostgresFileCatalog,
+        schema::{files_table, usage_table},
+    },
     pool::{Database, PostgresSettings, SslMode},
 };
 use sqlx::{AssertSqlSafe, PgPool};
@@ -120,14 +123,40 @@ impl Postgres {
 
     /// A tenant's usage: `sum(bytes)` over its rows.
     pub async fn usage(&self, catalog: &PostgresFileCatalog, tenant: &str) -> i64 {
-        sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT coalesce(sum(bytes), 0)::bigint FROM {} WHERE tenant_id = $1",
-            catalog.table()
+        let (rows, ledger): (i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT (SELECT coalesce(sum(bytes), 0)::bigint FROM {} WHERE tenant_id = $1), \
+                    (SELECT coalesce(sum(bytes), 0)::bigint FROM {} WHERE tenant_id = $1)",
+            catalog.table(),
+            usage_table(catalog.table())
         )))
         .bind(tenant)
         .fetch_one(&self.pool)
         .await
-        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ledger, rows,
+            "the usage ledger of {tenant} disagrees with its rows"
+        );
+        rows
+    }
+
+    /// Assert the usage ledger agrees with `sum(bytes)` for every tenant.
+    pub async fn assert_ledger_matches_rows(&self, catalog: &PostgresFileCatalog) {
+        let mismatched: Vec<(String, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT tenant_id, coalesce(f.bytes, 0)::bigint, coalesce(u.bytes, 0)::bigint \
+             FROM (SELECT tenant_id, sum(bytes) AS bytes FROM {} GROUP BY tenant_id) f \
+             FULL JOIN (SELECT tenant_id, sum(bytes) AS bytes FROM {} GROUP BY tenant_id) u \
+             USING (tenant_id) WHERE coalesce(f.bytes, 0) <> coalesce(u.bytes, 0)",
+            catalog.table(),
+            usage_table(catalog.table())
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert!(
+            mismatched.is_empty(),
+            "(tenant, rows, ledger): {mismatched:?}"
+        );
     }
 
     /// Assert no tenant is over `limit`.
@@ -140,6 +169,7 @@ impl Postgres {
         .await
         .unwrap();
         assert_eq!(over, 0, "a tenant is over its quota");
+        self.assert_ledger_matches_rows(catalog).await;
     }
 
     /// `(state, bytes)` of a row, if it exists.

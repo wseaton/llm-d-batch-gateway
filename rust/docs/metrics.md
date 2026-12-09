@@ -151,12 +151,12 @@ Where the Rust machinery differs, the Go family keeps its meaning as follows.
   used up).
 - **Cancellation.** `finalizing` never occurs: the API does not accept a cancel of a finalizing
   batch. A queued batch is cancelled by the API directly and records nothing, as in Go.
-- **File storage.** Every byte store operation of a role is counted through an
-  `ObservedFileStore` with that role's component: `apiserver` for the API, `processor` for the
-  worker, `garbage-collector` for the gc role. `store` counts a committed write, `retrieve` an
-  opened read, `delete` a deletion. The object store client retries transient failures itself
-  and does not report attempts, so `retry` never occurs and `exhausted` counts the transient
-  failures left after its retries. `delete_prefix` never occurs. Two mechanics differ from Go and
+- **File storage.** Every byte store operation of a role is counted through the core
+  `ObservedFileStore` (`batch_gateway_core::files::store::observed`) with that role's component:
+  `apiserver` for the API, `processor` for the worker, `garbage-collector` for the gc role.
+  `store` counts a committed write, `retrieve` an opened read, `delete` a deletion. The object
+  store client retries transient failures itself and does not report attempts, so `retry` never
+  occurs and `exhausted` counts the transient failures left after its retries. `delete_prefix` never occurs. Two mechanics differ from Go and
   show in the counts: the API marks a deleted file and the gc role deletes its bytes (Go's
   apiserver deletes them in the request), and the worker writes each output and error file once
   (Go's processor stores and reads back one object per result and deletes them by prefix).
@@ -189,24 +189,64 @@ The Rust chart does not ship alert rules.
 
 ## Praxis
 
-`praxis-batch-filters` runs the API inside praxis. Praxis exposes metrics through the `metrics`
-facade with a process-wide recorder installed by `install_prometheus_recorder` (a static
-`OnceLock`), served on the admin `metrics_address`; a filter can only emit through the
-`metrics::counter!` family of macros into that global recorder. Registering the HTTP families
-there would need the `metrics` crate (not an approved dependency) and global state, so the
-filters do not register them. Praxis itself exports `praxis_http_requests_total{method,route,status_class}`,
-which covers request counts per route. The difftest compares praxis with `--no-metrics`: none
-of its families match Go's, and `praxis-ai.sh serve` binds the admin address to host loopback,
-outside the stack's network.
+`praxis-batch-filters` runs the API inside praxis-ai and records the API server families through
+the `metrics` facade (the version praxis depends on, 0.24, so one copy is linked) into the
+Prometheus recorder praxis installs and serves on its admin `metrics_address` at `/metrics`. The
+recorder is process-global by design and belongs to praxis: the filters install nothing and keep
+no statics. Recorded with the standalone binary's names, label names and label values:
+
+| Family | Type in praxis | Moves when |
+| --- | --- | --- |
+| `http_requests_total{method,path,status}` | counter | a request to one of the nine operations, or a known path with a wrong method (405), is answered |
+| `http_request_duration_seconds{method,path,status}` | summary | as `http_requests_total` |
+| `http_requests_in_flight{method,path}` | gauge | from the praxis request-head phase until the request is answered |
+| `file_storage_operations_total{operation,component,status}` | counter | the embedded Files service stores, retrieves or deletes an object; `component="apiserver"` |
+| `batch_gateway_file_upload_bytes_total` | counter | file part bytes of an upload are parsed |
+| `batch_gateway_file_download_bytes_total` | counter | download bytes are sent |
+| `batch_gateway_default_tenant_requests_total` | counter | a request without the tenant header is served as the default tenant |
+
+What differs from the standalone binary:
+
+- **Buckets.** praxis builds its `PrometheusBuilder` with bucket overrides only for its body-size
+  histograms, and a histogram without buckets renders as a summary (quantiles, `_sum`,
+  `_count`). A filter cannot set buckets, since only the code that builds the recorder can. So
+  `http_request_duration_seconds` is a summary with the same labels, count and sum, and no
+  `_bucket` series. The fix is on the praxis side: in
+  `praxis_protocol::http::metrics::install_prometheus_recorder`, add
+  `.set_buckets_for_metric(Matcher::Full("http_request_duration_seconds".into()), &[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0])`
+  (or a configurable per-metric bucket map in praxis's `metrics` config section).
+- **Registration.** praxis-ai builds its filters before it installs the recorder, so the filters
+  register their help texts and the zero-valued counters without labels when their services
+  start, on the first request that needs them. Until then those families are absent.
+- **Requests praxis answers.** A request praxis rejects before the filter's request phase (a
+  body over `body_limits`, 413) is in the in-flight gauge while its body is read but is not
+  counted; praxis counts it in `praxis_http_requests_total`. Unknown paths pass down the chain,
+  so there is no `path="/"` series. There is no `/health` route.
+- **Timing.** A request starts in the request-head phase, before praxis buffers its body, and
+  ends when its JSON response is built or its download ends, as in the binary.
+- **No worker or gc.** The filters serve HTTP only, so the worker and gc families (and
+  `file_storage_operations_total` for `processor` and `garbage-collector`) come from the
+  `batch-gateway` process running those roles, on its own metrics listener.
+- **praxis's own families** (`praxis_*`) are exported alongside.
+
+The difftest compares the filters with Go through Vector scraping the praxis admin listener
+(`just praxis-serve`, `just diff-up-praxis`, `just difftest-praxis`; see `difftest/README.md`).
+Entries for the differences above carry `"right_kind": "praxis"` in `difftest/allowlist.json`;
+the `http_request_duration_seconds` delta entries and the gc entries carry `"standalone"`: against
+praxis a family whose type differs is not compared per scenario (its counts equal
+`http_requests_total`, which is), and no gc runs.
 
 ## Verification
 
 - Unit tests in `crates/batch-gateway/src/metrics.rs`, `crates/batch-gateway-worker/src/metrics.rs`
-  check names, types, labels and buckets.
+  check names, types, labels and buckets; `crates/batch-gateway-core/src/files/store/observed.rs`
+  checks the store label values and which failures count as `exhausted`.
 - `crates/batch-gateway/tests/server.rs` checks HTTP labels, `405` and `/` labels, streamed
   downloads and `file_storage_operations_total` per role against a running gateway.
 - `crates/batch-gateway-worker/tests/end_to_end.rs` checks jobs, queue wait, processing, e2e
   latency, cancellations, request errors, execution time and token totals against real vllm-vcr
   responses on both transports.
+- `crates/praxis-batch-filters/tests/praxis_e2e.rs` checks every family above, its labels,
+  counts and type in a real praxis-ai binary's `/metrics`.
 - The difftest (`difftest/README.md`) records both gateways with Vector and compares families,
   per-scenario deltas and gauges on every run.

@@ -211,8 +211,15 @@ worker:
   lease_renew_interval_ms: 15000
   # Pause between progress checks of a batch waiting for results.
   poll_interval_ms: 1000
-  # Pause before retrying a step that failed on a transient error.
+  # Pause before the first retry of a step that failed on a transient error;
+  # it doubles on every further failure.
   retry_backoff_ms: 1000
+  # Longest pause between retries of a failing step, and between dispatch
+  # passes while the transport fails.
+  max_retry_backoff_ms: 60000
+  # How long a batch's steps may keep failing transiently before the batch
+  # is failed.
+  step_retry_budget_ms: 1800000
   ingest:
     # Most request lines in one input file; more fail the batch.
     max_lines: 50000
@@ -227,6 +234,12 @@ worker:
     chunk_size: 500
     # Submissions of one line before it fails with dispatch_failed.
     max_submit_attempts: 5
+    # Request body bytes submitted per round; a round stops after the line
+    # that reaches it.
+    max_chunk_bytes: 16777216
+    # Request body bytes kept per batch between rounds for lines whose
+    # submission is to be repeated, so the input file is not read again.
+    body_cache_bytes: 33554432
   results:
     # Concurrent receive loops on the result queue.
     collectors: 1
@@ -245,6 +258,9 @@ worker:
     default_expires_after_seconds: 2592000
     # Ledger lines read per output file page.
     page_size: 1000
+    # Inline response bytes read per output file page; a page stops after
+    # the line that reaches it.
+    page_bytes: 16777216
   # Required. Where each request is queued, by the model in its body. A
   # line whose model has no route and no default_route fails.
   routing:

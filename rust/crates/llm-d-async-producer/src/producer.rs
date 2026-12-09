@@ -101,8 +101,8 @@ pub trait Producer: Send + Sync {
 /// ```text
 /// outcome   meaning                                       next submission
 /// Enqueued  queued, by this call or an earlier one        none
-/// Unknown   transport-wide or transient failure; may or   same token, after a backoff
-///           may not be queued
+/// Unknown   transport-wide or transient failure; may or   same token, after a backoff, with
+///           may not be queued                              the caveats on Unknown
 /// Rejected  the server refused this request for a reason  new token; repeating the same
 ///           of its own that repeating would not change     request may fail again
 /// ```
@@ -116,8 +116,19 @@ pub enum SubmitOutcome {
     /// The request is enqueued, by this call or an earlier one with the same token.
     Enqueued,
     /// The transport failed, the server refused the call for a reason that is not about this
-    /// request, or the request was never sent. It may or may not be enqueued. Resubmitting it
-    /// with the SAME token is safe.
+    /// request, or the request was never sent. It may or may not be enqueued.
+    ///
+    /// On SQL the rows of a call are written in one transaction, so nothing is left part way:
+    /// a resubmission with the same token is reported [`SubmitOutcome::Enqueued`] only once a
+    /// row with that id and token is committed.
+    ///
+    /// On Redis a refusal Redis answers before the submit script writes leaves nothing behind.
+    /// When the reply was lost instead, the script may have run to the end, not at all, or part
+    /// way: a script that failed after its first command leaves the token's enqueue guard set
+    /// with nothing queued. While the guard lives (two minutes) a resubmission with the same
+    /// token is reported [`SubmitOutcome::Enqueued`] without being sent, which is false in the
+    /// part-way case; once the guard has lapsed the resubmission is queued again, so a request
+    /// that was enqueued runs twice.
     Unknown(Arc<ProducerError>),
     /// The server refused this request. On Redis the submit script may have stopped part way,
     /// leaving the token's enqueue guard set without queueing the request, so a resubmission with
