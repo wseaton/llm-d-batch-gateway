@@ -14,15 +14,15 @@ workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
-object_store = { workspace = true }
+object_store = { workspace = true, features = ["reqwest"] }
 openssl = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
 tracing = { workspace = true }
 utoipa = { workspace = true }
-uuid = { workspace = true }
 
 [dev-dependencies]
 testcontainers = { workspace = true }

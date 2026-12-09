@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Praxis Contributors
+
+//! [`FileStore`] over any [`ObjectStore`], with a local filesystem constructor.
+
+use std::{
+    path::Path as FsPath,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use object_store::{
+    GetOptions, ObjectStore, ObjectStoreExt as _, buffered::BufWriter, local::LocalFileSystem,
+    path::Path,
+};
+use tokio::io::AsyncWriteExt as _;
+
+use crate::files::{
+    model::FileStream,
+    store::{FileStore, FileStoreError, FileStoreWriter, StoreIdentity},
+};
+
+/// Size of one multipart part, and the threshold below which an upload is
+/// sent as a single PUT.
+pub const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+
+/// Minimum size for an input chunk to keep its own zero-copy part segment.
+const MIN_ZERO_COPY_CHUNK_BYTES: usize = 8 * 1024;
+
+/// File bytes in an object store.
+#[derive(Clone, Debug)]
+pub struct ObjectStoreFileStore {
+    /// The configured store.
+    store: Arc<dyn ObjectStore>,
+    /// Where the store keeps its objects.
+    identity: StoreIdentity,
+}
+
+/// The local filesystem byte store could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum LocalStoreError {
+    /// The root directory could not be created.
+    #[error("create file store root directory")]
+    CreateRoot(#[source] std::io::Error),
+    /// The root directory could not be resolved to a canonical path.
+    #[error("resolve file store root directory")]
+    Canonicalize(#[source] std::io::Error),
+    /// The root directory could not be opened as an object store.
+    #[error("open file store root directory")]
+    Open(#[source] object_store::Error),
+}
+
+impl ObjectStoreFileStore {
+    /// Wrap a configured object store whose objects live at `identity`.
+    #[must_use]
+    pub fn new(store: Arc<dyn ObjectStore>, identity: StoreIdentity) -> Self {
+        Self { store, identity }
+    }
+
+    /// Store files under `root` on the local filesystem, creating the
+    /// directory if needed. Writes are fsynced before they are reported
+    /// durable. The identity is the canonical root path.
+    ///
+    /// Staging files of interrupted writes older than `stale_after` are
+    /// removed; pass the longest a write can stay in progress.
+    ///
+    /// A local root serves a single replica: nothing detects two gateway
+    /// replicas pointed at different disks under the same path, which would
+    /// each see only their own objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalStoreError`] if the directory cannot be created,
+    /// resolved or opened.
+    pub fn local(root: &FsPath, stale_after: Duration) -> Result<Self, LocalStoreError> {
+        std::fs::create_dir_all(root).map_err(LocalStoreError::CreateRoot)?;
+        let root = std::fs::canonicalize(root).map_err(LocalStoreError::Canonicalize)?;
+        remove_stale_staging(&root, stale_after);
+        let store = LocalFileSystem::new_with_prefix(&root)
+            .map_err(LocalStoreError::Open)?
+            .with_fsync(true)
+            .with_automatic_cleanup(true);
+        let identity = StoreIdentity::new(format!("file://{}", root.display()));
+        Ok(Self::new(Arc::new(store), identity))
+    }
+
+    /// Parse a key without changing the object name.
+    fn location(key: &str) -> Result<Path, FileStoreError> {
+        let location = Path::parse(key).map_err(|_invalid| FileStoreError::InvalidKey)?;
+        if location.is_root() || location.as_ref() != key {
+            return Err(FileStoreError::InvalidKey);
+        }
+        Ok(location)
+    }
+}
+
+/// Whether `name` is a local staging file: an object name followed by
+/// `#<digits>`. File keys never contain `#`.
+fn is_staging_file(name: &str) -> bool {
+    name.rsplit_once('#').is_some_and(|(object, suffix)| {
+        !object.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Remove staging files under `dir` last modified more than `stale_after`
+/// ago. Failures are logged; a later start retries.
+fn remove_stale_staging(dir: &FsPath, stale_after: Duration) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to scan file store directory for staging files");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            remove_stale_staging(&path, stale_after);
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > stale_after);
+        if kind.is_file() && stale && entry.file_name().to_str().is_some_and(is_staging_file) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::info!(path = %path.display(), "removed stale staging file"),
+                Err(error) => {
+                    tracing::warn!(error = %error, path = %path.display(), "failed to remove stale staging file");
+                }
+            }
+        }
+    }
+}
+
+/// Remove an object whose final PUT or multipart completion may have
+/// succeeded despite returning an error. Keys are unique, so this cannot
+/// affect another file; the reaper retries if it fails.
+async fn clean_failed_commit(store: &dyn ObjectStore, location: &Path) {
+    if let Err(error) = store.delete(location).await
+        && !matches!(error, object_store::Error::NotFound { .. })
+    {
+        tracing::warn!(error = %error, "failed to remove file object after a write error");
+    }
+}
+
+/// One upload with its own limit, byte count, and multipart state.
+struct ObjectStoreFileWriter {
+    /// Store for cleanup after an uncertain commit.
+    store: Arc<dyn ObjectStore>,
+    /// Object location.
+    location: Path,
+    /// Buffers small files and streams larger files as multipart uploads.
+    writer: BufWriter,
+    /// Byte limit of this upload.
+    reserved_bytes: u64,
+    /// Bytes passed to the writer so far.
+    written: u64,
+}
+
+#[async_trait]
+impl FileStoreWriter for ObjectStoreFileWriter {
+    async fn write_chunk(&mut self, mut chunk: Bytes) -> Result<(), FileStoreError> {
+        let written = u64::try_from(chunk.len())
+            .ok()
+            .and_then(|size| self.written.checked_add(size))
+            .filter(|total| *total <= self.reserved_bytes)
+            .ok_or(FileStoreError::UploadTooLarge)?;
+        while chunk.len() >= MIN_ZERO_COPY_CHUNK_BYTES {
+            self.writer
+                .put(chunk.split_to(chunk.len().min(MULTIPART_PART_BYTES)))
+                .await
+                .map_err(FileStoreError::ObjectStore)?;
+        }
+        if !chunk.is_empty() {
+            self.writer
+                .write_all(&chunk)
+                .await
+                .map_err(FileStoreError::Io)?;
+        }
+        self.written = written;
+        Ok(())
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<u64, FileStoreError> {
+        if let Err(error) = self.writer.shutdown().await {
+            clean_failed_commit(self.store.as_ref(), &self.location).await;
+            return Err(FileStoreError::Io(error));
+        }
+        Ok(self.written)
+    }
+
+    async fn abort(mut self: Box<Self>) -> Result<(), FileStoreError> {
+        self.writer
+            .abort()
+            .await
+            .map_err(FileStoreError::ObjectStore)
+    }
+}
+
+#[async_trait]
+impl FileStore for ObjectStoreFileStore {
+    fn identity(&self) -> &StoreIdentity {
+        &self.identity
+    }
+
+    async fn begin_write(
+        &self,
+        key: &str,
+        reserved_bytes: u64,
+    ) -> Result<Box<dyn FileStoreWriter>, FileStoreError> {
+        let location = Self::location(key)?;
+        let writer = BufWriter::with_capacity(
+            Arc::clone(&self.store),
+            location.clone(),
+            MULTIPART_PART_BYTES,
+        )
+        .with_max_concurrency(1);
+        Ok(Box::new(ObjectStoreFileWriter {
+            store: Arc::clone(&self.store),
+            location,
+            writer,
+            reserved_bytes,
+            written: 0,
+        }))
+    }
+
+    async fn read(&self, key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {
+        let location = Self::location(key)?;
+        let result = match self.store.get_opts(&location, GetOptions::default()).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Err(FileStoreError::NotFound),
+            Err(error) => return Err(FileStoreError::ObjectStore(error)),
+        };
+        Ok(Box::pin(
+            result
+                .into_stream()
+                .map(|chunk| chunk.map_err(FileStoreError::ObjectStore)),
+        ))
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), FileStoreError> {
+        let location = Self::location(key)?;
+        match self.store.delete(&location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(error) => Err(FileStoreError::ObjectStore(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::files::store::object_store_adapter::is_staging_file;
+
+    #[test]
+    fn staging_files_are_recognized() {
+        for staging in ["0123abcd#1", "x#42", "a#b#7"] {
+            assert!(is_staging_file(staging), "{staging}");
+        }
+        for object in ["0123abcd", "#1", "x#", "x#1a", "x#-1", ""] {
+            assert!(!is_staging_file(object), "{object}");
+        }
+    }
+}

@@ -1,2 +1,10 @@
 //! Wire contracts, domain models, file and batch services, catalog and byte store traits, and
 //! the object store backed byte stores of the batch gateway.
+
+pub mod batches;
+pub mod error;
+pub mod files;
+pub mod ids;
+pub mod owner;
+pub mod pagination;
+pub mod secret;
