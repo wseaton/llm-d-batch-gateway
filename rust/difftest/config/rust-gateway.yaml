@@ -1,0 +1,42 @@
+# Placeholder configuration for the Rust batch-gateway in the difftest stack.
+# The schema is provisional until the binary exists; every value the Rust side
+# needs lives in this file. Keep the limits and expirations equal to
+# config/go/apiserver.yaml and config/go/processor.yaml so the diff compares
+# like with like.
+
+roles: [api, worker, gc]
+
+server:
+  listen: "0.0.0.0:8000"
+
+tenancy:
+  header: "X-MaaS-Username"
+
+postgres:
+  url: "postgres://difftest@postgres:5432/rust_gateway?sslmode=disable"
+
+object_store:
+  kind: s3
+  bucket: "rust-gateway"
+  endpoint: "http://seaweedfs:8333"
+  region: "us-east-1"
+  access_key_id: "difftest"
+  secret_access_key: "difftest"
+  allow_http: true
+  virtual_hosted_style_request: false
+
+files:
+  max_size_bytes: 1048576
+  max_line_count: 100
+  default_expiration_seconds: 86400
+
+batches:
+  default_output_expiration_seconds: 86400
+
+dispatch:
+  transport: redis-sortedset
+  redis_url: "redis://redis:6379/0"
+  models:
+    difftest-model:
+      request_queue_name: "difftest:rust:requests"
+      result_queue_name: "difftest:rust:results"

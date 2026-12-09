@@ -1,0 +1,110 @@
+{
+  "entries": [
+    {
+      "scenario": "*",
+      "step": "id-shapes",
+      "path": "/file",
+      "left": ["file_<uuid>"],
+      "right": ["file-<hex32>"],
+      "reason": "Go mints file ids as file_<uuid> (internal/apiserver/file), the Rust gateway follows the praxis file-<32 hex> convention."
+    },
+    {
+      "scenario": "*",
+      "step": "id-shapes",
+      "path": "/batch",
+      "left": ["batch_<uuid>"],
+      "right": ["batch_<hex32>"],
+      "reason": "Go mints batch ids as batch_<uuid> (internal/apiserver/batch), the Rust gateway uses batch_<32 hex>."
+    },
+    {
+      "scenario": "*",
+      "step": "id-shapes",
+      "path": "/batch_req",
+      "left": ["batch_req_<uuid>"],
+      "right": ["batch_req_<hex32>"],
+      "reason": "Go derives per-line ids as batch_req_<uuid v5>, the Rust gateway derives batch_req_<32 hex> from (batch id, custom_id)."
+    },
+    {
+      "scenario": "unknown-routes",
+      "step": "put-files",
+      "path": "/status",
+      "left": 404,
+      "right": 405,
+      "reason": "Go answers every unrouted method from its catch-all 404 handler (internal/apiserver/common/rest.go RegisterNotFoundHandler), the Rust gateway answers 405 for a known path."
+    },
+    {
+      "scenario": "unknown-routes",
+      "step": "delete-batches",
+      "path": "/status",
+      "left": 404,
+      "right": 405,
+      "reason": "Go answers every unrouted method from its catch-all 404 handler (internal/apiserver/common/rest.go RegisterNotFoundHandler), the Rust gateway answers 405 for a known path."
+    },
+    {
+      "scenario": "unknown-routes",
+      "step": "post-file-by-id",
+      "path": "/status",
+      "left": 404,
+      "right": 405,
+      "reason": "Go answers every unrouted method from its catch-all 404 handler (internal/apiserver/common/rest.go RegisterNotFoundHandler), the Rust gateway answers 405 for a known path."
+    },
+    {
+      "scenario": "batches-happy-path",
+      "step": "output-response-body-key-order",
+      "path": "/*",
+      "kind": "value_mismatch",
+      "reason": "Go decodes each inference response into map[string]any and re-marshals it with sorted keys, the Rust gateway carries the response body byte for byte."
+    },
+    {
+      "scenario": "batches-mixed-results",
+      "step": "download-output",
+      "path": "/body/by_custom_id/c-invalid-max-tokens/response/body/error/message",
+      "left": "Failed to deserialize the JSON body into the target type: max_tokens: invalid value: integer `-1`, expected u32 at line 1 column 16",
+      "reason": "Go re-marshals the request body with sorted keys before dispatch, so the inference server reports a different column than for the byte-for-byte body the Rust gateway sends."
+    },
+    {
+      "scenario": "batches-create-validation",
+      "step": "completion-window-one-hour",
+      "path": "/status",
+      "left": 200,
+      "right": 400,
+      "reason": "Go accepts any time.ParseDuration value as completion_window (internal/shared/openai/batch.go), the pinned OpenAI spec only allows 24h."
+    },
+    {
+      "scenario": "batches-create-validation",
+      "step": "completion-window-one-hour",
+      "path": "/body/**",
+      "reason": "Go creates a batch for completion_window 1h where the Rust gateway returns a validation error, so the bodies have nothing in common."
+    },
+    {
+      "scenario": "batches-create-validation",
+      "step": "id-shapes",
+      "path": "/batch",
+      "kind": "missing_on_right",
+      "reason": "The only batch this scenario creates is the completion_window 1h batch that the Rust gateway rejects."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/expires_at",
+      "left": null,
+      "right": "created_at+86400s",
+      "reason": "Go never assigns Batch.ExpiresAt on the create path (internal/apiserver/batch), the Rust gateway reports the created_at + completion_window deadline as the OpenAI Batch object does."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/data/*/expires_at",
+      "left": null,
+      "right": "created_at+86400s",
+      "reason": "Go never assigns Batch.ExpiresAt on the create path (internal/apiserver/batch), the Rust gateway reports the created_at + completion_window deadline as the OpenAI Batch object does."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/error/message",
+      "kind": "value_mismatch",
+      "reason": "Error message text is implementation wording and not part of the API contract; status, type, code and param are still compared."
+    }
+  ]
+}

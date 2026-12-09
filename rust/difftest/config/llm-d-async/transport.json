@@ -1,0 +1,16 @@
+{
+  "poll_interval_ms": 200,
+  "batch_size": 10,
+  "queues": [
+    {
+      "queue_name": "difftest:go:requests",
+      "igw_base_url": "http://vcr:8000",
+      "request_path_url": "/v1/completions"
+    },
+    {
+      "queue_name": "difftest:rust:requests",
+      "igw_base_url": "http://vcr:8000",
+      "request_path_url": "/v1/completions"
+    }
+  ]
+}

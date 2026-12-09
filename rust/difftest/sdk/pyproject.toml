@@ -1,0 +1,20 @@
+[project]
+name = "difftest-sdk"
+version = "0.1.0"
+description = "Official OpenAI Python client smoke tests against the Go and Rust batch gateways"
+requires-python = ">=3.12"
+dependencies = [
+    "openai>=3.66.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

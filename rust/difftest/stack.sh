@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+go_obs_port="${DIFFTEST_GO_OBS_PORT:-18081}"
+go_processor_port="${DIFFTEST_GO_PROCESSOR_PORT:-18090}"
+rust_port="${DIFFTEST_RUST_PORT:-18180}"
+rust_health_path="${DIFFTEST_RUST_HEALTH_PATH:-/health}"
+health_timeout_secs="${DIFFTEST_HEALTH_TIMEOUT_SECS:-180}"
+
+compose() {
+    if docker compose version >/dev/null 2>&1; then
+        docker compose "$@"
+    else
+        docker-compose "$@"
+    fi
+}
+
+wait_for_http() {
+    local name="$1" url="$2"
+    local deadline=$((SECONDS + health_timeout_secs))
+    until curl -sf -o /dev/null -m 2 "$url"; do
+        if ((SECONDS >= deadline)); then
+            echo "difftest: $name did not answer $url within ${health_timeout_secs}s" >&2
+            return 1
+        fi
+        sleep 1
+    done
+    echo "difftest: $name ready at $url"
+}
+
+up() {
+    local profiles=()
+    if [[ "${1:-}" == "rust" ]]; then
+        profiles=(--profile rust)
+    fi
+    compose ${profiles[@]+"${profiles[@]}"} build
+    compose ${profiles[@]+"${profiles[@]}"} up -d --wait --wait-timeout "$health_timeout_secs"
+    wait_for_http "go apiserver" "http://127.0.0.1:${go_obs_port}/ready"
+    wait_for_http "go processor" "http://127.0.0.1:${go_processor_port}/ready"
+    if [[ "${1:-}" == "rust" ]]; then
+        wait_for_http "rust gateway" "http://127.0.0.1:${rust_port}${rust_health_path}"
+    fi
+}
+
+case "${1:-}" in
+    up) up "${2:-}" ;;
+    down) compose --profile rust down --volumes --remove-orphans ;;
+    logs) compose --profile rust logs --follow --tail 200 "${2:?service name required}" ;;
+    *)
+        echo "usage: stack.sh up [rust] | down | logs <service>" >&2
+        exit 2
+        ;;
+esac

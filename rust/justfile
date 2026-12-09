@@ -21,3 +21,31 @@ deny:
 # Build every crate in the workspace.
 build:
     cargo build --workspace
+
+# Build images, start the Go gateway and shared services, and wait until healthy.
+diff-up:
+    difftest/stack.sh up
+
+# Like diff-up, plus the Rust gateway from the `rust` compose profile.
+diff-up-rust:
+    difftest/stack.sh up rust
+
+# Stop the difftest stack and remove its volumes.
+diff-down:
+    difftest/stack.sh down
+
+# Diff the Go gateway (left) against the Rust gateway (right); args go to the runner.
+difftest *args:
+    cargo run --quiet -p difftest -- {{args}}
+
+# Diff the Go gateway against itself with an empty allowlist to prove the harness.
+difftest-self *args:
+    cargo run --quiet -p difftest -- --right http://127.0.0.1:18080 --left-tenant-prefix self-left --right-tenant-prefix self-right --no-allowlist {{args}}
+
+# Run the OpenAI Python SDK suite against each reachable gateway.
+difftest-sdk *args:
+    cd difftest/sdk && uv run pytest {{args}}
+
+# Follow the logs of one difftest compose service.
+diff-logs service:
+    difftest/stack.sh logs {{service}}

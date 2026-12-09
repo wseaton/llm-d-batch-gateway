@@ -1,0 +1,19 @@
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4 AS builder
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /workspace
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+
+COPY cmd/ cmd/
+COPY internal/ internal/
+COPY pkg/ pkg/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -ldflags "-s -w" -o /out/ ./cmd/apiserver ./cmd/batch-processor ./cmd/batch-gc
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=builder /out/ /app/
+USER 65532:65532

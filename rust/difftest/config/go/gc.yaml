@@ -1,0 +1,22 @@
+dry_run: false
+metrics_addr: ":9091"
+
+collector:
+  interval: 1h
+  max_concurrency: 4
+
+reconciler:
+  enabled: false
+
+db_client:
+  type: "postgresql"
+
+file_client:
+  type: "s3"
+  s3:
+    region: "us-east-1"
+    bucket: "go-gateway"
+    endpoint: "http://seaweedfs:8333"
+    access_key_id: "difftest"
+    use_path_style: true
+    auto_create_bucket: true

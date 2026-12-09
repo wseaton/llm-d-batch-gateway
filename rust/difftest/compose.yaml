@@ -1,0 +1,210 @@
+name: batch-gateway-difftest
+
+x-go-gateway: &go-gateway
+  image: localhost/batch-gateway-difftest-go:latest
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    s3-init:
+      condition: service_completed_successfully
+  configs:
+    - source: go-postgresql-url
+      target: /etc/.secrets/postgresql-url
+      mode: 0444
+    - source: go-s3-secret-access-key
+      target: /etc/.secrets/s3-secret-access-key
+      mode: 0444
+    - source: go-redis-url
+      target: /etc/.secrets/redis-url
+      mode: 0444
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16
+    environment:
+      POSTGRES_USER: difftest
+      POSTGRES_DB: difftest
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - ./config/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U difftest -d llm_d_async"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  redis:
+    image: docker.io/library/redis:7-alpine
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  seaweedfs:
+    image: ghcr.io/chrislusf/seaweedfs:4.47
+    command: ["mini", "-dir=/data", "-s3.port=8333", "-webdav=false", "-admin.ui=false", "-admin.port=12646", "-s3.port.iceberg=0", "-s3.port.lance=0"]
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8333/healthz"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  s3-init:
+    image: ghcr.io/chrislusf/seaweedfs:4.47
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        for bucket in go-gateway rust-gateway; do
+        code=$$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://seaweedfs:8333/$$bucket");
+        case "$$code" in 200|409) ;; *) echo "create bucket $$bucket: HTTP $$code"; exit 1 ;; esac;
+        done
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+
+  vcr:
+    image: ghcr.io/neuralmagic/vllm-vcr:0.2.2-vllm0.27
+    entrypoint: ["/difftest/entrypoint.sh"]
+    environment:
+      MODEL: Qwen/Qwen2.5-0.5B-Instruct
+      SERVED_MODEL_NAME: difftest-model
+      MOCK_TTFT_MS: "20"
+      MOCK_ITL_MS: "20"
+    volumes:
+      - ./config/vcr/entrypoint.sh:/difftest/entrypoint.sh:ro
+      - ./fixtures:/fixtures:ro
+      - hf-cache:/tmp/hf
+    ports:
+      - "127.0.0.1:${DIFFTEST_VCR_PORT:-18000}:8000"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && exec 4<>/dev/tcp/127.0.0.1/8001"]
+      interval: 2s
+      timeout: 2s
+      retries: 90
+      start_period: 10s
+
+  llm-d-async:
+    image: ghcr.io/llm-d/llm-d-async:v1.1.0
+    restart: unless-stopped
+    command:
+      - --transport=redis-sortedset
+      - --transport-config-file=/etc/llm-d-async/transport.json
+      - --concurrency=4
+      - --metrics-endpoint-auth=false
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      KUBECONFIG: /etc/llm-d-async/kubeconfig
+    volumes:
+      - ./config/llm-d-async/transport.json:/etc/llm-d-async/transport.json:ro
+    configs:
+      - source: llm-d-async-kubeconfig
+        target: /etc/llm-d-async/kubeconfig
+        mode: 0444
+    depends_on:
+      redis:
+        condition: service_healthy
+      vcr:
+        condition: service_healthy
+
+  go-apiserver:
+    <<: *go-gateway
+    build:
+      context: ../..
+      dockerfile: rust/difftest/Containerfile.gateway-go
+    entrypoint: ["/app/apiserver", "-config", "/etc/batch-gateway/config.yaml"]
+    volumes:
+      - ./config/go/apiserver.yaml:/etc/batch-gateway/config.yaml:ro
+    ports:
+      - "127.0.0.1:${DIFFTEST_GO_PORT:-18080}:8000"
+      - "127.0.0.1:${DIFFTEST_GO_OBS_PORT:-18081}:8081"
+
+  go-processor:
+    <<: *go-gateway
+    hostname: go-processor
+    entrypoint: ["/app/batch-processor", "-config", "/etc/batch-gateway/config.yaml"]
+    volumes:
+      - ./config/go/processor.yaml:/etc/batch-gateway/config.yaml:ro
+    tmpfs:
+      - /tmp
+    ports:
+      - "127.0.0.1:${DIFFTEST_GO_PROCESSOR_PORT:-18090}:9090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+      go-apiserver:
+        condition: service_started
+
+  go-gc:
+    <<: *go-gateway
+    entrypoint: ["/app/batch-gc", "-config", "/etc/batch-gateway/config.yaml"]
+    volumes:
+      - ./config/go/gc.yaml:/etc/batch-gateway/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+      go-apiserver:
+        condition: service_started
+
+  rust-gateway:
+    profiles: [rust]
+    image: localhost/batch-gateway-difftest-rust:latest
+    build:
+      context: ..
+      dockerfile: difftest/Containerfile.rust
+    restart: unless-stopped
+    command: ["--config", "/etc/batch-gateway/config.yaml"]
+    environment:
+      RUST_LOG: info
+    volumes:
+      - ./config/rust-gateway.yaml:/etc/batch-gateway/config.yaml:ro
+    ports:
+      - "127.0.0.1:${DIFFTEST_RUST_PORT:-18180}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+
+configs:
+  go-postgresql-url:
+    content: postgres://difftest@postgres:5432/go_gateway?sslmode=disable
+  go-s3-secret-access-key:
+    content: difftest
+  go-redis-url:
+    content: redis://redis:6379/0
+  llm-d-async-kubeconfig:
+    content: |
+      apiVersion: v1
+      kind: Config
+      clusters:
+        - name: none
+          cluster:
+            server: https://127.0.0.1:1
+      contexts:
+        - name: none
+          context:
+            cluster: none
+            user: none
+      current-context: none
+      users:
+        - name: none
+          user: {}
+
+volumes:
+  postgres-data:
+  seaweedfs-data:
+  hf-cache:
