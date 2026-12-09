@@ -18,9 +18,11 @@ batch-gateway-config = { workspace = true }
 batch-gateway-core = { workspace = true }
 batch-gateway-postgres = { workspace = true }
 batch-gateway-worker = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
 hyper-util = { workspace = true }
+object_store = { workspace = true }
 openssl = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
@@ -39,9 +41,7 @@ tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-bytes = { workspace = true }
 llm-d-async-producer = { workspace = true }
-object_store = { workspace = true }
 reqwest = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }

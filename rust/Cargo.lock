@@ -392,6 +392,7 @@ dependencies = [
  "llm-d-async-producer",
  "object_store",
  "openssl",
+ "prometheus",
  "redis",
  "serde",
  "serde_json",

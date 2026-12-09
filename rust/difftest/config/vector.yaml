@@ -1,0 +1,95 @@
+# Vector records every metrics endpoint of the difftest stack, one scrape a
+# second, plus the scenario markers the runner posts. Layout under
+# /recordings (rust/target/difftest/vector on the host):
+#
+#   metrics/left/<target>.ndjson     Go apiserver, processor and gc
+#   metrics/right/<target>.ndjson    the gateway under test
+#   metrics/shared/<target>.ndjson   llm-d-async workers and vcr, not compared
+#   markers.ndjson                   runner markers, with Vector's timestamp
+#
+# Every line is one Vector metric event in its native JSON encoding:
+# histograms keep every finite bucket (per-bucket counts, not cumulative),
+# the count and the sum. The runner copies what a run appended into
+# rust/target/difftest/runs/<run>/.
+
+data_dir: /var/lib/vector
+
+sources:
+  left:
+    type: prometheus_scrape
+    endpoints:
+      - http://go-apiserver:8081/metrics
+      - http://go-processor:9090/metrics
+      - http://go-gc:9091/metrics
+    scrape_interval_secs: 1
+    scrape_timeout_secs: 0.9
+    instance_tag: instance
+    endpoint_tag: endpoint
+
+  right:
+    type: prometheus_scrape
+    endpoints:
+      - http://rust-gateway:9090/metrics
+    scrape_interval_secs: 1
+    scrape_timeout_secs: 0.9
+    instance_tag: instance
+    endpoint_tag: endpoint
+
+  shared:
+    type: prometheus_scrape
+    endpoints:
+      - http://llm-d-async:9090/metrics
+      - http://llm-d-async-sql:9090/metrics
+      - http://vcr:8000/metrics
+    scrape_interval_secs: 1
+    scrape_timeout_secs: 0.9
+    instance_tag: instance
+    endpoint_tag: endpoint
+
+  markers:
+    type: http_server
+    address: 0.0.0.0:8687
+    path: /markers
+    method: POST
+    decoding:
+      codec: json
+
+transforms:
+  left_tagged:
+    type: remap
+    inputs: [left]
+    source: |
+      parts = split(string!(.tags.instance), ":")
+      .tags.difftest_target = string(parts[0]) ?? "unknown"
+      .tags.difftest_side = "left"
+
+  right_tagged:
+    type: remap
+    inputs: [right]
+    source: |
+      parts = split(string!(.tags.instance), ":")
+      .tags.difftest_target = string(parts[0]) ?? "unknown"
+      .tags.difftest_side = "right"
+
+  shared_tagged:
+    type: remap
+    inputs: [shared]
+    source: |
+      parts = split(string!(.tags.instance), ":")
+      .tags.difftest_target = string(parts[0]) ?? "unknown"
+      .tags.difftest_side = "shared"
+
+sinks:
+  metric_files:
+    type: file
+    inputs: [left_tagged, right_tagged, shared_tagged]
+    path: "/recordings/metrics/{{ tags.difftest_side }}/{{ tags.difftest_target }}.ndjson"
+    encoding:
+      codec: json
+
+  marker_file:
+    type: file
+    inputs: [markers]
+    path: /recordings/markers.ndjson
+    encoding:
+      codec: json

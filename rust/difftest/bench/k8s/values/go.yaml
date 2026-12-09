@@ -1,0 +1,102 @@
+# Go gateway (chart charts/batch-gateway at the release tag) for the cluster
+# bench. Mirrors difftest/bench/config/go/*.yaml. The bench adds images,
+# node placement and pod labels in a generated overlay.
+global:
+  imagePullSecrets: []
+  secretName: bench-go
+  maxInputFileSizeBytes: 4194304
+  fileClient:
+    type: s3
+    s3:
+      region: us-east-1
+      bucket: bench-go
+      endpoint: http://bench-seaweedfs:8333
+      accessKeyId: bench
+      usePathStyle: true
+      autoCreateBucket: true
+    retry:
+      maxRetries: 3
+      initialBackoff: "1s"
+      maxBackoff: "10s"
+
+apiserver:
+  replicaCount: 2
+  image:
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: "2", memory: 1Gi}
+    limits: {cpu: "2", memory: 1Gi}
+  readinessProbe:
+    httpGet:
+      path: /ready
+      port: observability
+    initialDelaySeconds: 0
+    periodSeconds: 1
+    timeoutSeconds: 1
+    failureThreshold: 3
+  config:
+    inputHeaders:
+      tenant: X-MaaS-Username
+    allowAnonymousTenant: true
+    readTimeoutSeconds: 120
+    writeTimeoutSeconds: 60
+    idleTimeoutSeconds: 60
+    apiShutdownTimeoutSeconds: 5
+    observabilityShutdownTimeoutSeconds: 5
+    batchAPI:
+      eventTTLSeconds: 3600
+      passThroughHeaders: []
+    fileAPI:
+      defaultExpirationSeconds: 86400
+      maxLineCount: 10000
+
+processor:
+  replicaCount: 2
+  image:
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: "2", memory: 1Gi}
+    limits: {cpu: "2", memory: 1Gi}
+  workDirVolume:
+    sizeLimit: 10Gi
+    medium: ""
+  config:
+    taskWaitTime: "500ms"
+    pollInterval: "2s"
+    numWorkers: 4
+    concurrency:
+      global: 100
+      perEndpoint: 10
+      recovery: 2
+      aimd:
+        enabled: false
+    dispatchMode: async
+    modelGateways: null
+    globalInferenceGateway: null
+    asyncDispatch:
+      transport: redis-sortedset
+      resultPollTimeout: "2s"
+      models:
+        difftest-model:
+          inferencePoolName: bench-go
+          requestQueueName: bench-go.vcr
+          resultQueueName: bench-go.results
+        Qwen/Qwen2.5-32B-Instruct:
+          inferencePoolName: bench-go
+          requestQueueName: bench-go.vllm
+          resultQueueName: bench-go.results
+    defaultOutputExpirationSeconds: 86400
+    progressUpdateInterval: "1s"
+
+gc:
+  replicaCount: 1
+  image:
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: 500m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+  config:
+    collector:
+      interval: "1h"
+    reconciler:
+      interval: "1h"

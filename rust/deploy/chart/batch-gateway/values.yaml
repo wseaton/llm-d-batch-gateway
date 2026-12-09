@@ -162,3 +162,13 @@ serviceMonitor:
   labels: {}
   interval: 30s
   scrapeTimeout: 10s
+
+# Grafana dashboards (API, worker, garbage collection) in one ConfigMap for
+# the Grafana sidecar, which loads ConfigMaps carrying label=labelValue.
+grafana:
+  dashboards:
+    enabled: false
+    label: grafana_dashboard
+    labelValue: "1"
+    # For example {grafana_folder: batch-gateway} with the sidecar's folderAnnotation.
+    annotations: {}

@@ -20,7 +20,7 @@ use batch_gateway_core::{
         ledger::{
             BATCH_CANCELLED, BATCH_EXPIRED, BatchLedger as _, BatchRequestId, DispatchToken,
             Enqueued, FinishedKind, LedgerProgress, LedgerSummary, LineOutcome, LineResult,
-            NewLine, ResponseBody, TokenAssignment,
+            NewLine, RecordedLine, ResponseBody, TokenAssignment,
         },
         model::{BatchErrorEntry, BatchId, BatchStatus, RequestCounts},
         ownership::{
@@ -264,7 +264,7 @@ async fn claims_take_unowned_batches_earliest_deadline_first() {
         assert_eq!((worker_id.as_deref(), epoch), (Some(w.as_str()), 1));
     }
     let lease: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT lease_expires_at - extract(epoch FROM now())::bigint FROM {} WHERE id = $1",
+        "SELECT lease_expires_at - floor(extract(epoch FROM now()))::bigint FROM {} WHERE id = $1",
         h.table()
     )))
     .bind(bid(2).as_str())
@@ -428,7 +428,7 @@ async fn lapsed_leases_are_taken_over_and_the_old_owner_is_fenced() {
         h.claim(&second, 1).await.is_empty(),
         "a live lease is respected"
     );
-    h.exec("UPDATE {b} SET lease_expires_at = extract(epoch FROM now())::bigint - 1")
+    h.exec("UPDATE {b} SET lease_expires_at = floor(extract(epoch FROM now()))::bigint - 1")
         .await;
     let new = h.claim(&second, 1).await.remove(0).lease;
     assert_eq!(new.epoch, 2);
@@ -1029,7 +1029,13 @@ async fn text_with_nul_never_fails_a_ledger_write() {
         ])
         .await
         .unwrap();
-    assert_eq!(recorded, [true, true]);
+    let line = |model: Option<&str>| {
+        Some(RecordedLine {
+            batch: bid(1),
+            model: model.map(str::to_owned),
+        })
+    };
+    assert_eq!(recorded, [line(None), line(None)]);
     let errors = h
         .worker
         .finished(&bid(1), FinishedKind::Errors, None, 10, u64::MAX)
@@ -1107,7 +1113,17 @@ async fn checkpoints_record_the_first_result_once() {
         ])
         .await
         .unwrap();
-    assert_eq!(recorded, [true, true, false, false, false, true]);
+    let line = |model: Option<&str>| {
+        Some(RecordedLine {
+            batch: bid(1),
+            model: model.map(str::to_owned),
+        })
+    };
+    assert_eq!(
+        recorded,
+        [line(Some("m")), line(None), None, None, None, line(None)],
+        "even ordinals carry model m"
+    );
     let (_, _, _, completed, failed_count, _) = h.row(&bid(1)).await;
     assert_eq!((completed, failed_count), (1, 2));
     assert_eq!(
@@ -1115,7 +1131,7 @@ async fn checkpoints_record_the_first_result_once() {
             .checkpoint(&[result(0, ok("{\"late\":1}")), result(4, failed(429))])
             .await
             .unwrap(),
-        [false, true]
+        [None, line(Some("m"))]
     );
     assert_eq!(
         h.worker
@@ -1128,7 +1144,7 @@ async fn checkpoints_record_the_first_result_once() {
             .unwrap(),
         [None, Some(bid(1)), None]
     );
-    assert_eq!(h.worker.checkpoint(&[]).await.unwrap(), Vec::<bool>::new());
+    assert_eq!(h.worker.checkpoint(&[]).await.unwrap(), Vec::new());
 
     let responses = h
         .worker
@@ -1245,7 +1261,7 @@ async fn concurrent_checkpoints_count_every_line_once() {
                     .await
                     .unwrap()
                     .into_iter()
-                    .filter(|r| *r)
+                    .filter(Option::is_some)
                     .count();
             }
             recorded
@@ -1324,7 +1340,7 @@ async fn unfinished_lines_are_failed_in_bulk() {
             }])
             .await
             .unwrap(),
-        [false],
+        [None],
         "a line failed by its owner ignores later results"
     );
     let errors = h
@@ -1417,7 +1433,7 @@ async fn ledger_writes_stop_once_the_batch_is_terminal() {
                 }])
                 .await
                 .unwrap(),
-            [false],
+            [None],
             "{status}"
         );
         assert_eq!(

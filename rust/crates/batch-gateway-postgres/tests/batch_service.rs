@@ -615,7 +615,7 @@ async fn cancel_flows() {
     h.set(
         &running.id,
         "status = 'in_progress', in_progress_at = created_at, worker_id = 'w1', epoch = 1, \
-         lease_expires_at = extract(epoch FROM now())::bigint + 60",
+         lease_expires_at = floor(extract(epoch FROM now()))::bigint + 60",
     )
     .await;
     let cancelling = h.service.cancel(&a, &running.id).await.unwrap();

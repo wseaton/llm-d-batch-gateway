@@ -1,0 +1,93 @@
+# Benchmark override for compose.yaml, used by bench/run.sh as
+#   docker-compose -p difftest-bench -f compose.yaml -f compose.bench.yaml --profile rust ...
+# Published ports come from the DIFFTEST_*_PORT variables that run.sh sets
+# (28xxx), so this stack runs next to the difftest stack on 18xxx.
+#
+# Both gateways run one container per role with the same limits per role:
+#   api     go-apiserver   | rust-gateway  (roles: [api])
+#   worker  go-processor   | rust-worker   (roles: [worker])
+#   gc      go-gc          | rust-gc       (roles: [gc])
+
+x-api-limits: &api-limits
+  cpus: 2
+  mem_limit: 1g
+  memswap_limit: 1g
+
+x-worker-limits: &worker-limits
+  cpus: 2
+  mem_limit: 1g
+  memswap_limit: 1g
+
+x-gc-limits: &gc-limits
+  cpus: 0.5
+  mem_limit: 256m
+  memswap_limit: 256m
+
+x-rust-role: &rust-role
+  profiles: [rust]
+  image: ${BENCH_RUST_IMAGE:?set by bench/run.sh}
+  restart: unless-stopped
+  command: ["--config", "/etc/batch-gateway/config.yaml"]
+  environment:
+    RUST_LOG: ${BENCH_RUST_LOG:-info}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    s3-init:
+      condition: service_completed_successfully
+
+services:
+  vcr:
+    environment:
+      MOCK_TTFT_MS: "0"
+      MOCK_ITL_MS: "0"
+
+  llm-d-async:
+    command:
+      - --transport=redis-sortedset
+      - --transport-config-file=/etc/llm-d-async/transport.json
+      - --concurrency=32
+      - --metrics-endpoint-auth=false
+    volumes:
+      - ./bench/config/llm-d-async/transport.json:/etc/llm-d-async/transport.json:ro
+
+  go-apiserver:
+    <<: *api-limits
+    image: ${BENCH_GO_IMAGE:?set by bench/run.sh}
+    volumes:
+      - ./bench/config/go/apiserver.yaml:/etc/batch-gateway/config.yaml:ro
+
+  go-processor:
+    <<: *worker-limits
+    image: ${BENCH_GO_IMAGE:?set by bench/run.sh}
+    volumes:
+      - ./bench/config/go/processor.yaml:/etc/batch-gateway/config.yaml:ro
+
+  go-gc:
+    <<: *gc-limits
+    image: ${BENCH_GO_IMAGE:?set by bench/run.sh}
+
+  rust-gateway:
+    <<: *api-limits
+    image: ${BENCH_RUST_IMAGE:?set by bench/run.sh}
+    environment:
+      RUST_LOG: ${BENCH_RUST_LOG:-info}
+    volumes:
+      - ./bench/config/rust/api.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro
+
+  rust-worker:
+    <<: [*rust-role, *worker-limits]
+    volumes:
+      - ./bench/config/rust/worker.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro
+    ports:
+      - "127.0.0.1:${BENCH_RUST_WORKER_OBS_PORT:-28191}:9090"
+
+  rust-gc:
+    <<: [*rust-role, *gc-limits]
+    volumes:
+      - ./bench/config/rust/gc.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro

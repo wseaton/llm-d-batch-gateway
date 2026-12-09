@@ -1,0 +1,443 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "tags": [
+    "batch-gateway",
+    "processor",
+    "rust"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "datasource": {
+          "type": "prometheus"
+        },
+        "definition": "label_values(jobs_processed_total, namespace)",
+        "name": "namespace",
+        "type": "query",
+        "refresh": 1,
+        "includeAll": false,
+        "multi": false
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "Batch Gateway (Rust): Worker",
+  "uid": "batch-gateway-rust-processor",
+  "panels": [
+    {
+      "title": "Job Throughput",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(jobs_processed_total{namespace=\"$namespace\"}[5m])) by (result, reason)",
+          "legendFormat": "{{result}} / {{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Job Processing Duration (p50 / p95 / p99)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(job_processing_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(job_processing_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(job_processing_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
+    },
+    {
+      "title": "Queue Wait Time (p50 / p95 / p99)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(job_queue_wait_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(job_queue_wait_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(job_queue_wait_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
+    },
+    {
+      "title": "Worker Utilization",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(active_workers{namespace=\"$namespace\"}) / sum(total_workers{namespace=\"$namespace\"})",
+          "legendFormat": "utilization"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "max": 1
+        }
+      }
+    },
+    {
+      "title": "Dispatch Throughput (enqueued / recorded)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_worker_requests_enqueued_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "enqueued"
+        },
+        {
+          "expr": "sum(rate(batch_gateway_worker_results_recorded_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "recorded"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Submit Failures (unknown / rejected / unrouted)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_worker_submits_unknown_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "unknown"
+        },
+        {
+          "expr": "sum(rate(batch_gateway_worker_submits_rejected_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "rejected"
+        },
+        {
+          "expr": "sum(rate(batch_gateway_worker_lines_failed_unrouted_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "unrouted"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Per-Model Execution Duration (p95)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(model_request_execution_duration_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le, model))",
+          "legendFormat": "{{model}} p95"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
+    },
+    {
+      "title": "Error Rate by Model",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(request_errors_by_model_total{namespace=\"$namespace\"}[5m])) by (model)",
+          "legendFormat": "{{model}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Lines Ingested (rate)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_worker_lines_ingested_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "lines"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "File storage operations (exhausted)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(file_storage_operations_total{namespace=\"$namespace\", status=\"exhausted\", component=\"processor\"}[5m])) by (operation)",
+          "legendFormat": "{{operation}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Batch Claims",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(batch_gateway_worker_batches_claimed_total{namespace=\"$namespace\"})",
+          "legendFormat": "claimed"
+        },
+        {
+          "expr": "sum(jobs_processed_total{namespace=\"$namespace\", result=\"lost_ownership\"})",
+          "legendFormat": "lost"
+        }
+      ]
+    },
+    {
+      "title": "Token Throughput (prompt)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_request_prompt_tokens_total{namespace=\"$namespace\"}[5m])) by (model)",
+          "legendFormat": "{{model}} prompt tok/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      }
+    },
+    {
+      "title": "Token Throughput (generation)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_request_generation_tokens_total{namespace=\"$namespace\"}[5m])) by (model)",
+          "legendFormat": "{{model}} gen tok/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      }
+    },
+    {
+      "title": "Cancellation Rate",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_cancellation_total{namespace=\"$namespace\"}[5m])) by (phase)",
+          "legendFormat": "{{phase}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Job E2E Latency (p50 / p95 / p99 by status)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(batch_job_e2e_latency_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le, status))",
+          "legendFormat": "{{status}} p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(batch_job_e2e_latency_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le, status))",
+          "legendFormat": "{{status}} p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(batch_job_e2e_latency_seconds_bucket{namespace=\"$namespace\"}[5m])) by (le, status))",
+          "legendFormat": "{{status}} p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
+    },
+    {
+      "title": "Result Deliveries (received / discarded / unparsable)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_worker_results_received_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "received"
+        },
+        {
+          "expr": "sum(rate(batch_gateway_worker_results_discarded_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "discarded"
+        },
+        {
+          "expr": "sum(rate(batch_gateway_worker_results_unparsable_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "unparsable"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Output Files and Spilled Bodies (rate)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_worker_output_files_created_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "output files"
+        },
+        {
+          "expr": "sum(rate(batch_gateway_worker_bodies_spilled_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "spilled bodies"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    }
+  ]
+}

@@ -86,10 +86,10 @@ pub(crate) const ACTIVE_STATUSES: &str = "'validating', 'in_progress', 'finalizi
 /// SQL list of the terminal statuses.
 pub(crate) const TERMINAL_STATUSES: &str = "'completed', 'failed', 'expired', 'cancelled'";
 
-/// SQL for the batch clock in Unix seconds: the start of the current
-/// statement. Status transitions never stamp a time earlier than the row's
-/// previous stamps; see [`stamp`].
-pub(crate) const CLOCK: &str = "extract(epoch FROM statement_timestamp())::bigint";
+/// SQL for the batch clock in whole Unix seconds, truncated: the start of
+/// the current statement. Status transitions never stamp a time earlier than
+/// the row's previous stamps; see [`stamp`].
+pub(crate) const CLOCK: &str = "floor(extract(epoch FROM statement_timestamp()))::bigint";
 
 /// SQL for a transition timestamp: the batch clock, but never earlier than
 /// any lifecycle timestamp the row already has, so concurrent transitions
@@ -130,7 +130,7 @@ pub(crate) const OWNED_COLUMNS: &str = "id, endpoint, input_file_id, completion_
      completed_requests, failed_requests, created_at, expires_at, in_progress_at, finalizing_at, \
      completed_at, failed_at, expired_at, cancelling_at, cancelled_at, tenant_id, owner_issuer, \
      owner_subject, pass_through_headers, epoch, \
-     extract(epoch FROM statement_timestamp())::bigint AS clock";
+     floor(extract(epoch FROM statement_timestamp()))::bigint AS clock";
 
 /// Validate a batches table name, leaving room for every derived name.
 ///

@@ -10,7 +10,7 @@ use batch_gateway_core::{
         ledger::{
             BATCH_CANCELLED, BATCH_EXPIRED, BATCH_FAILED, BatchRequestId, DispatchLine,
             DispatchToken, Enqueued, FinishedKind, FinishedLine, LedgerProgress, LedgerSummary,
-            LineOutcome, LineResult, NewLine, ResponseBody, TokenAssignment,
+            LineOutcome, LineResult, NewLine, RecordedLine, ResponseBody, TokenAssignment,
         },
         model::{BatchId, BatchStatus},
     },
@@ -513,7 +513,7 @@ pub(crate) async fn finished(
 /// position of the key.
 fn open_lines_sql(batches: &str, ledger: &str) -> String {
     format!(
-        "SELECT d.i, r.batch_id, r.ordinal \
+        "SELECT d.i, r.batch_id, r.ordinal, r.model \
          FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS d(request_id, token, i) \
          JOIN {ledger} r ON r.request_id = d.request_id AND r.token = d.token \
          JOIN {batches} b ON b.id = r.batch_id \
@@ -646,8 +646,8 @@ impl Finishes {
 pub(crate) async fn checkpoint(
     c: &PostgresWorkerCatalog,
     results: &[LineResult],
-) -> Result<Vec<bool>, CatalogBackendError> {
-    let mut recorded = vec![false; results.len()];
+) -> Result<Vec<Option<RecordedLine>>, CatalogBackendError> {
+    let mut recorded = vec![None; results.len()];
     let mut seen = HashSet::new();
     let first: Vec<bool> = results
         .iter()
@@ -679,14 +679,17 @@ pub(crate) async fn checkpoint(
             continue;
         };
         finishes.push(&batch, ordinal, &result.outcome);
-        let entry = counts.entry(batch).or_default();
+        let model: Option<String> = row
+            .try_get("model")
+            .map_err(|e: sqlx::Error| invalid(e.to_string()))?;
+        let entry = counts.entry(batch.clone()).or_default();
         if result.outcome.is_completed() {
             entry.0 = entry.0.saturating_add(1);
         } else {
             entry.1 = entry.1.saturating_add(1);
         }
         if let Some(slot) = recorded.get_mut(position) {
-            *slot = true;
+            *slot = Some(RecordedLine { batch, model });
         }
     }
     if !finishes.ordinal.is_empty() {

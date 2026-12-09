@@ -1,5 +1,6 @@
 //! The per-side context a scenario runs in: client, tenants, polling and the transcript.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -78,6 +79,7 @@ pub struct SideCtx {
     poll: PollSettings,
     steps: Vec<Step>,
     calls: u64,
+    polls: BTreeMap<u16, u64>,
 }
 
 impl SideCtx {
@@ -89,7 +91,14 @@ impl SideCtx {
             poll,
             steps: Vec::new(),
             calls: 0,
+            polls: BTreeMap::new(),
         }
+    }
+
+    /// Unrecorded `GET /v1/batches/{batch_id}` requests made while waiting
+    /// for a batch, by response status.
+    pub fn polls(&self) -> &BTreeMap<u16, u64> {
+        &self.polls
     }
 
     /// The recorded steps so far.
@@ -177,6 +186,7 @@ impl SideCtx {
             let exchange = self
                 .send(Call::get(format!("/v1/batches/{batch_id}")).tenant(tenant))
                 .await?;
+            *self.polls.entry(exchange.status).or_default() += 1;
             let status = exchange.str_at("/status").unwrap_or("<none>").to_owned();
             if targets.contains(&status.as_str()) {
                 return Ok(exchange);

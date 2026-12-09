@@ -179,6 +179,22 @@
         "interval": {"type": "string"},
         "scrapeTimeout": {"type": "string"}
       }
+    },
+    "grafana": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dashboards": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "label": {"type": "string", "minLength": 1},
+            "labelValue": {"type": "string"},
+            "annotations": {"$ref": "#/definitions/stringMap"}
+          }
+        }
+      }
     }
   }
 }

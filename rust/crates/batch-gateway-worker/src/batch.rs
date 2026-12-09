@@ -52,7 +52,7 @@ use crate::{
     codes,
     dispatch::{self, DispatchState},
     finalize, ingest,
-    metrics::{Counter, WorkerMetrics},
+    metrics::{CancelPhase, Counter, JobReason, JobResult, TerminalLabel, WorkerMetrics},
     output::OutputLineError,
     spill::SpillError,
     worker::Context,
@@ -240,6 +240,7 @@ pub(crate) async fn run(
         aborting: None,
     };
     let finishing = Arc::clone(&batch.finishing);
+    let started = Instant::now();
     tracing::info!(status = %batch.info.status, "batch claimed");
     let ended = tokio::select! {
         biased;
@@ -251,20 +252,41 @@ pub(crate) async fn run(
         ended = batch.drive() => ended,
         () = keep_lease(&context, &lease, renewed, &finishing) => Ended::Lost,
     };
+    let metrics = &context.metrics;
+    let ran = batch.info.timestamps.in_progress_at.is_some();
+    let timed = match ended {
+        Ended::Terminal => batch.terminated,
+        Ended::Lost | Ended::Stopped => true,
+        Ended::Abandoned => false,
+    };
+    if ran && timed {
+        metrics.job_processing(started.elapsed(), batch.info.request_counts.total);
+    }
     match ended {
         Ended::Terminal => {
+            if !batch.terminated {
+                metrics.job_processed(JobResult::Skipped, JobReason::NotRunnableState);
+            }
             tracing::info!(status = %batch.info.status, "batch done");
             batch.clean_up().await;
         }
         Ended::Lost => {
-            context.metrics.add(Counter::LeasesLost, 1);
+            metrics.job_processed(JobResult::LostOwnership, JobReason::None);
             tracing::warn!("batch ownership lost");
         }
-        Ended::Stopped | Ended::Abandoned => match context.ownership.release(&lease).await {
-            Ok(()) => tracing::info!("batch released"),
-            Err(error) => tracing::warn!(error = %chain(&error), "releasing batch failed"),
-        },
+        Ended::Stopped | Ended::Abandoned => {
+            if ended == Ended::Stopped {
+                metrics.job_processed(JobResult::ReEnqueued, JobReason::GuardShutdown);
+            } else {
+                metrics.job_processed(JobResult::Skipped, JobReason::NotRunnableState);
+            }
+            match context.ownership.release(&lease).await {
+                Ok(()) => tracing::info!("batch released"),
+                Err(error) => tracing::warn!(error = %chain(&error), "releasing batch failed"),
+            }
+        }
     }
+    metrics.run_ended(&lease.batch, std::time::Instant::now());
 }
 
 /// Renew `lease` until ownership is lost, publishing every renewal. While
@@ -497,22 +519,49 @@ impl BatchRun {
             self.finishing.store(false, Ordering::Release);
         }
         self.info = written?;
-        let counter = match self.info.status {
-            BatchStatus::Completed => Some(Counter::BatchesCompleted),
-            BatchStatus::Failed => Some(Counter::BatchesFailed),
-            BatchStatus::Expired => Some(Counter::BatchesExpired),
-            BatchStatus::Cancelled => Some(Counter::BatchesCancelled),
+        if let Some(label) = self.terminal_label() {
+            self.terminated = true;
+            self.record_terminal(label);
+        }
+        tracing::info!(status = %self.info.status, "batch status written");
+        Ok(())
+    }
+
+    /// The terminal status of the batch as a metric label, `None` while it
+    /// is not terminal.
+    const fn terminal_label(&self) -> Option<TerminalLabel> {
+        match self.info.status {
+            BatchStatus::Completed => Some(TerminalLabel::Completed),
+            BatchStatus::Failed => Some(TerminalLabel::Failed),
+            BatchStatus::Expired => Some(TerminalLabel::Expired),
+            BatchStatus::Cancelled => Some(TerminalLabel::Cancelled),
             BatchStatus::Validating
             | BatchStatus::InProgress
             | BatchStatus::Finalizing
             | BatchStatus::Cancelling => None,
-        };
-        if let Some(counter) = counter {
-            self.terminated = true;
-            self.context.metrics.add(counter, 1);
         }
-        tracing::info!(status = %self.info.status, "batch status written");
-        Ok(())
+    }
+
+    /// Record the terminal status this owner wrote.
+    fn record_terminal(&self, label: TerminalLabel) {
+        let metrics = &self.context.metrics;
+        let started = self.info.timestamps.in_progress_at.is_some();
+        let (result, reason) = match label {
+            TerminalLabel::Completed => (JobResult::Success, JobReason::None),
+            TerminalLabel::Cancelled => {
+                metrics.cancelled(if started {
+                    CancelPhase::InProgress
+                } else {
+                    CancelPhase::Queued
+                });
+                (JobResult::Success, JobReason::None)
+            }
+            TerminalLabel::Failed => (JobResult::Failed, JobReason::SystemError),
+            TerminalLabel::Expired if started => (JobResult::Expired, JobReason::ExpiredExecution),
+            TerminalLabel::Expired => (JobResult::Expired, JobReason::ExpiredDequeue),
+        };
+        metrics.job_processed(result, reason);
+        metrics.terminal(label, self.info.timestamps.created_at);
     }
 
     /// `validating`: expire, or ingest and start or fail.
@@ -731,6 +780,17 @@ mod tests {
         metrics::WorkerMetrics,
     };
 
+    fn dropped(registry: &prometheus::Registry) -> f64 {
+        registry
+            .gather()
+            .iter()
+            .find(|family| {
+                family.name() == "batch_gateway_worker_pass_through_headers_dropped_total"
+            })
+            .map(|family| family.get_metric()[0].get_counter().get_value())
+            .unwrap()
+    }
+
     #[derive(Clone, Default)]
     struct Logs(Arc<Mutex<Vec<u8>>>);
 
@@ -827,7 +887,8 @@ mod tests {
         let sealed = forged.seal(public_only.as_ref(), "t1", &batch).unwrap();
         let allowlist =
             HeaderAllowlist::new(["Authorization", "Host", "Proxy-Authorization"]).unwrap();
-        let metrics = WorkerMetrics::default();
+        let registry = prometheus::Registry::new();
+        let metrics = WorkerMetrics::new(&registry).unwrap();
 
         let (logs, _guard) = Logs::capture();
         let headers = opened(
@@ -844,7 +905,7 @@ mod tests {
             .map(|(name, value)| (name, value.expose()))
             .collect();
         assert_eq!(forwarded, [("authorization", "Bearer kept-VALUE")]);
-        assert_eq!(metrics.snapshot().pass_through_headers_dropped, 5);
+        assert_eq!(dropped(&registry), 5.0);
         let text = logs.text();
         let warning = text
             .lines()
@@ -873,13 +934,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(headers, Headers::Open(open) if open == clean));
-        assert_eq!(metrics.snapshot().pass_through_headers_dropped, 5);
+        assert_eq!(dropped(&registry), 5.0);
         assert!(logs.text().is_empty(), "{}", logs.text());
     }
 
     #[test]
     fn backend_failures_retry_and_other_failures_fail_closed() {
-        let metrics = WorkerMetrics::default();
+        let registry = prometheus::Registry::new();
+        let metrics = WorkerMetrics::new(&registry).unwrap();
         let allowlist = HeaderAllowlist::default();
         let transient = opened(
             Err(OpenHeadersError::Sealing(SealError::Backend(
@@ -903,7 +965,7 @@ mod tests {
             let outcome = opened(Err(error), &allowlist, &metrics);
             assert!(matches!(outcome, Ok(Headers::Unavailable)), "{outcome:?}");
         }
-        assert_eq!(metrics.snapshot().pass_through_headers_dropped, 0);
+        assert_eq!(dropped(&registry), 0.0);
     }
 
     #[test]

@@ -7,9 +7,9 @@ use batch_gateway_core::{
     api::service::{Api, ApiSettings, ApiSettingsError},
     batches::service::default::{BatchServiceConfig, DefaultBatchService},
     files::{
-        service::default::{DefaultFileService, FileServiceConfigError},
+        service::default::{DefaultFileService, FileServiceConfig, FileServiceConfigError},
         store::{
-            FileStore as _,
+            FileStore,
             cloud::CloudStoreError,
             object_store_adapter::{LocalStoreError, ObjectStoreFileStore},
         },
@@ -65,6 +65,10 @@ pub struct ServiceSet {
     pub files: Arc<DefaultFileService>,
     /// The batch catalog.
     pub batch_catalog: Arc<PostgresBatchCatalog>,
+    /// The file catalog behind [`Self::files`].
+    file_catalog: Arc<PostgresFileCatalog>,
+    /// Limits of [`Self::files`].
+    file_service: FileServiceConfig,
     /// Batch service limits.
     batch_service: BatchServiceConfig,
     /// HTTP semantics settings.
@@ -97,9 +101,10 @@ impl ServiceSet {
         let batch_catalog = PostgresBatchCatalog::new(db.clone(), settings.batches_table.clone())
             .await
             .map_err(ServiceSetError::BatchCatalog)?;
+        let file_catalog = Arc::new(file_catalog);
         let files = Arc::new(
             DefaultFileService::new(
-                Arc::new(file_catalog),
+                Arc::clone(&file_catalog) as _,
                 Arc::clone(&store) as _,
                 Arc::clone(&random),
                 settings.file_service,
@@ -112,6 +117,8 @@ impl ServiceSet {
             random,
             files,
             batch_catalog: Arc::new(batch_catalog),
+            file_catalog,
+            file_service: settings.file_service,
             batch_service: settings.batch_service.clone(),
             api: settings.api.clone(),
         })
@@ -124,15 +131,48 @@ impl ServiceSet {
     ///
     /// Returns [`ServiceSetError::Api`] when the API settings are invalid.
     pub fn api(&self, sealer: Arc<dyn Sealer>) -> Result<Api, ServiceSetError> {
+        self.api_over(sealer, Arc::clone(&self.files))
+    }
+
+    /// [`Self::api`] over `files` instead of [`Self::files`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceSetError::Api`] when the API settings are invalid.
+    pub fn api_over(
+        &self,
+        sealer: Arc<dyn Sealer>,
+        files: Arc<DefaultFileService>,
+    ) -> Result<Api, ServiceSetError> {
         let batches = Arc::new(DefaultBatchService::new(
             Arc::clone(&self.batch_catalog) as _,
-            Arc::clone(&self.files) as _,
+            Arc::clone(&files) as _,
             Arc::clone(&self.random),
             sealer,
             self.batch_service.clone(),
         ));
-        Api::new(Arc::clone(&self.files) as _, batches, self.api.clone())
-            .map_err(ServiceSetError::Api)
+        Api::new(files as _, batches, self.api.clone()).map_err(ServiceSetError::Api)
+    }
+
+    /// A Files service over the file catalog of [`Self::files`] that keeps
+    /// contents in `store`, a store layered over [`Self::store`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceSetError::FileService`] when the file service
+    /// settings are invalid.
+    pub fn files_over(
+        &self,
+        store: Arc<dyn FileStore>,
+    ) -> Result<Arc<DefaultFileService>, ServiceSetError> {
+        DefaultFileService::new(
+            Arc::clone(&self.file_catalog) as _,
+            store,
+            Arc::clone(&self.random),
+            self.file_service,
+        )
+        .map(Arc::new)
+        .map_err(ServiceSetError::FileService)
     }
 }
 

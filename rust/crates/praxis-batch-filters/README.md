@@ -36,8 +36,9 @@ crate that carries `[package.metadata.praxis-filters]` gets its
 `tests/praxis-ai.sh build` runs these steps in `target/praxis-ai`.
 `just praxis-e2e` builds the binary and runs `tests/praxis_e2e.rs` against
 it, over a Postgres container. `just praxis-serve` serves the filters on
-`127.0.0.1:18280`, so `just difftest --right http://127.0.0.1:18280` can
-compare them with the Go gateway.
+`127.0.0.1:18280`, so `just difftest --right http://127.0.0.1:18280 --no-metrics`
+can compare them with the Go gateway. The metrics comparison does not apply:
+praxis filters have no metrics registry of their own (see `docs/metrics.md`).
 
 ## Configuration
 

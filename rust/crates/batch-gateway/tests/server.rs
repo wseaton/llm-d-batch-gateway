@@ -254,6 +254,7 @@ async fn observability_reports_health_readiness_and_metrics() {
 
     json(gateway.get("t1", "/v1/files").send().await.unwrap(), 200).await;
     gateway.get("t1", "/v1/nope").send().await.unwrap();
+    gateway.delete("t1", "/v1/files").send().await.unwrap();
     let metrics = get("/metrics").await.unwrap();
     assert!(
         metrics.headers()["content-type"]
@@ -263,13 +264,18 @@ async fn observability_reports_health_readiness_and_metrics() {
     );
     let text = metrics.text().await.unwrap();
     for series in [
-        "http_requests_total{method=\"GET\",route=\"/v1/files\",status=\"200\"} 1",
-        "http_requests_total{method=\"GET\",route=\"unmatched\",status=\"404\"} 1",
-        "http_request_duration_seconds_count{method=\"GET\",route=\"/v1/files\",status=\"200\"} 1",
-        "http_requests_in_flight{method=\"GET\",route=\"/v1/files\"} 0",
+        "http_requests_total{method=\"GET\",path=\"/v1/files\",status=\"200\"} 1",
+        "http_requests_total{method=\"GET\",path=\"/\",status=\"404\"} 1",
+        "http_requests_total{method=\"DELETE\",path=\"/v1/files\",status=\"405\"} 1",
+        "http_request_duration_seconds_count{method=\"GET\",path=\"/v1/files\",status=\"200\"} 1",
+        "http_requests_in_flight{method=\"GET\",path=\"/v1/files\"} 0",
     ] {
         assert!(text.contains(series), "missing {series} in\n{text}");
     }
+    assert!(
+        !text.contains("path=\"/metrics\"") && !text.contains("path=\"/ready\""),
+        "the observability listener is not instrumented:\n{text}"
+    );
 
     postgres.container.stop().await.unwrap();
     let not_ready = json(get("/ready").await.unwrap(), 503).await;
@@ -282,6 +288,110 @@ async fn observability_reports_health_readiness_and_metrics() {
     assert_eq!(
         json(get("/health").await.unwrap(), 200).await,
         serde_json::json!({"status": "ok"})
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_requests_and_storage_operations_are_measured() {
+    const SIZE: usize = 4 * 1024 * 1024;
+    let postgres = Postgres::start().await;
+    let mut gateway = Gateway::start(
+        &postgres,
+        Options {
+            roles: "[api, gc]",
+            max_file_bytes: 8 * 1024 * 1024,
+            ..Options::default()
+        },
+    )
+    .await;
+    let series = |text: &str, name: &str| -> f64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name} ")))
+            .map_or(0.0, |value| value.parse().unwrap())
+    };
+    const CONTENT: &str =
+        "http_requests_total{method=\"GET\",path=\"/v1/files/{file_id}/content\",status=\"200\"}";
+    const CONTENT_IN_FLIGHT: &str =
+        "http_requests_in_flight{method=\"GET\",path=\"/v1/files/{file_id}/content\"}";
+    const STORED: &str = "file_storage_operations_total{component=\"apiserver\",operation=\"store\",status=\"success\"}";
+    const RETRIEVED: &str = "file_storage_operations_total{component=\"apiserver\",operation=\"retrieve\",status=\"success\"}";
+    const DELETED: &str = "file_storage_operations_total{component=\"apiserver\",operation=\"delete\",status=\"success\"}";
+    const PURGED: &str = "file_storage_operations_total{component=\"garbage-collector\",operation=\"delete\",status=\"success\"}";
+
+    let content: Vec<u8> = (0..SIZE).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let file = gateway
+        .upload("t1", "batch", "big.jsonl", content.clone())
+        .await;
+    let id = file["id"].as_str().unwrap().to_owned();
+    let text = gateway.metrics().await;
+    assert_eq!(series(&text, STORED), 1.0, "{text}");
+    assert_eq!(series(&text, RETRIEVED), 0.0, "{text}");
+
+    let response = gateway
+        .get("t1", &format!("/v1/files/{id}/content"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut stream = response.bytes_stream();
+    let mut received = stream.next().await.unwrap().unwrap().to_vec();
+    let text = gateway.metrics().await;
+    assert_eq!(
+        series(&text, CONTENT),
+        0.0,
+        "a download is not finished while its body streams:\n{text}"
+    );
+    assert_eq!(series(&text, CONTENT_IN_FLIGHT), 1.0, "{text}");
+    assert_eq!(series(&text, RETRIEVED), 1.0, "{text}");
+    while let Some(chunk) = stream.next().await {
+        received.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(received.len(), SIZE);
+    common::eventually("the download to be counted", || async {
+        let text = gateway.metrics().await;
+        series(&text, CONTENT) == 1.0 && series(&text, CONTENT_IN_FLIGHT) == 0.0
+    })
+    .await;
+
+    let missing = gateway
+        .get("t1", "/v1/files/file-missing/content")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    json(
+        gateway
+            .delete("t1", &format!("/v1/files/{id}"))
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    let text = gateway.metrics().await;
+    assert_eq!(
+        series(&text, RETRIEVED),
+        1.0,
+        "a missing file never reaches the store:\n{text}"
+    );
+    assert_eq!(
+        series(&text, DELETED),
+        0.0,
+        "the API marks a file deleted and leaves its bytes to the reaper:\n{text}"
+    );
+    common::eventually("the reaper to delete the bytes", || async {
+        series(&gateway.metrics().await, PURGED) == 1.0
+    })
+    .await;
+    let text = gateway.metrics().await;
+    assert!(
+        !text.contains("status=\"exhausted\""),
+        "no transient failures:\n{text}"
+    );
+    assert_eq!(
+        series(&text, "batch_gateway_file_download_bytes_total"),
+        SIZE as f64
     );
     gateway.stop().await;
 }

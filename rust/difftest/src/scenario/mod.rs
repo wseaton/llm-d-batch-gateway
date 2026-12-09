@@ -21,6 +21,13 @@ pub trait Scenario: Send + Sync {
     /// One-line description.
     fn summary(&self) -> &'static str;
 
+    /// Metric families whose deltas in this scenario depend on timing the
+    /// scenario does not control, like the request counts it masks; their
+    /// deltas are not compared for it.
+    fn masked_metrics(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Runs the session against one gateway, recording steps in `ctx`.
     ///
     /// # Errors

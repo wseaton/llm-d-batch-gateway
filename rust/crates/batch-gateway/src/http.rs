@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    body::{Body, Bytes},
+    body::{Body, Bytes, HttpBody as _},
     extract::{DefaultBodyLimit, FromRequest as _, Multipart, Request, State, multipart::Field},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -24,7 +24,7 @@ use batch_gateway_core::{
     owner::StateOwner,
 };
 use futures::{StreamExt as _, TryStreamExt as _};
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
 use tower_http::request_id::{
     MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
 };
@@ -161,7 +161,8 @@ impl MakeRequestId for RequestIds {
 }
 
 /// Wrap a request in a span carrying its request id and remote trace
-/// parent, and record its metrics.
+/// parent, and record its metrics. A request whose response body is
+/// streamed counts as finished when the body ends.
 pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Next) -> Response {
     let method = method_label(request.method());
     let path = request.uri().path();
@@ -186,20 +187,26 @@ pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Nex
         http.response.status_code = tracing::field::Empty,
     );
     set_remote_parent(&span, request.headers());
-    let _in_flight = metrics.request_started(method, route);
-    let started = Instant::now();
+    let mut guard = metrics.request_started(method, route);
     let response = next.run(request).instrument(span.clone()).await;
     let status = response.status().as_u16();
-    let elapsed = started.elapsed();
+    guard.respond(status);
     span.record("http.response.status_code", status);
-    metrics.request_finished(method, route, status, elapsed);
     tracing::info!(
         parent: &span,
         status,
-        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        elapsed_ms = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX),
         "request finished"
     );
-    response
+    if response.body().size_hint().exact().is_some() {
+        return response;
+    }
+    response.map(|body| {
+        Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _guard = &guard;
+            chunk
+        }))
+    })
 }
 
 /// A bounded method label: standard methods by name, others as `OTHER`.

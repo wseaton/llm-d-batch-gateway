@@ -23,7 +23,7 @@ use batch_gateway_core::{
         ledger::{
             BatchLedger, BatchRequestId, DispatchLine, DispatchToken, Enqueued, FinishedKind,
             FinishedLine, LedgerError, LedgerProgress, LedgerSummary, LineResult, NewLine,
-            TokenAssignment,
+            RecordedLine, TokenAssignment,
         },
         model::{BatchId, BatchInfo},
         ownership::{
@@ -307,7 +307,10 @@ impl BatchLedger for PostgresWorkerCatalog {
         ledgered(ledger::locate(self, keys).await)
     }
 
-    async fn checkpoint(&self, results: &[LineResult]) -> Result<Vec<bool>, LedgerError> {
+    async fn checkpoint(
+        &self,
+        results: &[LineResult],
+    ) -> Result<Vec<Option<RecordedLine>>, LedgerError> {
         ledgered(ledger::checkpoint(self, results).await)
     }
 

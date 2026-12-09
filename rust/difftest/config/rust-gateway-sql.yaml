@@ -33,7 +33,7 @@ files:
   default_expires_after: 86400
 
 gc:
-  interval: 10
+  interval: 1
 
 # The llm-d-async-sql worker of the `sql` profile serves the Postgres
 # transport and posts to the same vcr backend as the Redis worker.

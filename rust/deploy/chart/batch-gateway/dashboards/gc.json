@@ -1,0 +1,142 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "tags": [
+    "batch-gateway",
+    "gc",
+    "rust"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": false,
+          "text": "default",
+          "value": "default"
+        },
+        "datasource": {
+          "type": "prometheus"
+        },
+        "definition": "label_values(batch_gateway_gc_runs_total, namespace)",
+        "name": "namespace",
+        "type": "query",
+        "refresh": 2,
+        "includeAll": false,
+        "multi": false
+      }
+    ]
+  },
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "title": "Batch Gateway (Rust): Garbage Collection",
+  "uid": "batch-gateway-rust-gc",
+  "panels": [
+    {
+      "title": "Items Handled (rate)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_gc_items_total{namespace=\"$namespace\"}[5m])) by (sweep, outcome)",
+          "legendFormat": "{{sweep}} {{outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Sweep Passes (rate)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_gc_runs_total{namespace=\"$namespace\"}[5m])) by (sweep, result)",
+          "legendFormat": "{{sweep}} {{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Sweep Errors (rate)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(batch_gateway_gc_runs_total{namespace=\"$namespace\", result=\"error\"}[5m])) by (sweep)",
+          "legendFormat": "{{sweep}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "File Deletions (rate)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(file_storage_operations_total{namespace=\"$namespace\", operation=\"delete\", component=\"garbage-collector\"}[5m])) by (status)",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      }
+    },
+    {
+      "title": "Items Handled (cumulative)",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 6
+      },
+      "targets": [
+        {
+          "expr": "sum(batch_gateway_gc_items_total{namespace=\"$namespace\"}) by (sweep, outcome)",
+          "legendFormat": "{{sweep}} {{outcome}}"
+        }
+      ]
+    }
+  ]
+}

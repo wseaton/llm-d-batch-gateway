@@ -96,13 +96,13 @@ Cluster-mutating steps are marked (M). Each takes the kube context and namespace
 
 ```sh
 just deploy-check                                                     # lint, chart tests, shellcheck, mypy
-just deploy-dry-run coreweave-waldorf wseaton-batch-rs redis          # client-side dry run
-IMG=$(just e2e-build coreweave-waldorf weaton-dev rs-e2e-1 | tail -1) # (M) builder pod, image push
-just e2e-deploy coreweave-waldorf wseaton-batch-rs redis "$IMG" \
+just deploy-dry-run coreweave wseaton-batch-rs redis          # client-side dry run
+IMG=$(just e2e-build coreweave weaton-dev rs-e2e-1 | tail -1) # (M) builder pod, image push
+just e2e-deploy coreweave wseaton-batch-rs redis "$IMG" \
   --pull-secret-from weaton-dev/quay-wseaton-pull                     # (M) namespace, secrets, stack
-just e2e-test coreweave-waldorf wseaton-batch-rs                      # port-forward, acceptance, SDK
-just e2e-teardown coreweave-waldorf wseaton-batch-rs                  # (M) vLLM first, then the rest
-just e2e-delete-namespace coreweave-waldorf wseaton-batch-rs          # (M) only namespaces e2e created
+just e2e-test coreweave wseaton-batch-rs                      # port-forward, acceptance, SDK
+just e2e-teardown coreweave wseaton-batch-rs                  # (M) vLLM first, then the rest
+just e2e-delete-namespace coreweave wseaton-batch-rs          # (M) only namespaces e2e created
 ```
 
 For the other transport, tear down (or use another namespace) and deploy with `sql`. `e2e-test`

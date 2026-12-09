@@ -22,7 +22,7 @@ deny:
 build:
     cargo build --workspace
 
-# Build images, start the Go gateway and shared services, and wait until healthy.
+# Build images, start the Go gateway, shared services and the Vector metrics recorder, and wait until healthy.
 diff-up:
     difftest/stack.sh up
 
@@ -30,17 +30,21 @@ diff-up:
 diff-up-rust:
     difftest/stack.sh up rust
 
+# Like diff-up-rust, with the Rust gateway on the llm-d-async SQL transport.
+diff-up-rust-sql:
+    difftest/stack.sh up rust-sql
+
 # Stop the difftest stack and remove its volumes.
 diff-down:
     difftest/stack.sh down
 
-# Diff the Go gateway (left) against the Rust gateway (right); args go to the runner.
+# Diff the Go gateway (left) against the Rust gateway (right), transcripts and metrics; args go to the runner.
 difftest *args:
     cargo run --quiet -p difftest -- {{args}}
 
-# Diff the Go gateway against itself with an empty allowlist to prove the harness.
+# Diff the Go gateway against itself with an empty allowlist to prove the harness; both sides share one set of metrics, so they are not compared.
 difftest-self *args:
-    cargo run --quiet -p difftest -- --right http://127.0.0.1:18080 --left-tenant-prefix self-left --right-tenant-prefix self-right --no-allowlist {{args}}
+    cargo run --quiet -p difftest -- --right http://127.0.0.1:18080 --left-tenant-prefix self-left --right-tenant-prefix self-right --no-allowlist --no-metrics {{args}}
 
 # Run the OpenAI Python SDK suite against each reachable gateway.
 difftest-sdk *args:
@@ -92,6 +96,19 @@ e2e-delete-namespace context namespace:
 praxis-e2e:
     crates/praxis-batch-filters/tests/praxis-ai.sh test
 
-# Serve the embedded filters from praxis-ai on 127.0.0.1:18280 over a Postgres container, for `just difftest --right http://127.0.0.1:18280`.
+# Serve the embedded filters from praxis-ai on 127.0.0.1:18280 over a Postgres container, for `just difftest --right http://127.0.0.1:18280 --no-metrics`.
 praxis-serve:
     crates/praxis-batch-filters/tests/praxis-ai.sh serve
+
+# Go vs Rust benchmark; phase is size, startup, api, batch, all, or deploy/teardown/real-model with --target k8s; args go to run.sh.
+bench phase="all" *args:
+    difftest/bench/run.sh {{phase}} {{args}}
+
+# Render report.html and report.md from a results.json; args go to the report generator (--cluster, --conclusions, ...).
+bench-report results *args:
+    difftest/bench/run.sh report {{results}} {{args}}
+
+# Type-check and test the bench and report, and shellcheck the entry point.
+bench-check:
+    cd difftest/bench && uv run mypy && uv run python -m unittest discover -s tests
+    shellcheck difftest/bench/run.sh

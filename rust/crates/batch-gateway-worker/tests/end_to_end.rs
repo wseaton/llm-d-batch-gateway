@@ -39,7 +39,8 @@ use batch_gateway_worker::{
 };
 use bytes::Bytes;
 use common::{
-    Gateway, OBJECTIVE, Recorder, Scenario, TENANT, Transport, chat, chat_for, line, one_line,
+    Gateway, MODEL, OBJECTIVE, Recorder, Scenario, TENANT, Transport, chat, chat_for, line,
+    one_line,
 };
 use futures::StreamExt as _;
 use object_store::{ObjectStoreExt as _, path::Path};
@@ -108,6 +109,62 @@ fn requests(prefix: &str, count: usize, max_tokens: u32) -> Vec<(String, String)
             )
         })
         .collect()
+}
+
+/// The processor-compatible metrics of a worker that completed one batch
+/// of `bodies` on its first claim: one job, every request timed and its
+/// tokens counted from the `usage` the inference server returned.
+fn assert_processor_metrics(
+    worker: &common::RunningWorker,
+    recorder: &Recorder,
+    bodies: &[(String, String)],
+) {
+    let (mut prompt, mut generation) = (0.0, 0.0);
+    for (_, body) in bodies {
+        let exchanges = recorder.for_body(body.as_bytes());
+        assert_eq!(exchanges.len(), 1, "one inference per request");
+        let response: serde_json::Value =
+            serde_json::from_slice(exchanges[0].response_body.as_deref().unwrap()).unwrap();
+        let usage = &response["usage"];
+        let tokens = usage["prompt_tokens"].as_f64().unwrap();
+        assert!(tokens > 0.0, "{response}");
+        prompt += tokens;
+        generation += usage["completion_tokens"].as_f64().unwrap();
+    }
+    let model = [("model", MODEL)];
+    for (name, labels, expected) in [
+        (
+            "jobs_processed_total",
+            &[("result", "success"), ("reason", "none")][..],
+            1.0,
+        ),
+        ("jobs_processed_total", &[][..], 1.0),
+        ("job_queue_wait_duration_seconds", &[][..], 1.0),
+        (
+            "job_processing_duration_seconds",
+            &[("size_bucket", "100")][..],
+            1.0,
+        ),
+        ("job_processing_duration_seconds", &[][..], 1.0),
+        ("batch_job_e2e_latency_seconds", &[][..], 1.0),
+        ("batch_cancellation_total", &[][..], 0.0),
+        ("total_workers", &[][..], 4.0),
+        ("active_workers", &[][..], 0.0),
+        ("request_errors_by_model_total", &[][..], 0.0),
+        (
+            "model_request_execution_duration_seconds",
+            &model[..],
+            bodies.len() as f64,
+        ),
+        ("batch_request_prompt_tokens_total", &model[..], prompt),
+        (
+            "batch_request_generation_tokens_total",
+            &model[..],
+            generation,
+        ),
+    ] {
+        assert_eq!(worker.value(name, labels), expected, "{name} {labels:?}");
+    }
 }
 
 fn input(lines: &[(String, String)]) -> String {
@@ -189,13 +246,13 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
             "the ledger is deleted"
         );
     }
-    let stats = worker.snapshot();
-    assert_eq!(stats.batches_completed, 1);
-    assert_eq!(stats.lines_ingested, 6);
-    assert_eq!(stats.requests_enqueued, 6);
-    assert_eq!(stats.results_recorded, 6);
-    assert_eq!(stats.output_files_created, 1);
-    assert_eq!(stats.pass_through_headers_dropped, 2);
+    assert_eq!(worker.terminal("completed"), 1);
+    assert_processor_metrics(&worker, recorder, &bodies);
+    assert_eq!(worker.count("lines_ingested"), 6);
+    assert_eq!(worker.count("requests_enqueued"), 6);
+    assert_eq!(worker.count("results_recorded"), 6);
+    assert_eq!(worker.count("output_files_created"), 1);
+    assert_eq!(worker.count("pass_through_headers_dropped"), 2);
     worker.stop().await;
 }
 
@@ -307,7 +364,7 @@ async fn invalid_input_fails(gateway: &Gateway, transport: &Transport, recorder:
         control.errors
     );
     assert!(recorder.for_body(control_body.as_bytes()).is_empty());
-    assert_eq!(worker.snapshot().batches_failed, 4);
+    assert_eq!(worker.terminal("failed"), 4);
     worker.stop().await;
 }
 
@@ -355,7 +412,20 @@ async fn unknown_models_go_to_the_error_file(
     assert_eq!(error.code, "model_not_found");
     assert!(error.message.contains("no-such-model"), "{}", error.message);
     assert!(recorder.for_body(unknown.as_bytes()).is_empty());
-    assert_eq!(worker.snapshot().lines_failed_unrouted, 1);
+    assert_eq!(worker.count("lines_failed_unrouted"), 1);
+    assert_eq!(
+        worker.value(
+            "request_errors_by_model_total",
+            &[("model", "no-such-model")]
+        ),
+        1.0,
+        "the unrouted line is a request error of the model it named"
+    );
+    assert_eq!(worker.value("request_errors_by_model_total", &[]), 1.0);
+    assert_eq!(
+        worker.value("model_request_execution_duration_seconds", &[]),
+        2.0
+    );
     worker.stop().await;
 }
 
@@ -422,7 +492,7 @@ async fn cancel_mid_flight(
         ]
     );
     tokio::time::timeout(WAIT, async {
-        while worker.snapshot().results_discarded < 3 {
+        while worker.count("results_discarded") < 3 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -434,10 +504,29 @@ async fn cancel_mid_flight(
             .is_none(),
         "inference was cut off"
     );
-    let stats = worker.snapshot();
-    assert_eq!(stats.batches_cancelled, 1);
+    assert_eq!(worker.terminal("cancelled"), 1);
     assert_eq!(
-        stats.results_recorded, 0,
+        worker.value("batch_cancellation_total", &[("phase", "in_progress")]),
+        1.0
+    );
+    assert_eq!(
+        worker.value(
+            "model_request_execution_duration_seconds",
+            &[("model", MODEL)]
+        ),
+        3.0,
+        "requests cut off by the cancel are timed once, when the run ends"
+    );
+    assert_eq!(
+        worker.value(
+            "jobs_processed_total",
+            &[("result", "success"), ("reason", "none")]
+        ),
+        1.0
+    );
+    assert_eq!(
+        worker.count("results_recorded"),
+        0,
         "no result was recorded after the cancel"
     );
     worker.stop().await;
@@ -484,7 +573,27 @@ async fn short_windows_expire(gateway: &Gateway, transport: &Transport) {
     assert_eq!(never.status, BatchStatus::Expired);
     assert_eq!(never.timestamps.in_progress_at, None);
     assert_eq!((never.output_file_id, never.error_file_id), (None, None));
-    assert_eq!(worker.snapshot().batches_expired, 2);
+    assert_eq!(worker.terminal("expired"), 2);
+    for reason in ["expired_dequeue", "expired_execution"] {
+        assert_eq!(
+            worker.value(
+                "jobs_processed_total",
+                &[("result", "expired"), ("reason", reason)]
+            ),
+            1.0,
+            "{reason}"
+        );
+    }
+    assert_eq!(
+        worker.value("job_processing_duration_seconds", &[]),
+        1.0,
+        "only the batch that started is timed"
+    );
+    assert_eq!(
+        worker.value("model_request_execution_duration_seconds", &[]),
+        2.0,
+        "the expired batch's requests are cut off when its run ends"
+    );
     worker.stop().await;
 }
 
@@ -535,10 +644,13 @@ async fn takeover_after_a_crash(
         3,
         "two claims and the terminal write"
     );
-    let stats = second.snapshot();
-    assert_eq!(stats.batches_claimed, 1);
-    assert_eq!(stats.batches_completed, 1);
-    assert_eq!(stats.lines_ingested, 0, "the input was ingested once");
+    assert_eq!(second.count("batches_claimed"), 1);
+    assert_eq!(second.terminal("completed"), 1);
+    assert_eq!(
+        second.count("lines_ingested"),
+        0,
+        "the input was ingested once"
+    );
     second.stop().await;
 }
 
@@ -563,18 +675,24 @@ async fn workers_share_a_result_route(
         assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
         assert_outputs(&scenario, recorder, &batch, bodies).await;
     }
-    let stats = workers.each_ref().map(|worker| worker.snapshot());
+    let stats = workers.each_ref().map(|worker| {
+        (
+            worker.terminal("completed"),
+            worker.count("batches_claimed"),
+            worker.count("results_recorded"),
+        )
+    });
     assert_eq!(
-        stats.iter().map(|s| s.batches_completed).sum::<u64>(),
+        stats.iter().map(|s| s.0).sum::<u64>(),
         4,
-        "{stats:?}"
+        "(completed, claimed, recorded) per worker: {stats:?}"
     );
     assert!(
-        stats.iter().all(|s| s.batches_claimed >= 1),
+        stats.iter().all(|s| s.1 >= 1),
         "both workers own batches: {stats:?}"
     );
     assert_eq!(
-        stats.iter().map(|s| s.results_recorded).sum::<u64>(),
+        stats.iter().map(|s| s.2).sum::<u64>(),
         12,
         "every result is recorded once, by whichever worker received it: {stats:?}"
     );
@@ -594,7 +712,7 @@ async fn large_bodies_spill(gateway: &Gateway, transport: &Transport, recorder: 
     let batch = scenario.terminal(&created.id, WAIT).await;
     assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
     assert_outputs(&scenario, recorder, &batch, &bodies).await;
-    assert_eq!(worker.snapshot().bodies_spilled, 3);
+    assert_eq!(worker.count("bodies_spilled"), 3);
     assert_eq!(
         gateway.spill_dir.count_files("spill-spill"),
         0,
@@ -676,8 +794,8 @@ async fn gc_sweeps_what_crashes_leave(gateway: &Gateway, transport: &Transport) 
         .unwrap();
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {}_fin (batch_id, epoch, started_at) VALUES \
-         ($1, 7, extract(epoch FROM now())::bigint - 60), \
-         ($1, 8, extract(epoch FROM now())::bigint)",
+         ($1, 7, floor(extract(epoch FROM now()))::bigint - 60), \
+         ($1, 8, floor(extract(epoch FROM now()))::bigint)",
         scenario.batches.table()
     )))
     .bind(done.id.as_str())

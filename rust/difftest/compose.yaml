@@ -204,6 +204,22 @@ services:
       s3-init:
         condition: service_completed_successfully
 
+  vector:
+    profiles: [metrics]
+    image: docker.io/timberio/vector:0.63.0-debian
+    restart: unless-stopped
+    command: ["--config", "/etc/vector/vector.yaml"]
+    volumes:
+      - ./config/vector.yaml:/etc/vector/vector.yaml:ro
+      - ../target/difftest/vector:/recordings
+    ports:
+      - "127.0.0.1:${DIFFTEST_VECTOR_PORT:-18686}:8687"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8687"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
 configs:
   go-postgresql-url:
     content: postgres://difftest@postgres:5432/go_gateway?sslmode=disable

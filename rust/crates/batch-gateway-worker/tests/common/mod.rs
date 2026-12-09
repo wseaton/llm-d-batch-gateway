@@ -51,7 +51,7 @@ use batch_gateway_postgres::{
 };
 use batch_gateway_worker::{
     config::{TransportConfig, WorkerConfig},
-    metrics::{WorkerMetrics, WorkerMetricsSnapshot},
+    metrics::WorkerMetrics,
     transport::TransportError,
     worker::{Worker, WorkerDeps, WorkerError},
 };
@@ -617,14 +617,26 @@ pub struct Scenario<'a> {
 
 /// A worker running in a task.
 pub struct RunningWorker {
-    pub metrics: Arc<WorkerMetrics>,
+    pub registry: prometheus::Registry,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl RunningWorker {
-    pub fn snapshot(&self) -> WorkerMetricsSnapshot {
-        self.metrics.snapshot()
+    /// The sum over the series of family `name` whose labels include
+    /// `labels`: counter and gauge values, histogram sample counts.
+    pub fn value(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
+        metric_value(&self.registry, name, labels)
+    }
+
+    /// [`Self::value`] of a `batch_gateway_worker_<name>_total` counter.
+    pub fn count(&self, name: &str) -> u64 {
+        self.value(&format!("batch_gateway_worker_{name}_total"), &[]) as u64
+    }
+
+    /// Batches that reached terminal `status` under this worker.
+    pub fn terminal(&self, status: &str) -> u64 {
+        self.value("batch_job_e2e_latency_seconds", &[("status", status)]) as u64
     }
 
     /// Shut down and wait for the worker to finish.
@@ -666,6 +678,7 @@ impl Scenario<'_> {
     /// adjusted by `adjust`.
     pub async fn worker_with(&self, adjust: impl FnOnce(&mut WorkerDeps)) -> RunningWorker {
         let config: WorkerConfig = serde_json::from_value(self.config.clone()).unwrap();
+        let registry = prometheus::Registry::new();
         let mut deps = WorkerDeps {
             ownership: Arc::clone(&self.catalog) as _,
             ledger: Arc::clone(&self.catalog) as _,
@@ -674,6 +687,7 @@ impl Scenario<'_> {
             pass_through_headers: HeaderAllowlist::new(["X-Batch-Pass"]).unwrap(),
             spill_store: Arc::clone(&self.gateway.spill),
             random: Arc::new(OpensslRandom),
+            metrics: WorkerMetrics::new(&registry).unwrap(),
         };
         adjust(&mut deps);
         let mut attempts = 0;
@@ -688,13 +702,12 @@ impl Scenario<'_> {
                 other => break other.unwrap(),
             }
         };
-        let metrics = worker.metrics();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(worker.run(async move {
             let _ = stopped.await;
         }));
         RunningWorker {
-            metrics,
+            registry,
             stop,
             task,
         }
@@ -855,4 +868,35 @@ pub fn one_line(bytes: &[u8]) -> String {
         .unwrap()
         .trim()
         .replace(['\n', '\r'], " ")
+}
+
+/// The sum over the series of family `name` in `registry` whose labels
+/// include `labels`: counter and gauge values, histogram sample counts.
+pub fn metric_value(registry: &prometheus::Registry, name: &str, labels: &[(&str, &str)]) -> f64 {
+    let mut total = 0.0;
+    for family in registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == name)
+    {
+        let kind = family.get_field_type();
+        for metric in family.get_metric() {
+            let matches = labels.iter().all(|(key, value)| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|pair| pair.name() == *key && pair.value() == *value)
+            });
+            if matches {
+                total += match kind {
+                    prometheus::proto::MetricType::HISTOGRAM => {
+                        metric.get_histogram().get_sample_count() as f64
+                    }
+                    prometheus::proto::MetricType::GAUGE => metric.get_gauge().get_value(),
+                    _ => metric.get_counter().get_value(),
+                };
+            }
+        }
+    }
+    total
 }

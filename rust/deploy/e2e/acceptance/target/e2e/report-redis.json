@@ -1,0 +1,121 @@
+{
+  "base_url": "http://127.0.0.1:18000",
+  "model": "Qwen/Qwen2.5-32B-Instruct",
+  "tenant": "e2e-46ac7de88b2a4c9ea42808446bad860b",
+  "started_at": "2026-12-09T21:01:22.525376+00:00",
+  "wall_seconds": 37.61,
+  "passed": true,
+  "scenarios": [
+    {
+      "name": "bulk",
+      "passed": true,
+      "failures": [],
+      "batch_id": "batch_2cf8f935ec87fd84eed6657f9cbdc32a",
+      "status": "completed",
+      "wall_seconds": 5.75,
+      "request_counts": {
+        "total": 300,
+        "completed": 300,
+        "failed": 0
+      },
+      "output_lines": 300,
+      "error_lines": 0,
+      "status_codes": {
+        "200": 300
+      },
+      "error_codes": {},
+      "batch_errors": [],
+      "usage": {
+        "prompt_tokens": 12190,
+        "completion_tokens": 6955,
+        "total_tokens": 19145
+      }
+    },
+    {
+      "name": "rejected",
+      "passed": true,
+      "failures": [],
+      "batch_id": "batch_a3238d0edd90877a92c993b4ee74c530",
+      "status": "completed",
+      "wall_seconds": 2.277,
+      "request_counts": {
+        "total": 30,
+        "completed": 20,
+        "failed": 10
+      },
+      "output_lines": 30,
+      "error_lines": 0,
+      "status_codes": {
+        "200": 20,
+        "400": 5,
+        "404": 5
+      },
+      "error_codes": {},
+      "batch_errors": [],
+      "usage": {
+        "prompt_tokens": 750,
+        "completion_tokens": 267,
+        "total_tokens": 1017
+      }
+    },
+    {
+      "name": "invalid-input",
+      "passed": true,
+      "failures": [],
+      "batch_id": "batch_20189f1cebc0e358b9db46ef780c18e7",
+      "status": "failed",
+      "wall_seconds": 1.153,
+      "request_counts": {
+        "total": 0,
+        "completed": 0,
+        "failed": 0
+      },
+      "output_lines": 0,
+      "error_lines": 0,
+      "status_codes": {},
+      "error_codes": {},
+      "batch_errors": [
+        {
+          "code": "invalid_json_line",
+          "line": 2,
+          "param": null,
+          "message": "the line is not a valid JSON object"
+        },
+        {
+          "code": "duplicate_custom_id",
+          "line": 3,
+          "param": "custom_id",
+          "message": "custom_id `valid-1` appears on an earlier line"
+        }
+      ],
+      "usage": {}
+    },
+    {
+      "name": "cancel",
+      "passed": true,
+      "failures": [],
+      "batch_id": "batch_0ab7655a6c62e0cd9d8c3034f35016bf",
+      "status": "cancelled",
+      "wall_seconds": 28.357,
+      "request_counts": {
+        "total": 400,
+        "completed": 32,
+        "failed": 368
+      },
+      "output_lines": 32,
+      "error_lines": 368,
+      "status_codes": {
+        "200": 32
+      },
+      "error_codes": {
+        "batch_cancelled": 368
+      },
+      "batch_errors": [],
+      "usage": {
+        "prompt_tokens": 1270,
+        "completion_tokens": 65536,
+        "total_tokens": 66806
+      }
+    }
+  ]
+}

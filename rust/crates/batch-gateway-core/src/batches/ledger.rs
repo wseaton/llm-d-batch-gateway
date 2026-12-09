@@ -237,6 +237,15 @@ pub struct LineResult {
     pub outcome: LineOutcome,
 }
 
+/// The line a recorded result landed on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordedLine {
+    /// Batch of the line.
+    pub batch: BatchId,
+    /// `body.model` of the line.
+    pub model: Option<String>,
+}
+
 /// A `done` line read back for the output and error files.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FinishedLine {
@@ -466,13 +475,17 @@ pub trait BatchLedger: Send + Sync {
     /// that holds its token, is `assigned` or `enqueued`, and belongs to an
     /// `in_progress` or `cancelling` batch; the first result for a line in
     /// input order wins. Each batch's counters grow once per call. Returns,
-    /// per result, whether it was recorded.
+    /// per result, the line it was recorded on, or `None` when it was not
+    /// recorded.
     ///
     /// # Errors
     ///
     /// Returns [`LedgerError::Backend`] on persistence failure; nothing was
     /// recorded.
-    async fn checkpoint(&self, results: &[LineResult]) -> Result<Vec<bool>, LedgerError>;
+    async fn checkpoint(
+        &self,
+        results: &[LineResult],
+    ) -> Result<Vec<Option<RecordedLine>>, LedgerError>;
 
     /// Delete every line of the batch. Returns the number deleted.
     ///

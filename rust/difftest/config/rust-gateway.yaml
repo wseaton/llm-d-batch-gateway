@@ -33,7 +33,7 @@ files:
   default_expires_after: 86400
 
 gc:
-  interval: 10
+  interval: 1
 
 # Both gateways dispatch through the one llm-d-async worker in the stack,
 # which posts every request queue to the same vcr backend; each gateway has

@@ -1,0 +1,91 @@
+suite: grafana dashboards
+templates:
+  - templates/grafana-dashboards.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: renders nothing by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: ships the API, worker and garbage collection dashboards for the sidecar
+    set:
+      grafana.dashboards.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-dashboards
+      - equal:
+          path: metadata.namespace
+          value: ns
+      - equal:
+          path: metadata.labels.grafana_dashboard
+          value: "1"
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: rel
+      - notExists:
+          path: metadata.annotations
+      - exists:
+          path: data["apiserver.json"]
+      - exists:
+          path: data["processor.json"]
+      - exists:
+          path: data["gc.json"]
+      - matchRegex:
+          path: data["apiserver.json"]
+          pattern: '"uid": "batch-gateway-rust-apiserver"'
+      - matchRegex:
+          path: data["processor.json"]
+          pattern: '"uid": "batch-gateway-rust-processor"'
+      - matchRegex:
+          path: data["gc.json"]
+          pattern: '"uid": "batch-gateway-rust-gc"'
+
+  - it: queries only metrics the gateway exports
+    set:
+      grafana.dashboards.enabled: true
+    asserts:
+      - notMatchRegex:
+          path: data["processor.json"]
+          pattern: (processor_inflight_requests|processor_max_inflight_concurrency|model_inflight_requests|plan_build_duration_seconds|batch_startup_recovery_total|batch_processor_aimd_|status=\\"retry\\")
+      - notMatchRegex:
+          path: data["gc.json"]
+          pattern: batch_reconciler_
+      - matchRegex:
+          path: data["processor.json"]
+          pattern: batch_gateway_worker_requests_enqueued_total
+      - matchRegex:
+          path: data["gc.json"]
+          pattern: batch_gateway_gc_runs_total
+
+  - it: takes the sidecar label and annotations from values
+    set:
+      grafana.dashboards.enabled: true
+      grafana.dashboards.label: dashboards
+      grafana.dashboards.labelValue: batch
+      grafana.dashboards.annotations:
+        grafana_folder: batch-gateway
+    asserts:
+      - equal:
+          path: metadata.labels.dashboards
+          value: batch
+      - notExists:
+          path: metadata.labels.grafana_dashboard
+      - equal:
+          path: metadata.annotations
+          value:
+            grafana_folder: batch-gateway
+
+  - it: rejects an empty sidecar label
+    set:
+      grafana.dashboards.enabled: true
+      grafana.dashboards.label: ""
+    asserts:
+      - failedTemplate: {}

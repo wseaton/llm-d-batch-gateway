@@ -1,0 +1,26 @@
+{
+  "poll_interval_ms": 20,
+  "batch_size": 100,
+  "queues": [
+    {
+      "queue_name": "bench-go.vcr",
+      "igw_base_url": "http://bench-vcr:8000",
+      "request_path_url": "/v1/completions"
+    },
+    {
+      "queue_name": "bench-rs.vcr",
+      "igw_base_url": "http://bench-vcr:8000",
+      "request_path_url": "/v1/completions"
+    },
+    {
+      "queue_name": "bench-go.vllm",
+      "igw_base_url": "http://vllm:8000",
+      "request_path_url": "/v1/chat/completions"
+    },
+    {
+      "queue_name": "bench-rs.vllm",
+      "igw_base_url": "http://vllm:8000",
+      "request_path_url": "/v1/chat/completions"
+    }
+  ]
+}

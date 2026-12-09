@@ -1,0 +1,97 @@
+# The load generator and the registry reader of the cluster bench. Both idle
+# until gwbench execs into them. The load generator runs on the CPU node
+# class but never on a node with a gateway pod; it reaches the gateways
+# through their Services. The registry reader reads the image pull secret
+# named in it as its auth file.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bench-loadgen
+  labels:
+    app.kubernetes.io/name: bench-loadgen
+    app.kubernetes.io/part-of: batch-gateway-bench
+    bench.llm-d.ai/placement: loadgen
+spec:
+  terminationGracePeriodSeconds: 1
+  nodeSelector:
+    node.kubernetes.io/instance-type: cd-hp-a96-genoa
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              bench.llm-d.ai/placement: gateway
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 12345
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: k6
+      image: docker.io/grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+      command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 3600 & wait $!; done"]
+      env:
+        - name: HOME
+          value: /tmp
+      resources:
+        requests: {cpu: "8", memory: 4Gi}
+        limits: {cpu: "8", memory: 4Gi}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - name: scripts
+          mountPath: /scripts
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: scripts
+      configMap:
+        name: bench-k6
+    - name: tmp
+      emptyDir: {}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bench-registry
+  labels:
+    app.kubernetes.io/name: bench-registry
+    app.kubernetes.io/part-of: batch-gateway-bench
+    bench.llm-d.ai/placement: tools
+spec:
+  terminationGracePeriodSeconds: 1
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: node.kubernetes.io/instance-type
+                operator: NotIn
+                values: [cd-hp-a96-genoa]
+  tolerations:
+    - key: is_gpu
+      operator: Exists
+      effect: PreferNoSchedule
+  containers:
+    - name: skopeo
+      image: quay.io/skopeo/stable:v1.20@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
+      command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 3600 & wait $!; done"]
+      resources:
+        requests: {cpu: 100m, memory: 128Mi}
+        limits: {memory: 512Mi}
+      volumeMounts:
+        - name: auth
+          mountPath: /auth
+          readOnly: true
+  volumes:
+    - name: auth
+      secret:
+        secretName: quay-wseaton-pull
+        items:
+          - key: .dockerconfigjson
+            path: auth.json

@@ -61,7 +61,7 @@ async fn exec(pg: &Postgres, c: &PostgresBatchCatalog, sql: &str) {
 
 /// The database clock in Unix seconds.
 async fn db_now(pg: &Postgres) -> i64 {
-    sqlx::query_scalar("SELECT extract(epoch FROM now())::bigint")
+    sqlx::query_scalar("SELECT floor(extract(epoch FROM now()))::bigint")
         .fetch_one(&pg.pool)
         .await
         .unwrap()
@@ -529,7 +529,7 @@ async fn cancel_moves_each_status_as_specified() {
     let pg = Postgres::start().await;
     let c = catalog(&pg).await;
     let a = owner("t1", "alice");
-    let claim = "worker_id = 'w1', epoch = epoch + 1, lease_expires_at = extract(epoch FROM now())::bigint + 60";
+    let claim = "worker_id = 'w1', epoch = epoch + 1, lease_expires_at = floor(extract(epoch FROM now()))::bigint + 60";
     let lapsed = "worker_id = 'w1', epoch = epoch + 1, lease_expires_at = 1";
     let released = "epoch = epoch + 2";
     let setups = [
@@ -726,7 +726,7 @@ async fn a_cancel_racing_a_claim_sees_the_claim() {
     let mut claim = pg.pool.begin().await.unwrap();
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE {} SET worker_id = 'w1', epoch = epoch + 1, \
-         lease_expires_at = extract(epoch FROM now())::bigint + 60 \
+         lease_expires_at = floor(extract(epoch FROM now()))::bigint + 60 \
          WHERE id = $1 AND worker_id IS NULL",
         c.table()
     )))
@@ -1023,7 +1023,7 @@ async fn seed_indexed_table(pg: &Postgres, c: &PostgresBatchCatalog) {
                 '/v1/chat/completions', 'file-' || lpad(to_hex(n), 32, '0'), '24h', \
                 s, n / 3, n / 3 + 86400, \
                 CASE WHEN n % 40 = 1 THEN 'w' END, n % 7 + 1, \
-                CASE WHEN n % 40 = 1 THEN extract(epoch FROM now())::bigint + 3600 END, \
+                CASE WHEN n % 40 = 1 THEN floor(extract(epoch FROM now()))::bigint + 3600 END, \
                 CASE WHEN s <> 'validating' THEN n / 3 END, \
                 CASE WHEN s = 'cancelling' THEN n / 3 END, \
                 CASE WHEN s = 'finalizing' THEN n / 3 END, \

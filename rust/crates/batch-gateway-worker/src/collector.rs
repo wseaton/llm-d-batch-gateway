@@ -7,12 +7,13 @@
 //! recorded as `invalid_response` instead, so one bad result cannot hold
 //! back the others or come back forever.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use batch_gateway_core::{
     batches::{
         ledger::{
-            BatchRequestId, DispatchToken, LedgerError, LineOutcome, LineResult, ResponseBody,
+            BatchRequestId, DispatchToken, LedgerError, LineOutcome, LineResult, RecordedLine,
+            ResponseBody,
         },
         model::BatchId,
     },
@@ -23,7 +24,7 @@ use tokio::sync::watch;
 
 use crate::{
     batch::{StepError, chain},
-    metrics::Counter,
+    metrics::{Counter, TokenUsage},
     results::{INVALID_RESPONSE, outcome},
     worker::Context,
 };
@@ -47,12 +48,13 @@ pub(crate) async fn run(context: Arc<Context>, mut stopped: watch::Receiver<bool
             continue;
         }
         let deliveries = received.deliveries;
+        let received_at = Instant::now();
         context.metrics.add(
             Counter::ResultsReceived,
             u64::try_from(deliveries.len()).unwrap_or(u64::MAX),
         );
         let recorded = tokio::select! {
-            recorded = record(&context, &deliveries) => recorded,
+            recorded = record(&context, &deliveries, received_at) => recorded,
             never = renew_leases(&context, producer.as_ref(), &deliveries) => match never {},
         };
         match recorded {
@@ -97,6 +99,27 @@ struct Parsed {
     result: LineResult,
     /// Spill key written for its body.
     spilled: Option<String>,
+    /// Token usage of a 2xx response.
+    usage: Option<TokenUsage>,
+}
+
+impl Parsed {
+    /// `result` of delivery `delivery`, with the token usage of its body.
+    fn new(delivery: usize, result: LineResult) -> Self {
+        let usage = match &result.outcome {
+            LineOutcome::Response {
+                body: ResponseBody::Inline(body),
+                ..
+            } if result.outcome.is_completed() => TokenUsage::of(body),
+            LineOutcome::Response { .. } | LineOutcome::Error { .. } => None,
+        };
+        Self {
+            delivery,
+            result,
+            spilled: None,
+            usage,
+        }
+    }
 }
 
 /// Message of a line whose result did not parse.
@@ -120,7 +143,11 @@ fn deterministic(error: &LedgerError) -> bool {
 ///
 /// A retryable failure; nothing was recorded and nothing is to be
 /// acknowledged.
-async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>, StepError> {
+async fn record(
+    context: &Context,
+    deliveries: &[Delivery],
+    received_at: Instant,
+) -> Result<Vec<bool>, StepError> {
     let mut acks = vec![true; deliveries.len()];
     let mut parsed = Vec::with_capacity(deliveries.len());
     for (index, delivery) in deliveries.iter().enumerate() {
@@ -142,9 +169,9 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>,
                     "unparsable result"
                 );
                 if let (Some(request_id), Some(token)) = (request_id, token) {
-                    parsed.push(Parsed {
-                        delivery: index,
-                        result: LineResult {
+                    parsed.push(Parsed::new(
+                        index,
+                        LineResult {
                             request_id,
                             token,
                             outcome: LineOutcome::Error {
@@ -152,8 +179,7 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>,
                                 message: UNPARSABLE_MESSAGE.to_owned(),
                             },
                         },
-                        spilled: None,
-                    });
+                    ));
                 }
             }
             Ok(message) => {
@@ -170,15 +196,14 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>,
                     );
                     continue;
                 };
-                parsed.push(Parsed {
-                    delivery: index,
-                    result: LineResult {
+                parsed.push(Parsed::new(
+                    index,
+                    LineResult {
                         outcome: outcome(message, &request_id),
                         request_id,
                         token,
                     },
-                    spilled: None,
-                });
+                ));
             }
         }
     }
@@ -186,7 +211,7 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>,
     let results: Vec<LineResult> = parsed.iter().map(|parsed| parsed.result.clone()).collect();
     match context.ledger.checkpoint(&results).await {
         Ok(recorded) => {
-            settle(context, &parsed, &recorded).await;
+            settle(context, &parsed, &recorded, received_at).await;
             Ok(acks)
         }
         Err(error) if deterministic(&error) => {
@@ -195,9 +220,9 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>,
             for one in parsed {
                 let index = one.delivery;
                 let acked = if alone {
-                    record_substitute(context, one, &error).await
+                    record_substitute(context, one, &error, received_at).await
                 } else {
-                    record_one(context, one).await
+                    record_one(context, one, received_at).await
                 };
                 if !acked && let Some(ack) = acks.get_mut(index) {
                     *ack = false;
@@ -212,14 +237,28 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>,
     }
 }
 
-/// Count the outcome of a checkpoint and delete the spilled bodies of
-/// results it did not record.
-async fn settle(context: &Context, parsed: &[Parsed], recorded: &[bool]) {
+/// Count the outcome of a checkpoint, record the per-model metrics of the
+/// results it recorded, which arrived at `received_at`, and delete the
+/// spilled bodies of results it did not record.
+async fn settle(
+    context: &Context,
+    parsed: &[Parsed],
+    recorded: &[Option<RecordedLine>],
+    received_at: Instant,
+) {
+    let metrics = &context.metrics;
     let mut kept = 0_u64;
     let mut orphaned = Vec::new();
     for (parsed, recorded) in parsed.iter().zip(recorded) {
-        if *recorded {
+        if let Some(line) = recorded {
             kept = kept.saturating_add(1);
+            let model = line.model.as_deref();
+            metrics.answered(&line.batch, &parsed.result.request_id, received_at);
+            if !parsed.result.outcome.is_completed() {
+                metrics.request_errors(model, 1);
+            } else if let Some(usage) = parsed.usage {
+                metrics.tokens(model, usage);
+            }
         } else {
             orphaned.extend(parsed.spilled.as_deref());
             tracing::debug!(request_id = %parsed.result.request_id, request_token = %parsed.result.token, "discarding duplicate or stale result");
@@ -236,17 +275,19 @@ async fn settle(context: &Context, parsed: &[Parsed], recorded: &[bool]) {
 }
 
 /// Record one result on its own. Returns whether to acknowledge it.
-async fn record_one(context: &Context, one: Parsed) -> bool {
+async fn record_one(context: &Context, one: Parsed, received_at: Instant) -> bool {
     match context
         .ledger
         .checkpoint(std::slice::from_ref(&one.result))
         .await
     {
         Ok(recorded) => {
-            settle(context, std::slice::from_ref(&one), &recorded).await;
+            settle(context, std::slice::from_ref(&one), &recorded, received_at).await;
             true
         }
-        Err(error) if deterministic(&error) => record_substitute(context, one, &error).await,
+        Err(error) if deterministic(&error) => {
+            record_substitute(context, one, &error, received_at).await
+        }
         Err(error) => {
             tracing::warn!(request_id = %one.result.request_id, error = %chain(&error), "recording a result failed, leaving it for redelivery");
             discard_spills(context, one.spilled.as_deref().into_iter()).await;
@@ -257,27 +298,37 @@ async fn record_one(context: &Context, one: Parsed) -> bool {
 
 /// Record `one`, which the ledger refused with `refusal`, as an
 /// `invalid_response` error. Returns whether to acknowledge it.
-async fn record_substitute(context: &Context, one: Parsed, refusal: &LedgerError) -> bool {
+async fn record_substitute(
+    context: &Context,
+    one: Parsed,
+    refusal: &LedgerError,
+    received_at: Instant,
+) -> bool {
     tracing::warn!(request_id = %one.result.request_id, error = %chain(refusal), "result refused by the ledger, recording it as invalid_response");
     discard_spills(context, one.spilled.as_deref().into_iter()).await;
-    let substitute = Parsed {
-        delivery: one.delivery,
-        result: LineResult {
+    let substitute = Parsed::new(
+        one.delivery,
+        LineResult {
             outcome: LineOutcome::Error {
                 code: INVALID_RESPONSE.to_owned(),
                 message: UNRECORDABLE_MESSAGE.to_owned(),
             },
             ..one.result
         },
-        spilled: None,
-    };
+    );
     match context
         .ledger
         .checkpoint(std::slice::from_ref(&substitute.result))
         .await
     {
         Ok(recorded) => {
-            settle(context, std::slice::from_ref(&substitute), &recorded).await;
+            settle(
+                context,
+                std::slice::from_ref(&substitute),
+                &recorded,
+                received_at,
+            )
+            .await;
             true
         }
         Err(error) => {

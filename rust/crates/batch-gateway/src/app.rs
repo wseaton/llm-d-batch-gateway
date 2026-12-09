@@ -17,6 +17,7 @@ use batch_gateway_postgres::{
 use batch_gateway_worker::{
     config::ConfigError as WorkerConfigError,
     gc::WorkerGc,
+    metrics::WorkerMetrics,
     spill::SpillStore,
     worker::{Worker, WorkerDeps, WorkerError},
 };
@@ -30,9 +31,10 @@ use crate::{
     gc::{FileSweep, Gc, OrphanedOutputSweep, StrandedLedgerSweep},
     http::{self, ApiState, UploadTasks},
     listener::{self, Listener, Tls, TlsError},
-    metrics::{Metrics, MetricsError},
+    metrics::{Metrics, MetricsError, StoreComponent},
     observability::{self, ObservabilityState},
     shutdown::{Shutdown, ShutdownTrigger},
+    store::ObservedFileStore,
 };
 
 /// The process could not start.
@@ -219,26 +221,34 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
     } else {
         None
     };
-    let files = Arc::clone(&services.files);
+    let files_of = |component| {
+        services
+            .files_over(Arc::new(ObservedFileStore::new(
+                Arc::clone(&services.store) as _,
+                metrics.clone(),
+                component,
+            )))
+            .map_err(StartupError::Services)
+    };
     let worker = match (&validated.worker, &worker_catalog, &sealer) {
         (Some(worker_config), Some(catalog), Some(sealer)) => {
+            let worker_metrics = WorkerMetrics::new(metrics.registry())
+                .map_err(|error| StartupError::Metrics(MetricsError(error)))?;
             let worker = Worker::start(
                 worker_config,
                 WorkerDeps {
                     ownership: Arc::clone(catalog) as _,
                     ledger: Arc::clone(catalog) as _,
-                    files: Arc::clone(&files) as _,
+                    files: files_of(StoreComponent::Processor)? as _,
                     sealer: Arc::clone(sealer),
                     pass_through_headers: validated.shared.pass_through_headers.clone(),
                     spill_store: Arc::clone(&object_store),
                     random: Arc::clone(&services.random),
+                    metrics: worker_metrics,
                 },
             )
             .await
             .map_err(StartupError::Worker)?;
-            metrics
-                .register_worker(worker.metrics())
-                .map_err(StartupError::Metrics)?;
             Some(worker)
         }
         _ => None,
@@ -277,7 +287,9 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
 
     let mut api_address = None;
     if let (true, Some(sealer)) = (config.roles.contains(&Role::Api), sealer) {
-        let api = services.api(sealer).map_err(StartupError::Services)?;
+        let api = services
+            .api_over(sealer, files_of(StoreComponent::Apiserver)?)
+            .map_err(StartupError::Services)?;
         let listener = bind("api", config.api.listen, &config.api.connections, api_tls).await?;
         api_address = Some(local_address(&listener, config.api.listen)?);
         let router = http::router(ApiState {
@@ -303,6 +315,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         roles.spawn(async move { ("worker", within_grace("worker", run, shutdown, grace).await) });
     }
     if config.roles.contains(&Role::Gc) {
+        let files = files_of(StoreComponent::GarbageCollector)?;
         let mut gc = Gc::new(config.gc.interval, metrics.clone());
         gc.register(Box::new(FileSweep(files.clone())));
         if let (Some(settings), Some(catalog)) = (&validated.worker_gc, &worker_catalog) {

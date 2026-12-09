@@ -1,0 +1,18 @@
+[project]
+name = "batch-gateway-bench"
+version = "0.1.0"
+description = "Go vs Rust batch gateway benchmark: size, startup, API load and batch throughput, plus the report generator"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=1.19",
+]
+
+[tool.uv]
+package = false
+
+[tool.mypy]
+strict = true
+files = ["gwbench", "report", "tests"]

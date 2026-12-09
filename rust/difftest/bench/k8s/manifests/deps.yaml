@@ -1,0 +1,506 @@
+# Shared dependencies of the cluster bench: one Postgres, Valkey, SeaweedFS,
+# vcr and llm-d-async serve both gateways, each side with its own databases,
+# bucket and queues. Images match rust/deploy/e2e and difftest, pinned by
+# digest. Secrets and the ConfigMaps built from repository files
+# (bench-postgres-init excepted) come from gwbench/k8s_stack.py. Every pod
+# avoids the CPU node class, which the gateways and the load generator use.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bench-postgres-init
+  labels:
+    app.kubernetes.io/name: bench-postgres
+    app.kubernetes.io/part-of: batch-gateway-bench
+data:
+  10-databases.sh: |
+    #!/bin/sh
+    set -eu
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres -v password="$BENCH_PASSWORD" <<'SQL'
+    CREATE ROLE bench LOGIN CREATEDB PASSWORD :'password';
+    CREATE DATABASE bench_go OWNER bench;
+    CREATE DATABASE bench_rs OWNER bench;
+    CREATE DATABASE bench_go_startup OWNER bench;
+    CREATE DATABASE bench_rs_startup OWNER bench;
+    SQL
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bench-postgres
+  labels:
+    app.kubernetes.io/name: bench-postgres
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  selector:
+    app.kubernetes.io/name: bench-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-postgres
+  labels:
+    app.kubernetes.io/name: bench-postgres
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bench-postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bench-postgres
+        app.kubernetes.io/part-of: batch-gateway-bench
+        bench.llm-d.ai/placement: deps
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: [cd-hp-a96-genoa]
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+          effect: PreferNoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+          args: ["-c", "max_connections=400"]
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: bench-deps, key: postgres-password}
+            - name: BENCH_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: bench-deps, key: bench-password}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+            periodSeconds: 2
+          resources:
+            requests: {cpu: "8", memory: 8Gi}
+            limits: {cpu: "8", memory: 8Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: bench-postgres-init
+            defaultMode: 0555
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bench-valkey
+  labels:
+    app.kubernetes.io/name: bench-valkey
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  selector:
+    app.kubernetes.io/name: bench-valkey
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-valkey
+  labels:
+    app.kubernetes.io/name: bench-valkey
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bench-valkey
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bench-valkey
+        app.kubernetes.io/part-of: batch-gateway-bench
+        bench.llm-d.ai/placement: deps
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: [cd-hp-a96-genoa]
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+          effect: PreferNoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: docker.io/valkey/valkey:8.1@sha256:d7fbb828d41b0d6859be1f33d53f65b5f7c3f07a4052e6b83b3b3664d2f147cd
+          command: ["valkey-server"]
+          args: ["--requirepass", "$(REDIS_PASSWORD)", "--maxmemory-policy", "noeviction", "--save", "", "--appendonly", "no"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: bench-deps, key: redis-password}
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 2
+          resources:
+            requests: {cpu: "2", memory: 2Gi}
+            limits: {cpu: "2", memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bench-seaweedfs
+  labels:
+    app.kubernetes.io/name: bench-seaweedfs
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  selector:
+    app.kubernetes.io/name: bench-seaweedfs
+  ports:
+    - name: s3
+      port: 8333
+      targetPort: s3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-seaweedfs
+  labels:
+    app.kubernetes.io/name: bench-seaweedfs
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bench-seaweedfs
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bench-seaweedfs
+        app.kubernetes.io/part-of: batch-gateway-bench
+        bench.llm-d.ai/placement: deps
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: [cd-hp-a96-genoa]
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+          effect: PreferNoSchedule
+      containers:
+        - name: seaweedfs
+          image: ghcr.io/chrislusf/seaweedfs:4.47@sha256:ce9e796f1fe6f06968f4c04bdaf8f678dad9c8acdfef3d244133d71bfa6bf882
+          args: ["mini", "-dir=/data", "-s3.port=8333", "-webdav=false", "-admin.ui=false", "-admin.port=12646", "-s3.port.iceberg=0", "-s3.port.lance=0"]
+          ports:
+            - name: s3
+              containerPort: 8333
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: s3
+            periodSeconds: 2
+          resources:
+            requests: {cpu: "4", memory: 8Gi}
+            limits: {cpu: "4", memory: 8Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bench-buckets
+  labels:
+    app.kubernetes.io/name: bench-buckets
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bench-buckets
+        app.kubernetes.io/part-of: batch-gateway-bench
+        bench.llm-d.ai/placement: deps
+    spec:
+      restartPolicy: OnFailure
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: [cd-hp-a96-genoa]
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+          effect: PreferNoSchedule
+      containers:
+        - name: create-buckets
+          image: ghcr.io/chrislusf/seaweedfs:4.47@sha256:ce9e796f1fe6f06968f4c04bdaf8f678dad9c8acdfef3d244133d71bfa6bf882
+          command: ["sh", "-ec"]
+          args:
+            - |
+              for bucket in bench-go bench-rs; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://bench-seaweedfs:8333/$bucket")
+                case "$code" in
+                  200|409) echo "bucket $bucket ready (HTTP $code)" ;;
+                  *) echo "create bucket $bucket: HTTP $code" >&2; exit 1 ;;
+                esac
+              done
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bench-vcr
+  labels:
+    app.kubernetes.io/name: bench-vcr
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  selector:
+    app.kubernetes.io/name: bench-vcr
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-vcr
+  labels:
+    app.kubernetes.io/name: bench-vcr
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bench-vcr
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bench-vcr
+        app.kubernetes.io/part-of: batch-gateway-bench
+        bench.llm-d.ai/placement: deps
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: [cd-hp-a96-genoa]
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+          effect: PreferNoSchedule
+      containers:
+        - name: vcr
+          image: ghcr.io/neuralmagic/vllm-vcr:0.2.5@sha256:81dd6bfab48f9acfbd07d1c1c54ede96a13efda0a8dfb3a2ae487f150da2e904
+          command: ["bash", "/difftest/entrypoint.sh"]
+          env:
+            - name: MODEL
+              value: Qwen/Qwen2.5-0.5B-Instruct
+            - name: SERVED_MODEL_NAME
+              value: difftest-model
+            - name: MOCK_TTFT_MS
+              value: "0"
+            - name: MOCK_ITL_MS
+              value: "0"
+            - name: HF_HOME
+              value: /tmp/hf
+          ports:
+            - name: http
+              containerPort: 8000
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+            failureThreshold: 300
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 2
+          resources:
+            requests: {cpu: "4", memory: 8Gi}
+            limits: {cpu: "4", memory: 8Gi}
+          volumeMounts:
+            - name: files
+              mountPath: /difftest/entrypoint.sh
+              subPath: entrypoint.sh
+              readOnly: true
+            - name: files
+              mountPath: /fixtures/vcr-dataset.jsonl
+              subPath: vcr-dataset.jsonl
+              readOnly: true
+            - name: hf
+              mountPath: /tmp/hf
+      volumes:
+        - name: files
+          configMap:
+            name: bench-vcr-files
+        - name: hf
+          emptyDir: {}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bench-llm-d-async
+  labels:
+    app.kubernetes.io/name: bench-llm-d-async
+    app.kubernetes.io/part-of: batch-gateway-bench
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bench-llm-d-async
+  labels:
+    app.kubernetes.io/name: bench-llm-d-async
+    app.kubernetes.io/part-of: batch-gateway-bench
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bench-llm-d-async
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bench-llm-d-async
+        app.kubernetes.io/part-of: batch-gateway-bench
+        bench.llm-d.ai/placement: deps
+    spec:
+      serviceAccountName: bench-llm-d-async
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: NotIn
+                    values: [cd-hp-a96-genoa]
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+          effect: PreferNoSchedule
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: llm-d-async
+          image: ghcr.io/llm-d/llm-d-async:v1.1.0@sha256:ec3d1791e175c781d0d92f0ab2a93bae81d458232d29f0351e2748aa6106efa9
+          args:
+            - --transport=redis-sortedset
+            - --transport-config-file=/etc/llm-d-async/transport.json
+            - --concurrency=32
+            - --health-port=8081
+            - --metrics-port=9090
+            - --metrics-endpoint-auth=false
+          env:
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef: {name: bench-deps, key: redis-url}
+          ports:
+            - name: health
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 2
+          resources:
+            requests: {cpu: "4", memory: 2Gi}
+            limits: {cpu: "4", memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/llm-d-async
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: bench-llm-d-async

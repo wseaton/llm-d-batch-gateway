@@ -37,7 +37,7 @@ use std::{
 };
 
 use batch_gateway_core::{
-    batches::ledger::{DispatchLine, DispatchToken, Enqueued, TokenAssignment},
+    batches::ledger::{BatchRequestId, DispatchLine, DispatchToken, Enqueued, TokenAssignment},
     files::service::FileServiceError,
 };
 use llm_d_async_producer::{
@@ -116,6 +116,10 @@ impl DispatchState {
 struct Ready {
     /// Ledger ordinal.
     ordinal: u64,
+    /// Ledger request identifier.
+    request_id: BatchRequestId,
+    /// The model the line names.
+    model: Option<String>,
     /// Its token.
     token: DispatchToken,
     /// Router queue.
@@ -124,24 +128,37 @@ struct Ready {
     request: Request,
 }
 
-/// Lines to fail, grouped by error.
+/// Lines to fail, grouped by error, with the model of each.
 #[derive(Default)]
-struct Failures(BTreeMap<(&'static str, String), Vec<u64>>);
+struct Failures(BTreeMap<(&'static str, String), Vec<FailedLine>>);
+
+/// A line to fail.
+struct FailedLine {
+    /// Ledger ordinal.
+    ordinal: u64,
+    /// The model the line names.
+    model: Option<String>,
+}
 
 impl Failures {
-    /// Fail line `ordinal` with `code` and `message`.
-    fn add(&mut self, code: &'static str, message: String, ordinal: u64) {
-        self.0.entry((code, message)).or_default().push(ordinal);
+    /// Fail line `ordinal` of `model` with `code` and `message`.
+    fn add(&mut self, code: &'static str, message: String, ordinal: u64, model: Option<String>) {
+        self.0
+            .entry((code, message))
+            .or_default()
+            .push(FailedLine { ordinal, model });
     }
 
-    /// Record every failure.
+    /// Record every failure and count it as a request error of its model.
     async fn record(self, run: &mut BatchRun) -> Result<(), StepError> {
-        for ((code, message), ordinals) in self.0 {
+        for ((code, message), lines) in self.0 {
+            let ordinals: Vec<u64> = lines.iter().map(|line| line.ordinal).collect();
             run.context
                 .ledger
                 .fail_lines(run.id(), &ordinals, code, &message)
                 .await?;
-            for ordinal in ordinals {
+            for FailedLine { ordinal, model } in lines {
+                run.context.metrics.request_errors(model.as_deref(), 1);
                 run.dispatch.forget(ordinal);
             }
         }
@@ -290,11 +307,12 @@ async fn chunk(
             .map(|(name, value)| (name.to_owned(), value.expose().to_owned()))
             .collect::<BTreeMap<String, String>>()
     }) else {
-        for line in &lines {
+        for line in lines {
             failures.add(
                 codes::HEADERS_UNAVAILABLE,
                 codes::HEADERS_UNAVAILABLE_MESSAGE.to_owned(),
                 line.ordinal,
+                line.model,
             );
         }
         failures.record(run).await?;
@@ -318,6 +336,7 @@ async fn chunk(
                 codes::MODEL_NOT_FOUND,
                 no_route_message(line.model.as_deref()),
                 line.ordinal,
+                line.model,
             );
             continue;
         };
@@ -326,6 +345,7 @@ async fn chunk(
                 codes::INPUT_FILE_UNAVAILABLE,
                 codes::INPUT_FILE_UNAVAILABLE_MESSAGE.to_owned(),
                 line.ordinal,
+                line.model,
             );
             continue;
         };
@@ -336,6 +356,7 @@ async fn chunk(
                     codes::DISPATCH_FAILED,
                     codes::DISPATCH_FAILED_MESSAGE.to_owned(),
                     line.ordinal,
+                    line.model,
                 );
                 continue;
             }
@@ -356,6 +377,8 @@ async fn chunk(
             .apply_headers(route, run.owner.tenant_id(), &mut headers);
         ready.push(Ready {
             ordinal: line.ordinal,
+            request_id: line.request_id.clone(),
+            model: line.model.clone(),
             queue: route.queue,
             request: Request {
                 id: RequestId::new(line.request_id.as_str()).map_err(StepError::RequestId)?,
@@ -399,13 +422,25 @@ fn wire_token(token: &DispatchToken) -> Result<RequestToken, StepError> {
     token.as_str().parse().map_err(StepError::Token)
 }
 
+/// The line a request of a [`QueueChunk`] belongs to.
+struct ChunkLine {
+    /// Ledger ordinal.
+    ordinal: u64,
+    /// Its token.
+    token: DispatchToken,
+    /// Ledger request identifier.
+    request_id: BatchRequestId,
+    /// The model the line names.
+    model: Option<String>,
+}
+
 /// Requests of one queue and the lines they belong to.
 #[derive(Default)]
 struct QueueChunk {
     /// The requests.
     requests: Vec<Request>,
-    /// Ordinal and token of each request.
-    lines: Vec<(u64, DispatchToken)>,
+    /// The line of each request.
+    lines: Vec<ChunkLine>,
 }
 
 /// Submit `ready`, one call per queue, and record the outcomes. `last` is
@@ -416,7 +451,12 @@ async fn submit(run: &mut BatchRun, ready: Vec<Ready>, last: u64) -> Result<Next
     for line in ready {
         let queue = queues.entry(line.queue).or_default();
         queue.requests.push(line.request);
-        queue.lines.push((line.ordinal, line.token));
+        queue.lines.push(ChunkLine {
+            ordinal: line.ordinal,
+            token: line.token,
+            request_id: line.request_id,
+            model: line.model,
+        });
     }
     let cache = context.settings.body_cache_bytes;
     let mut enqueued = Vec::new();
@@ -430,6 +470,7 @@ async fn submit(run: &mut BatchRun, ready: Vec<Ready>, last: u64) -> Result<Next
         },
     ) in queues
     {
+        let submitted_at = std::time::Instant::now();
         let outcomes = match context.transports.queue(queue) {
             Some(producer) if matches!(next, Next::After(_)) && failed.is_none() => {
                 match producer.submit_many(&requests).await {
@@ -448,9 +489,18 @@ async fn submit(run: &mut BatchRun, ready: Vec<Ready>, last: u64) -> Result<Next
             Some(_) | None => Vec::new(),
         };
         let mut outcomes = outcomes.into_iter();
-        for (request, (ordinal, token)) in requests.iter_mut().zip(lines) {
+        for (request, line) in requests.iter_mut().zip(lines) {
+            let ChunkLine {
+                ordinal,
+                token,
+                request_id,
+                model,
+            } = line;
             match outcomes.next() {
                 Some(SubmitOutcome::Enqueued) => {
+                    context
+                        .metrics
+                        .submitted(run.id(), request_id, model, submitted_at);
                     enqueued.push(Enqueued { ordinal, token });
                     continue;
                 }

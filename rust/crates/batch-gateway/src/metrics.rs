@@ -1,30 +1,34 @@
 //! Prometheus metrics of the process, in one registry passed to every role.
+//!
+//! The families without a `batch_gateway_` prefix carry the names, labels,
+//! label values and buckets of the API server and file storage client the
+//! gateway replaces; `rust/docs/metrics.md` maps every family.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::time::{Duration, Instant};
 
-use batch_gateway_worker::metrics::{WorkerMetrics, WorkerMetricsSnapshot};
 use prometheus::{
     Encoder as _, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, Opts,
     Registry, TextEncoder,
-    core::{Collector, Desc},
-    proto::{self, MetricFamily, MetricType},
 };
 
-/// Route label of requests outside the route table.
-pub const UNMATCHED_ROUTE: &str = "unmatched";
+/// Path label of requests outside the route table: the pattern of the
+/// catch-all route.
+pub const UNMATCHED_ROUTE: &str = "/";
 
 /// Every metric family of the process.
 #[derive(Clone, Debug)]
 pub struct Metrics {
     /// Registry the families are registered in.
     registry: Registry,
-    /// Completed HTTP requests by method, route and status.
+    /// Completed HTTP requests by method, path and status.
     http_requests: IntCounterVec,
-    /// HTTP request duration until the response head, by method, route and
-    /// status.
+    /// HTTP request duration until the response body ended, by method,
+    /// path and status.
     http_duration: HistogramVec,
-    /// HTTP requests in progress by method and route.
+    /// HTTP requests in progress by method and path.
     http_in_flight: IntGaugeVec,
+    /// Byte store operations by operation, component and status.
+    file_storage: IntCounterVec,
     /// File bytes received in uploads.
     upload_bytes: IntCounter,
     /// File bytes sent in downloads.
@@ -40,12 +44,82 @@ pub struct Metrics {
 /// A metric family could not be created or registered.
 #[derive(Debug, thiserror::Error)]
 #[error("register metrics")]
-pub struct MetricsError(#[source] prometheus::Error);
+pub struct MetricsError(#[source] pub prometheus::Error);
 
 /// Encoding the exposition failed.
 #[derive(Debug, thiserror::Error)]
 #[error("encode metrics")]
 pub struct EncodeError(#[source] prometheus::Error);
+
+/// The `operation` label of `file_storage_operations_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreOperation {
+    /// An object write.
+    Store,
+    /// An object read.
+    Retrieve,
+    /// An object deletion.
+    Delete,
+}
+
+impl StoreOperation {
+    /// The label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Retrieve => "retrieve",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// The `component` label of `file_storage_operations_total`: the role
+/// performing the operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreComponent {
+    /// The `api` role.
+    Apiserver,
+    /// The `worker` role.
+    Processor,
+    /// The `gc` role.
+    GarbageCollector,
+}
+
+impl StoreComponent {
+    /// The label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apiserver => "apiserver",
+            Self::Processor => "processor",
+            Self::GarbageCollector => "garbage-collector",
+        }
+    }
+}
+
+/// The `status` label of `file_storage_operations_total`. The object store
+/// client retries transient failures internally and does not report them,
+/// so the `retry` status of the replaced client is never emitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreStatus {
+    /// The operation succeeded.
+    Success,
+    /// The operation failed with a transient error after the client's
+    /// retries.
+    Exhausted,
+}
+
+impl StoreStatus {
+    /// The label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Exhausted => "exhausted",
+        }
+    }
+}
 
 impl Metrics {
     /// Create and register every family in a new registry.
@@ -56,21 +130,35 @@ impl Metrics {
     pub fn new() -> Result<Self, MetricsError> {
         let registry = Registry::new();
         let http_requests = IntCounterVec::new(
-            Opts::new("http_requests_total", "Completed HTTP requests."),
-            &["method", "route", "status"],
+            Opts::new(
+                "http_requests_total",
+                "Total number of HTTP requests to the api server",
+            ),
+            &["method", "path", "status"],
         )
         .map_err(MetricsError)?;
         let http_duration = HistogramVec::new(
             HistogramOpts::new(
                 "http_request_duration_seconds",
-                "Time from request to response head.",
+                "HTTP request duration in seconds for the api server",
             ),
-            &["method", "route", "status"],
+            &["method", "path", "status"],
         )
         .map_err(MetricsError)?;
         let http_in_flight = IntGaugeVec::new(
-            Opts::new("http_requests_in_flight", "HTTP requests in progress."),
-            &["method", "route"],
+            Opts::new(
+                "http_requests_in_flight",
+                "Current number of HTTP requests being processed by the api server",
+            ),
+            &["method", "path"],
+        )
+        .map_err(MetricsError)?;
+        let file_storage = IntCounterVec::new(
+            Opts::new(
+                "file_storage_operations_total",
+                "Total number of file storage operations by outcome",
+            ),
+            &["operation", "component", "status"],
         )
         .map_err(MetricsError)?;
         let upload_bytes = IntCounter::new(
@@ -105,6 +193,7 @@ impl Metrics {
             Box::new(http_requests.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(http_duration.clone()),
             Box::new(http_in_flight.clone()),
+            Box::new(file_storage.clone()),
             Box::new(upload_bytes.clone()),
             Box::new(download_bytes.clone()),
             Box::new(default_tenant_requests.clone()),
@@ -118,6 +207,7 @@ impl Metrics {
             http_requests,
             http_duration,
             http_in_flight,
+            file_storage,
             upload_bytes,
             download_bytes,
             default_tenant_requests,
@@ -126,23 +216,48 @@ impl Metrics {
         })
     }
 
-    /// Count a request as started; the returned guard counts it as finished
-    /// when dropped.
+    /// The registry, for roles that register families of their own.
     #[must_use]
-    pub fn request_started(&self, method: &str, route: &str) -> InFlight {
-        let gauge = self.http_in_flight.with_label_values(&[method, route]);
-        gauge.inc();
-        InFlight(gauge)
+    pub const fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Count a request as started; the returned guard counts it as finished
+    /// with the status it is given when dropped.
+    #[must_use]
+    pub fn request_started(&self, method: &'static str, path: &'static str) -> RequestGuard {
+        let in_flight = self.http_in_flight.with_label_values(&[method, path]);
+        in_flight.inc();
+        RequestGuard {
+            metrics: self.clone(),
+            method,
+            path,
+            status: None,
+            started: Instant::now(),
+            in_flight,
+        }
     }
 
     /// Record a completed request.
-    pub fn request_finished(&self, method: &str, route: &str, status: u16, elapsed: Duration) {
+    fn request_finished(&self, method: &str, path: &str, status: u16, elapsed: Duration) {
         let status = status.to_string();
-        let labels = [method, route, status.as_str()];
+        let labels = [method, path, status.as_str()];
         self.http_requests.with_label_values(&labels).inc();
         self.http_duration
             .with_label_values(&labels)
             .observe(elapsed.as_secs_f64());
+    }
+
+    /// Count a byte store operation.
+    pub fn file_storage(
+        &self,
+        operation: StoreOperation,
+        component: StoreComponent,
+        status: StoreStatus,
+    ) {
+        self.file_storage
+            .with_label_values(&[operation.as_str(), component.as_str(), status.as_str()])
+            .inc();
     }
 
     /// Count received upload bytes.
@@ -173,19 +288,6 @@ impl Metrics {
         }
     }
 
-    /// Expose the counters of a batch worker, read at every scrape.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MetricsError`] if the worker families are invalid or
-    /// already registered.
-    pub fn register_worker(&self, worker: Arc<WorkerMetrics>) -> Result<(), MetricsError> {
-        let collector = WorkerCollector::new(worker).map_err(MetricsError)?;
-        self.registry
-            .register(Box::new(collector))
-            .map_err(MetricsError)
-    }
-
     /// Record a failed garbage collection pass.
     pub fn gc_failed(&self, sweep: &str) {
         self.gc_runs.with_label_values(&[sweep, "error"]).inc();
@@ -205,245 +307,130 @@ impl Metrics {
     }
 }
 
-/// Reads one value of a worker snapshot.
-type SnapshotValue = fn(&WorkerMetricsSnapshot) -> u64;
-
-/// The worker families: name, help, type and value.
-const WORKER_SERIES: [(&str, &str, MetricType, SnapshotValue); 19] = [
-    (
-        "batch_gateway_worker_batches_claimed_total",
-        "Batches claimed by the worker.",
-        MetricType::COUNTER,
-        |s| s.batches_claimed,
-    ),
-    (
-        "batch_gateway_worker_batches_completed_total",
-        "Batches the worker moved to completed.",
-        MetricType::COUNTER,
-        |s| s.batches_completed,
-    ),
-    (
-        "batch_gateway_worker_batches_failed_total",
-        "Batches the worker moved to failed.",
-        MetricType::COUNTER,
-        |s| s.batches_failed,
-    ),
-    (
-        "batch_gateway_worker_batches_expired_total",
-        "Batches the worker moved to expired.",
-        MetricType::COUNTER,
-        |s| s.batches_expired,
-    ),
-    (
-        "batch_gateway_worker_batches_cancelled_total",
-        "Batches the worker moved to cancelled.",
-        MetricType::COUNTER,
-        |s| s.batches_cancelled,
-    ),
-    (
-        "batch_gateway_worker_leases_lost_total",
-        "Batches whose ownership was lost to another worker.",
-        MetricType::COUNTER,
-        |s| s.leases_lost,
-    ),
-    (
-        "batch_gateway_worker_active_batches",
-        "Batches being processed.",
-        MetricType::GAUGE,
-        |s| s.active_batches,
-    ),
-    (
-        "batch_gateway_worker_lines_ingested_total",
-        "Input lines recorded in the ledger.",
-        MetricType::COUNTER,
-        |s| s.lines_ingested,
-    ),
-    (
-        "batch_gateway_worker_requests_enqueued_total",
-        "Requests the llm-d-async transport confirmed.",
-        MetricType::COUNTER,
-        |s| s.requests_enqueued,
-    ),
-    (
-        "batch_gateway_worker_submits_unknown_total",
-        "Submissions with an unknown outcome, retried with the same token.",
-        MetricType::COUNTER,
-        |s| s.submits_unknown,
-    ),
-    (
-        "batch_gateway_worker_submits_rejected_total",
-        "Submissions the llm-d-async transport rejected.",
-        MetricType::COUNTER,
-        |s| s.submits_rejected,
-    ),
-    (
-        "batch_gateway_worker_lines_failed_unrouted_total",
-        "Lines failed because their model has no route.",
-        MetricType::COUNTER,
-        |s| s.lines_failed_unrouted,
-    ),
-    (
-        "batch_gateway_worker_results_received_total",
-        "Results leased from the result route.",
-        MetricType::COUNTER,
-        |s| s.results_received,
-    ),
-    (
-        "batch_gateway_worker_results_recorded_total",
-        "Results recorded in the ledger.",
-        MetricType::COUNTER,
-        |s| s.results_recorded,
-    ),
-    (
-        "batch_gateway_worker_results_discarded_total",
-        "Results acknowledged without being recorded.",
-        MetricType::COUNTER,
-        |s| s.results_discarded,
-    ),
-    (
-        "batch_gateway_worker_results_unparsable_total",
-        "Results that did not parse.",
-        MetricType::COUNTER,
-        |s| s.results_unparsable,
-    ),
-    (
-        "batch_gateway_worker_bodies_spilled_total",
-        "Response bodies written to the byte store.",
-        MetricType::COUNTER,
-        |s| s.bodies_spilled,
-    ),
-    (
-        "batch_gateway_worker_output_files_created_total",
-        "Output and error files created.",
-        MetricType::COUNTER,
-        |s| s.output_files_created,
-    ),
-    (
-        "batch_gateway_worker_pass_through_headers_dropped_total",
-        "Opened pass-through headers dropped before dispatch.",
-        MetricType::COUNTER,
-        |s| s.pass_through_headers_dropped,
-    ),
-];
-
-/// Exposes a worker's counters, reading one snapshot per scrape.
-struct WorkerCollector {
-    /// The worker's counters.
-    worker: Arc<WorkerMetrics>,
-    /// One description per family of [`WORKER_SERIES`], in order.
-    descs: Vec<Desc>,
-}
-
-impl WorkerCollector {
-    /// A collector over `worker`.
-    fn new(worker: Arc<WorkerMetrics>) -> Result<Self, prometheus::Error> {
-        let descs = WORKER_SERIES
-            .iter()
-            .map(|(name, help, _, _)| {
-                Desc::new(
-                    (*name).to_owned(),
-                    (*help).to_owned(),
-                    Vec::new(),
-                    HashMap::new(),
-                )
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { worker, descs })
-    }
-}
-
-impl Collector for WorkerCollector {
-    fn desc(&self) -> Vec<&Desc> {
-        self.descs.iter().collect()
-    }
-
-    fn collect(&self) -> Vec<MetricFamily> {
-        let snapshot = self.worker.snapshot();
-        WORKER_SERIES
-            .iter()
-            .map(|(name, help, kind, value)| {
-                let value = value(&snapshot) as f64;
-                let mut metric = proto::Metric::default();
-                if *kind == MetricType::GAUGE {
-                    let mut gauge = proto::Gauge::default();
-                    gauge.set_value(value);
-                    metric.set_gauge(gauge);
-                } else {
-                    let mut counter = proto::Counter::default();
-                    counter.set_value(value);
-                    metric.set_counter(counter);
-                }
-                let mut family = MetricFamily::default();
-                family.set_name((*name).to_owned());
-                family.set_help((*help).to_owned());
-                family.set_field_type(*kind);
-                family.set_metric(vec![metric]);
-                family
-            })
-            .collect()
-    }
-}
-
-/// An in-flight request; decrements the gauge when dropped, including when
-/// the request future is cancelled.
+/// An HTTP request in progress. Dropping it decrements the in-flight gauge
+/// and, once a status is set, counts the request and records its duration,
+/// so a request whose response body is streamed is finished when the body
+/// ends or the client goes away.
 #[derive(Debug)]
-pub struct InFlight(prometheus::IntGauge);
+pub struct RequestGuard {
+    /// Where to record.
+    metrics: Metrics,
+    /// Method label.
+    method: &'static str,
+    /// Path label.
+    path: &'static str,
+    /// Response status, once known.
+    status: Option<u16>,
+    /// When the request started.
+    started: Instant,
+    /// The in-flight series of the request.
+    in_flight: prometheus::IntGauge,
+}
 
-impl Drop for InFlight {
+impl RequestGuard {
+    /// Set the response status.
+    pub const fn respond(&mut self, status: u16) {
+        self.status = Some(status);
+    }
+
+    /// Time since the request started.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.0.dec();
+        self.in_flight.dec();
+        if let Some(status) = self.status {
+            self.metrics
+                .request_finished(self.method, self.path, status, self.started.elapsed());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use crate::metrics::Metrics;
+    use crate::metrics::{Metrics, StoreComponent, StoreOperation, StoreStatus};
 
     fn exposition(metrics: &Metrics) -> String {
         String::from_utf8(metrics.encode().unwrap()).unwrap()
     }
 
     #[test]
-    fn requests_are_counted_with_labels() {
+    fn requests_are_counted_when_the_guard_drops() {
         let metrics = Metrics::new().unwrap();
-        let guard = metrics.request_started("GET", "/v1/files");
+        let mut guard = metrics.request_started("GET", "/v1/files");
         assert!(
             exposition(&metrics)
-                .contains("http_requests_in_flight{method=\"GET\",route=\"/v1/files\"} 1")
+                .contains("http_requests_in_flight{method=\"GET\",path=\"/v1/files\"} 1")
         );
-        metrics.request_finished("GET", "/v1/files", 200, Duration::from_millis(3));
+        guard.respond(200);
+        assert!(!exposition(&metrics).contains("http_requests_total"));
         drop(guard);
         let text = exposition(&metrics);
-        assert!(text.contains("http_requests_in_flight{method=\"GET\",route=\"/v1/files\"} 0"));
+        assert!(text.contains("http_requests_in_flight{method=\"GET\",path=\"/v1/files\"} 0"));
         assert!(
             text.contains(
-                "http_requests_total{method=\"GET\",route=\"/v1/files\",status=\"200\"} 1"
+                "http_requests_total{method=\"GET\",path=\"/v1/files\",status=\"200\"} 1"
             )
         );
         assert!(text.contains(
-            "http_request_duration_seconds_count{method=\"GET\",route=\"/v1/files\",status=\"200\"} 1"
+            "http_request_duration_seconds_count{method=\"GET\",path=\"/v1/files\",status=\"200\"} 1"
         ));
+        for bound in [
+            "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "http_request_duration_seconds_bucket{{method=\"GET\",path=\"/v1/files\",status=\"200\",le=\"{bound}\"}}"
+                )),
+                "{bound}\n{text}"
+            );
+        }
+        assert_eq!(
+            text.matches("http_request_duration_seconds_bucket{")
+                .count(),
+            12
+        );
+
+        let abandoned = metrics.request_started("POST", "/v1/files");
+        drop(abandoned);
+        let text = exposition(&metrics);
+        assert!(text.contains("http_requests_in_flight{method=\"POST\",path=\"/v1/files\"} 0"));
+        assert!(
+            !text.contains("http_requests_total{method=\"POST\""),
+            "{text}"
+        );
     }
 
     #[test]
-    fn worker_counters_are_read_at_scrape_time() {
+    fn file_storage_operations_carry_role_labels() {
         let metrics = Metrics::new().unwrap();
-        let worker = std::sync::Arc::new(batch_gateway_worker::metrics::WorkerMetrics::default());
-        metrics
-            .register_worker(std::sync::Arc::clone(&worker))
-            .unwrap();
-        let text = exposition(&metrics);
-        assert!(text.contains("# TYPE batch_gateway_worker_batches_claimed_total counter"));
-        assert!(text.contains("batch_gateway_worker_batches_claimed_total 0"));
-        assert!(text.contains("# TYPE batch_gateway_worker_active_batches gauge"));
-        assert!(text.contains("batch_gateway_worker_output_files_created_total 0"));
-        assert_eq!(
-            text.matches("# TYPE batch_gateway_worker_").count(),
-            crate::metrics::WORKER_SERIES.len()
+        metrics.file_storage(
+            StoreOperation::Store,
+            StoreComponent::Apiserver,
+            StoreStatus::Success,
         );
-        assert!(metrics.register_worker(worker).is_err());
+        metrics.file_storage(
+            StoreOperation::Retrieve,
+            StoreComponent::Processor,
+            StoreStatus::Exhausted,
+        );
+        metrics.file_storage(
+            StoreOperation::Delete,
+            StoreComponent::GarbageCollector,
+            StoreStatus::Success,
+        );
+        let text = exposition(&metrics);
+        for line in [
+            "file_storage_operations_total{component=\"apiserver\",operation=\"store\",status=\"success\"} 1",
+            "file_storage_operations_total{component=\"processor\",operation=\"retrieve\",status=\"exhausted\"} 1",
+            "file_storage_operations_total{component=\"garbage-collector\",operation=\"delete\",status=\"success\"} 1",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
     }
 
     #[test]
@@ -463,5 +450,15 @@ mod tests {
         assert!(
             text.contains("batch_gateway_gc_items_total{outcome=\"purged\",sweep=\"files\"} 2")
         );
+    }
+
+    #[test]
+    fn roles_register_in_the_shared_registry() {
+        let metrics = Metrics::new().unwrap();
+        batch_gateway_worker::metrics::WorkerMetrics::new(metrics.registry()).unwrap();
+        let text = exposition(&metrics);
+        assert!(text.contains("# TYPE total_workers gauge"), "{text}");
+        assert!(text.contains("batch_gateway_worker_batches_claimed_total 0"));
+        assert!(batch_gateway_worker::metrics::WorkerMetrics::new(metrics.registry()).is_err());
     }
 }

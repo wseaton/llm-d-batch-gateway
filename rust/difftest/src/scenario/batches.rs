@@ -303,6 +303,15 @@ impl Scenario for BatchesCancelInProgress {
         "cancel a running batch and account for every line"
     }
 
+    fn masked_metrics(&self) -> &'static [&'static str] {
+        &[
+            "model_request_execution_duration_seconds",
+            "request_errors_by_model_total",
+            "batch_request_prompt_tokens_total",
+            "batch_request_generation_tokens_total",
+        ]
+    }
+
     async fn run(&self, ctx: &mut SideCtx) -> Result<(), ScenarioError> {
         const LINES: usize = 40;
         let lines: Vec<String> = (0..LINES)
@@ -450,7 +459,7 @@ impl Scenario for BatchesListPagination {
     }
 
     fn summary(&self) -> &'static str {
-        "page through batches with after cursors and reject invalid list parameters"
+        "page through batches with after cursors, reject invalid list parameters, then let the batches finish"
     }
 
     async fn run(&self, ctx: &mut SideCtx) -> Result<(), ScenarioError> {
@@ -465,9 +474,11 @@ impl Scenario for BatchesListPagination {
             )
             .await?;
         let input_id = id_from(&input, "upload-input")?;
+        let mut batch_ids = Vec::with_capacity(3);
         for index in 1..=3 {
-            ctx.send(create_batch(&input_id).record(&format!("create-{index}")))
-                .await?;
+            let step = format!("create-{index}");
+            let created = ctx.send(create_batch(&input_id).record(&step)).await?;
+            batch_ids.push(id_from(&created, &step)?);
         }
 
         let walk = walk_pages(ctx, "/v1/batches", 2, &[]).await?;
@@ -498,6 +509,10 @@ impl Scenario for BatchesListPagination {
         ];
         for (step, name, value) in invalid {
             ctx.send(Call::get("/v1/batches").query(name, value).record(step))
+                .await?;
+        }
+        for batch_id in &batch_ids {
+            ctx.wait_for_batch(Tenant::Primary, batch_id, &TERMINAL)
                 .await?;
         }
         Ok(())

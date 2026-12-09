@@ -336,7 +336,7 @@ async fn happy_path(process: &Process, recorder: &Recorder, setup: &Setup) {
     );
     assert!(
         process
-            .metric("batch_gateway_worker_batches_completed_total")
+            .metric("batch_job_e2e_latency_seconds_count{status=\"completed\"}")
             .await
             >= 1.0
     );
@@ -390,7 +390,7 @@ async fn cancel_mid_flight(process: &Process, recorder: &Recorder) {
     );
     assert!(
         process
-            .metric("batch_gateway_worker_batches_cancelled_total")
+            .metric("batch_cancellation_total{phase=\"in_progress\"}")
             .await
             >= 1.0
     );

@@ -43,6 +43,8 @@ pub struct WorkerDeps {
     pub spill_store: Arc<dyn ObjectStore>,
     /// Source of worker IDs, dispatch tokens and spill keys.
     pub random: Arc<dyn RandomSource>,
+    /// Where the worker records its metrics.
+    pub metrics: WorkerMetrics,
 }
 
 /// A worker failed to start.
@@ -83,8 +85,8 @@ pub(crate) struct Context {
     pub(crate) router: Router,
     /// Timing and limits.
     pub(crate) settings: Settings,
-    /// Counters.
-    pub(crate) metrics: Arc<WorkerMetrics>,
+    /// Metrics.
+    pub(crate) metrics: WorkerMetrics,
 }
 
 /// A batch worker.
@@ -115,6 +117,8 @@ impl Worker {
         let transports = Transports::open(&config.transport, router.queues()).await?;
         let worker = WorkerId::generate(deps.random.as_ref())?;
         tracing::info!(worker_id = %worker, queues = router.queues().len(), "batch worker started");
+        deps.metrics
+            .set_capacity(settings.max_concurrent_batches.get());
         Ok(Self {
             context: Arc::new(Context {
                 worker,
@@ -128,7 +132,7 @@ impl Worker {
                 transports,
                 router,
                 settings,
-                metrics: Arc::new(WorkerMetrics::default()),
+                metrics: deps.metrics,
             }),
         })
     }
@@ -137,12 +141,6 @@ impl Worker {
     #[must_use]
     pub fn id(&self) -> &WorkerId {
         &self.context.worker
-    }
-
-    /// The worker's counters.
-    #[must_use]
-    pub fn metrics(&self) -> Arc<WorkerMetrics> {
-        Arc::clone(&self.context.metrics)
     }
 
     /// Process batches until `shutdown` resolves, then release every owned
@@ -224,6 +222,7 @@ async fn claim(
         u64::try_from(claimed.len()).unwrap_or(u64::MAX),
     );
     for owned in claimed {
+        context.metrics.queue_wait(owned.info.timestamps.created_at);
         let span = tracing::info_span!(
             "batch",
             batch_id = %owned.info.id,

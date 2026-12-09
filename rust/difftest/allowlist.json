@@ -261,5 +261,837 @@
       "right": "<ts>",
       "reason": "Go clears cancelling_at once a cancelled batch reaches cancelled, the Rust gateway keeps the time cancellation started, as the OpenAI Batch object reports it."
     }
+  ],
+  "metrics": [
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_default_tenant_requests_total",
+      "reason": "Rust-only: requests served as the configured default tenant; Go has no default-tenant counter."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_file_upload_bytes_total",
+      "reason": "Rust-only: upload byte volume; Go exports no byte counters for files."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_file_download_bytes_total",
+      "reason": "Rust-only: download byte volume; Go exports no byte counters for files."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_gc_runs_total",
+      "reason": "Rust-only: passes of the gc role's sweeps (files, stranded ledgers, orphaned outputs); Go's batch-gc exports only reconciler families, which have no Rust equivalent."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_gc_items_total",
+      "reason": "Rust-only: items each gc sweep handled; Go's batch-gc exports only reconciler families, which have no Rust equivalent."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_batches_claimed_total",
+      "reason": "Rust-only: lease claims, the nearest Rust fact to Go's startup recovery and reconciler re-enqueues."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_lines_ingested_total",
+      "reason": "Rust-only: input lines written to the dispatch ledger; Go plans in a local work dir (plan_build_duration_seconds, not applicable)."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_requests_enqueued_total",
+      "reason": "Rust-only: requests submitted to llm-d-async; Go's in-process dispatch has inflight gauges instead."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_submits_unknown_total",
+      "reason": "Rust-only: llm-d-async submits with an unknown outcome; Go has no producer boundary."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_submits_rejected_total",
+      "reason": "Rust-only: llm-d-async submits the transport rejected; Go has no producer boundary."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_lines_failed_unrouted_total",
+      "reason": "Rust-only: lines failed because no queue routes their model; Go counts them only per model in request_errors_by_model_total, which Rust also increments."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_results_received_total",
+      "reason": "Rust-only: result deliveries read from the llm-d-async result queue."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_results_recorded_total",
+      "reason": "Rust-only: results checkpointed into the dispatch ledger."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_results_discarded_total",
+      "reason": "Rust-only: duplicate, stale or unknown result deliveries."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_results_unparsable_total",
+      "reason": "Rust-only: result deliveries that could not be parsed."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_bodies_spilled_total",
+      "reason": "Rust-only: response bodies spilled to the object store before checkpointing."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_output_files_created_total",
+      "reason": "Rust-only: output and error files created at finalization."
+    },
+    {
+      "check": "family_missing_on_left",
+      "family": "batch_gateway_worker_pass_through_headers_dropped_total",
+      "reason": "Rust-only: sealed pass-through headers dropped by the allowlist; Go has no header sealing."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "processor_inflight_requests",
+      "reason": "Not applicable: llm-d-async owns request concurrency, the Rust worker has no in-process inflight pool; nearest Rust metrics are batch_gateway_worker_requests_enqueued_total and batch_gateway_worker_results_recorded_total."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "processor_max_inflight_concurrency",
+      "reason": "Not applicable: llm-d-async owns request concurrency (its --concurrency flag); the Rust worker has no global inflight limit."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "model_inflight_requests",
+      "reason": "Not applicable: llm-d-async owns per-model concurrency; nearest Rust metrics are batch_gateway_worker_requests_enqueued_total and model_request_execution_duration_seconds."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "plan_build_duration_seconds",
+      "reason": "Not applicable: the Rust worker ingests input into the Postgres dispatch ledger instead of building a local plan; nearest Rust metric is batch_gateway_worker_lines_ingested_total."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_startup_recovery_total",
+      "reason": "Not applicable: the Rust worker keeps no local work dir to recover; it resumes from the dispatch ledger after a lease claim (batch_gateway_worker_batches_claimed_total)."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_processor_aimd_concurrency_limit",
+      "reason": "Not applicable: llm-d-async owns dispatch concurrency, there is no AIMD controller in the Rust worker."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_processor_aimd_decreases_total",
+      "reason": "Not applicable: llm-d-async owns dispatch concurrency, there is no AIMD controller in the Rust worker."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_processor_aimd_increases_total",
+      "reason": "Not applicable: llm-d-async owns dispatch concurrency, there is no AIMD controller in the Rust worker."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_reconciler_orphans_recovered_total",
+      "reason": "Not applicable: Rust has no reconciler; lease expiry and claims recover orphaned batches (batch_gateway_worker_batches_claimed_total)."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_reconciler_cycle_duration_seconds",
+      "reason": "Not applicable: Rust has no reconciler; the nearest Rust metric is batch_gateway_gc_runs_total."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_reconciler_cas_conflicts_total",
+      "reason": "Not applicable: Rust has no reconciler; lease fencing replaces its compare-and-swap."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_reconciler_stale_cleanup_total",
+      "reason": "Not applicable: Rust has no reconciler (Go never increments this counter either)."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "batch_reconciler_errors_total",
+      "reason": "Not applicable: Rust has no reconciler; gc sweep failures are batch_gateway_gc_runs_total{result=\"error\"}."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "promhttp_metric_handler_requests_total",
+      "reason": "Go client_golang instrumentation of its own /metrics handler; the Rust exposition is not instrumented."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "promhttp_metric_handler_requests_in_flight",
+      "reason": "Go client_golang instrumentation of its own /metrics handler; the Rust exposition is not instrumented."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_gc_duration_seconds",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_gc_gogc_percent",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_gc_gomemlimit_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_goroutines",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_info",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_alloc_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_alloc_bytes_total",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_buck_hash_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_frees_total",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_gc_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_heap_alloc_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_heap_idle_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_heap_inuse_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_heap_objects",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_heap_released_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_heap_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_last_gc_time_seconds",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_mallocs_total",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_mcache_inuse_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_mcache_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_mspan_inuse_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_mspan_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_next_gc_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_other_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_stack_inuse_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_stack_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_memstats_sys_bytes",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_sched_gomaxprocs_threads",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "go_threads",
+      "reason": "Go runtime collector of client_golang; a Rust process has no Go runtime."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_cpu_seconds_total",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_max_fds",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_network_receive_bytes_total",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_network_transmit_bytes_total",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_open_fds",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_resident_memory_bytes",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_start_time_seconds",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_virtual_memory_bytes",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "family_missing_on_right",
+      "family": "process_virtual_memory_max_bytes",
+      "reason": "Go process collector of client_golang; the Rust gateway does not enable the prometheus crate's process collector (it would add procfs), so container metrics cover the process."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "files-crud",
+      "series": {
+        "component": "apiserver",
+        "operation": "delete",
+        "status": "success"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go's apiserver deletes the object inside DELETE /v1/files/{file_id}; the Rust API marks the file deleted and the gc role's reaper deletes the object."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "files-crud",
+      "series": {
+        "component": "garbage-collector",
+        "operation": "delete",
+        "status": "success"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Go's apiserver deletes the object inside DELETE /v1/files/{file_id}; the Rust API marks the file deleted and the gc role's reaper deletes the object."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "files-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/files",
+        "status": "200"
+      },
+      "left": 9,
+      "right": 10,
+      "reason": "Follows the allowlisted purpose-invalid status (Go 400, Rust 200 with an empty list)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "files-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/files",
+        "status": "200"
+      },
+      "left": 9,
+      "right": 10,
+      "reason": "Follows the allowlisted purpose-invalid status (Go 400, Rust 200 with an empty list)."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "files-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/files",
+        "status": "400"
+      },
+      "left": 6,
+      "right": 4,
+      "reason": "Follows the allowlisted purpose-invalid (Go 400, Rust 200) and after-not-an-id (Go 400, Rust 404) statuses."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "files-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/files",
+        "status": "400"
+      },
+      "left": 6,
+      "right": 4,
+      "reason": "Follows the allowlisted purpose-invalid (Go 400, Rust 200) and after-not-an-id (Go 400, Rust 404) statuses."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "files-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/files",
+        "status": "404"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "files-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/files",
+        "status": "404"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "files-upload-validation",
+      "series": {
+        "component": "apiserver",
+        "operation": "store",
+        "status": "success"
+      },
+      "left": 3,
+      "right": 4,
+      "reason": "Follows the allowlisted too-many-lines status: Go rejects the upload, the Rust gateway stores it and checks line counts at ingest."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "files-upload-validation",
+      "series": {
+        "component": "garbage-collector",
+        "operation": "delete",
+        "status": "success"
+      },
+      "left": 0,
+      "right": 3,
+      "reason": "The Rust gateway streams uploads into the store before it can reject them and its gc role deletes the rejected bytes; Go rejects before storing."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "files-upload-validation",
+      "series": {
+        "method": "POST",
+        "path": "/v1/files",
+        "status": "200"
+      },
+      "left": 3,
+      "right": 4,
+      "reason": "Follows the allowlisted too-many-lines status (Go 400, Rust 200)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "files-upload-validation",
+      "series": {
+        "method": "POST",
+        "path": "/v1/files",
+        "status": "200"
+      },
+      "left": 3,
+      "right": 4,
+      "reason": "Follows the allowlisted too-many-lines status (Go 400, Rust 200)."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "files-upload-validation",
+      "series": {
+        "method": "POST",
+        "path": "/v1/files",
+        "status": "400"
+      },
+      "left": 10,
+      "right": 9,
+      "reason": "Follows the allowlisted too-many-lines status (Go 400, Rust 200)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "files-upload-validation",
+      "series": {
+        "method": "POST",
+        "path": "/v1/files",
+        "status": "400"
+      },
+      "left": 10,
+      "right": 9,
+      "reason": "Follows the allowlisted too-many-lines status (Go 400, Rust 200)."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "batches-happy-path",
+      "series": {
+        "method": "POST",
+        "path": "/v1/batches/{batch_id}/cancel",
+        "status": "400"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Follows the allowlisted cancel-completed status (Go 400, Rust 409)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "batches-happy-path",
+      "series": {
+        "method": "POST",
+        "path": "/v1/batches/{batch_id}/cancel",
+        "status": "400"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Follows the allowlisted cancel-completed status (Go 400, Rust 409)."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "batches-happy-path",
+      "series": {
+        "method": "POST",
+        "path": "/v1/batches/{batch_id}/cancel",
+        "status": "409"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Follows the allowlisted cancel-completed status (Go 400, Rust 409)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "batches-happy-path",
+      "series": {
+        "method": "POST",
+        "path": "/v1/batches/{batch_id}/cancel",
+        "status": "409"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Follows the allowlisted cancel-completed status (Go 400, Rust 409)."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-happy-path",
+      "series": {
+        "component": "processor",
+        "operation": "delete_prefix",
+        "status": "success"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-happy-path",
+      "series": {
+        "component": "processor",
+        "operation": "retrieve",
+        "status": "success"
+      },
+      "left": 7,
+      "right": 2,
+      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-happy-path",
+      "series": {
+        "component": "processor",
+        "operation": "store",
+        "status": "success"
+      },
+      "left": 6,
+      "right": 1,
+      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-mixed-results",
+      "series": {
+        "component": "processor",
+        "operation": "delete_prefix",
+        "status": "success"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-mixed-results",
+      "series": {
+        "component": "processor",
+        "operation": "retrieve",
+        "status": "success"
+      },
+      "left": 5,
+      "right": 2,
+      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-mixed-results",
+      "series": {
+        "component": "processor",
+        "operation": "store",
+        "status": "success"
+      },
+      "left": 4,
+      "right": 2,
+      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-cancel-in-progress",
+      "series": {
+        "component": "processor",
+        "operation": "delete_prefix",
+        "status": "success"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-cancel-in-progress",
+      "series": {
+        "component": "processor",
+        "operation": "retrieve",
+        "status": "success"
+      },
+      "left": 1,
+      "right": 2,
+      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-cancel-in-progress",
+      "series": {
+        "component": "processor",
+        "operation": "store",
+        "status": "success"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-list-pagination",
+      "series": {
+        "component": "processor",
+        "operation": "delete_prefix",
+        "status": "success"
+      },
+      "left": 3,
+      "right": 0,
+      "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "batches-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/batches",
+        "status": "400"
+      },
+      "left": 4,
+      "right": 3,
+      "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "batches-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/batches",
+        "status": "400"
+      },
+      "left": 4,
+      "right": 3,
+      "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "batches-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/batches",
+        "status": "404"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "batches-list-pagination",
+      "series": {
+        "method": "GET",
+        "path": "/v1/batches",
+        "status": "404"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Follows the allowlisted after-not-an-id status (Go 400, Rust 404)."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "cross-tenant-isolation",
+      "series": {
+        "component": "processor",
+        "operation": "delete_prefix",
+        "status": "success"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "unknown-routes",
+      "series": {
+        "path": "/",
+        "status": "404"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go counts a wrong method on a known path under its catch-all route / with 404; the Rust gateway answers 405 under the route template (allowlisted transcript difference)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "unknown-routes",
+      "series": {
+        "path": "/",
+        "status": "404"
+      },
+      "left": 1,
+      "right": 0,
+      "reason": "Go counts a wrong method on a known path under its catch-all route / with 404; the Rust gateway answers 405 under the route template (allowlisted transcript difference)."
+    },
+    {
+      "check": "delta",
+      "family": "http_requests_total",
+      "scenario": "unknown-routes",
+      "series": {
+        "status": "405"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Go counts a wrong method on a known path under its catch-all route / with 404; the Rust gateway answers 405 under the route template (allowlisted transcript difference)."
+    },
+    {
+      "check": "delta",
+      "family": "http_request_duration_seconds",
+      "scenario": "unknown-routes",
+      "series": {
+        "status": "405"
+      },
+      "left": 0,
+      "right": 1,
+      "reason": "Go counts a wrong method on a known path under its catch-all route / with 404; the Rust gateway answers 405 under the route template (allowlisted transcript difference)."
+    }
   ]
 }

@@ -529,8 +529,7 @@ async fn poisoned_results_fail_only_their_own_lines() {
     assert!(message("p-2").contains("could not be parsed"));
     assert!(message("p-3").contains("could not be recorded"));
     assert_eq!(message("p-4"), "upstream \u{fffd} said no");
-    let stats = worker.snapshot();
-    assert_eq!(stats.results_unparsable, 1);
+    assert_eq!(worker.count("results_unparsable"), 1);
     worker.stop().await;
 }
 
@@ -552,7 +551,7 @@ async fn a_read_only_redis_pauses_dispatch_without_using_up_attempts() {
         .until(&batch.id, WAIT, |b| b.status == BatchStatus::InProgress)
         .await;
     wait_for("refused submissions", async || {
-        worker.snapshot().submits_unknown >= 6
+        worker.count("submits_unknown") >= 6
     })
     .await;
     let rows = ledger(&scenario, &batch.id).await;
@@ -563,7 +562,7 @@ async fn a_read_only_redis_pauses_dispatch_without_using_up_attempts() {
                 && *attempts == 1),
         "a server refusing every request alike keeps the first token: {rows:?}"
     );
-    assert_eq!(worker.snapshot().submits_rejected, 0);
+    assert_eq!(worker.count("submits_rejected"), 0);
 
     let _: () = redis::cmd("REPLICAOF")
         .arg("NO")
@@ -609,7 +608,7 @@ async fn redis_and_postgres_restarts_mid_batch_lose_nothing() {
         .until(&batch.id, WAIT, |b| b.status == BatchStatus::InProgress)
         .await;
     wait_for("submissions failing while Redis is down", async || {
-        worker.snapshot().submits_unknown > 0
+        worker.count("submits_unknown") > 0
     })
     .await;
     redis.start().await.unwrap();
@@ -767,7 +766,7 @@ async fn graceful_shutdown_mid_batch_hands_over_and_output_is_exactly_once() {
     let lines = lines_of(&stack.gateway, &batch).await;
     assert_eq!(lines.len(), 6);
     assert!(lines.values().all(|outcome| outcome == "200"), "{lines:?}");
-    assert_eq!(second.snapshot().results_recorded, 4);
+    assert_eq!(second.count("results_recorded"), 4);
     second.stop().await;
 }
 
@@ -839,7 +838,7 @@ async fn permanent_and_lasting_failures_fail_the_batch() {
     lock.rollback().await.unwrap();
     assert_eq!(blocked.status, BatchStatus::Failed, "{blocked:?}");
     assert_eq!(blocked.errors[0].code, "processing_failed");
-    assert_eq!(worker.snapshot().batches_failed, 3);
+    assert_eq!(worker.terminal("failed"), 3);
     worker.stop().await;
 }
 
@@ -873,7 +872,7 @@ async fn a_lost_spilled_body_becomes_an_error_line() {
         ])
         .await;
     wait_for("the large body spilled", async || {
-        worker.snapshot().bodies_spilled == 1 && scenario.lines_in(&batch.id, "done").await == 1
+        worker.count("bodies_spilled") == 1 && scenario.lines_in(&batch.id, "done").await == 1
     })
     .await;
     std::fs::remove_dir_all(stack.gateway.spill_dir.path().join("spill-lostbody")).unwrap();
@@ -1077,8 +1076,11 @@ async fn clean_up_runs_when_a_renewal_sees_the_terminal_write_first() {
         scenario.lines_in(&batch.id, "done").await == 0
     })
     .await;
-    assert_eq!(worker.snapshot().batches_completed, 1);
-    assert_eq!(worker.snapshot().leases_lost, 0);
+    assert_eq!(worker.terminal("completed"), 1);
+    assert_eq!(
+        (worker.value("jobs_processed_total", &[("result", "lost_ownership")]) as u64),
+        0
+    );
     worker.stop().await;
 }
 
@@ -1155,7 +1157,7 @@ async fn a_cancellation_stops_dispatch_at_the_next_poll() {
     let worker = scenario.worker().await;
     let batch = create(&scenario, &input("pc", 4)).await;
     wait_for("refused submissions", async || {
-        worker.snapshot().submits_unknown > 0
+        worker.count("submits_unknown") > 0
     })
     .await;
     let requested = std::time::Instant::now();
@@ -1181,6 +1183,9 @@ async fn a_cancellation_stops_dispatch_at_the_next_poll() {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let queued: u64 = admin.zcard(&queue).await.unwrap();
     assert_eq!(queued, 0, "nothing was submitted after the cancellation");
-    assert_eq!(worker.snapshot().leases_lost, 0);
+    assert_eq!(
+        (worker.value("jobs_processed_total", &[("result", "lost_ownership")]) as u64),
+        0
+    );
     worker.stop().await;
 }

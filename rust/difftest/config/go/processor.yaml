@@ -40,3 +40,7 @@ file_client:
     access_key_id: "difftest"
     use_path_style: true
     auto_create_bucket: true
+  retry:
+    max_retries: 3
+    initial_backoff: "1s"
+    max_backoff: "10s"
