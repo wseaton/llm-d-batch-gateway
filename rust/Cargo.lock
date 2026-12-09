@@ -1785,6 +1785,7 @@ name = "llm-d-async-producer"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "openssl",
  "redis",
  "serde",
  "serde_json",
