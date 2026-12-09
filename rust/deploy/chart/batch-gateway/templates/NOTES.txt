@@ -1,0 +1,42 @@
+{{- $deployments := include "batch-gateway.deployments" . | fromJson }}
+batch-gateway {{ .Chart.AppVersion }} is installed as release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+Deployments:
+{{- range $name, $deployment := $deployments }}
+  {{ include "batch-gateway.componentName" (dict "root" $ "name" $name) }}: roles {{ join ", " $deployment.roles }}, {{ hasKey $deployment "replicas" | ternary $deployment.replicas 1 | int }} replica(s)
+{{- end }}
+
+Check that the configuration loads, then watch the rollout:
+
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "batch-gateway.componentName" (dict "root" . "name" (keys $deployments | sortAlpha | first)) }}
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+{{- if include "batch-gateway.hasApi" . }}
+
+Reach the API locally:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "batch-gateway.fullname" . }}-api 8000:{{ .Values.service.api.port }}
+  curl -H '{{ dig "tenancy" "header" "x-tenant-id" .Values.config }}: my-tenant' http://127.0.0.1:8000/v1/files
+{{- end }}
+{{- $secretFiles := include "batch-gateway.secretFiles" . | fromJson }}
+
+Secrets read from files:
+{{- range $variable, $ref := $secretFiles }}
+  {{ $variable }} <- secret {{ $ref.secretName }}, key {{ $ref.key }}
+{{- else }}
+  none. postgres.url must then be in config, which is not recommended.
+{{- end }}
+{{- with include "batch-gateway.sealingSecretName" . }}
+Sealing keys: secret {{ . }} mounted at {{ $.Values.sealing.mountPath }}
+{{- else }}
+{{- if dig "sealing" "enabled" true .Values.config }}
+
+WARNING: sealing is enabled but no sealing secret is mounted. Set
+sealing.secretName, or deliver the keys through extraEnv, or the gateway
+refuses to start.
+{{- end }}
+{{- end }}
+{{- if or .Values.devSecrets .Values.sealing.devKeys }}
+
+WARNING: devSecrets or sealing.devKeys put credentials into Helm values and
+the release record. Use existing Secrets outside development.
+{{- end }}

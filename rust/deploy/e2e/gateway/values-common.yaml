@@ -1,0 +1,46 @@
+# Gateway values shared by both transports of the e2e stack. Layer
+# values-redis.yaml or values-sql.yaml on top, and set the image with
+# --set image.repository=... --set image.digest=sha256:...
+imagePullSecrets:
+  - name: quay-wseaton-pull
+
+deployments:
+  api:
+    replicas: 2
+  worker:
+    replicas: 2
+  gc:
+    replicas: 1
+
+secretFiles:
+  BATCH_GATEWAY_POSTGRES_URL: {secretName: e2e-postgres, key: gateway-url}
+  BATCH_GATEWAY_S3_SECRET_ACCESS_KEY: {secretName: e2e-s3, key: secret-access-key}
+
+sealing:
+  secretName: e2e-sealing
+
+config:
+  tenancy:
+    header: x-tenant-id
+  postgres:
+    ssl_mode: disable
+    max_connections: 10
+  store:
+    s3:
+      bucket: batch-files
+      region: us-east-1
+      endpoint: http://seaweedfs:8333
+      allow_http: true
+      access_key_id: batch-gateway
+  batches:
+    pass_through_headers: [x-e2e-pass-through]
+  gc:
+    interval: 30
+  logging:
+    format: json
+    level: info
+  worker:
+    max_concurrent_batches: 4
+    routing:
+      default_route:
+        queue: batch-rs.requests

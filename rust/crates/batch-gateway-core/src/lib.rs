@@ -10,3 +10,5 @@ pub mod owner;
 pub mod pagination;
 pub mod sealing;
 pub mod secret;
+#[cfg(test)]
+mod test_logs;

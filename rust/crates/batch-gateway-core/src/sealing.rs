@@ -46,6 +46,19 @@
 //!   [`SealingConfigError::KemUnavailable`] until the `openssl` crate exposes
 //!   `EVP_PKEY_encapsulate` and `EVP_PKEY_decapsulate` safely.
 //!
+//! # Origin authentication
+//!
+//! `symmetric` authenticates origin: only a holder of a keyring key can produce an envelope
+//! that opens, so a process that can write the database but holds no key cannot forge one.
+//!
+//! `kem` provides confidentiality only. Sealing needs nothing but the public key, so anyone who
+//! knows it and can write the database can replace an envelope with one of their own that opens
+//! and authenticates. Openers must therefore treat the contents of a `kem` envelope as
+//! untrusted input; the batch worker forwards only headers on its configured pass-through
+//! allowlist and never hop-by-hop or framing headers. Origin authentication for `kem` would
+//! come from an authenticated KEM mode, such as HPKE `mode_auth` (RFC 9180) with a sender key
+//! held only by the API; it is not implemented.
+//!
 //! # Post-quantum position
 //!
 //! The content layer is AES-256-GCM keyed through HKDF-SHA-256. NIST IR 8547 (Transition to
@@ -59,19 +72,35 @@
 //! # Key material
 //!
 //! Symmetric keys are read from a file or an environment variable, never from the settings
-//! file. Accepted encodings: exactly 32 raw bytes (rejected when every byte is printable ASCII),
-//! 64 hexadecimal characters, or standard base64 of 32 bytes; text forms may carry surrounding
-//! whitespace. Generate one with `openssl rand -hex 32 > key && chmod 600 key`. KEM keys are PEM:
-//! a SubjectPublicKeyInfo public key file for sealing and a PKCS#8 private key, from a file or an
-//! environment variable, for opening; for P-384,
+//! file. Accepted encodings: 64 hexadecimal characters or standard base64 of 32 bytes, with
+//! optional surrounding whitespace. A key that is one byte repeated is refused. Generate one
+//! with `openssl rand -hex 32 > key && chmod 600 key`. KEM keys are PEM: a SubjectPublicKeyInfo
+//! public key file for sealing and, for opening, exactly one unencrypted PKCS#8
+//! `-----BEGIN PRIVATE KEY-----` block from a file or an environment variable; SEC1
+//! (`BEGIN EC PRIVATE KEY`) and encrypted keys are refused, and P-384 private keys must pass
+//! OpenSSL's key check. For P-384,
 //! `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out kem.key.pem` and
-//! `openssl pkey -in kem.key.pem -pubout -out kem.pub.pem`. Key files readable by group or
-//! others log a warning.
+//! `openssl pkey -in kem.key.pem -pubout -out kem.pub.pem`. A key file with any permission
+//! bit for others logs a warning, as does one with group bits whose group is not among the
+//! process's group ids (read from `/proc/self/status`). Where those ids cannot be read, as
+//! outside Linux, group read alone is accepted and only group write or execute warns, so a
+//! `0440` Kubernetes Secret volume shared through `fsGroup` stays quiet.
+//!
+//! # Key rotation
+//!
+//! An envelope naming a key the opener does not hold fails with [`SealError::UnknownKeyId`],
+//! and the batch worker fails that batch rather than retrying. Rotate in this order:
+//!
+//! 1. Add the new key to every worker (and every other opener) and roll them out.
+//! 2. Make it the active key on the API processes.
+//! 3. Remove the old key from the openers only once no stored envelope names it.
+//!
+//! Activating a key on the API before the workers hold it fails every batch created in between.
 
 mod content;
 mod envelope;
 mod kem;
-mod keys;
+pub(crate) mod keys;
 mod sealer;
 
 use std::borrow::Borrow;
@@ -177,6 +206,15 @@ pub enum SealError {
     /// OpenSSL failed.
     #[error("sealing crypto backend failure")]
     Backend(#[source] ErrorStack),
+}
+
+impl SealError {
+    /// Whether the same call may succeed when retried: true only for [`SealError::Backend`].
+    /// Every other variant describes the envelope or the configured keys and fails again.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Backend(_))
+    }
 }
 
 /// The name of a configured key, 1 to 64 characters of `A-Z a-z 0-9 . _ -`.
@@ -440,7 +478,7 @@ pub enum SealingConfigError {
         var: String,
     },
     /// A symmetric key is in none of the accepted encodings.
-    #[error("sealing key {key_id} is not 32 raw bytes, 64 hex characters, or base64 of 32 bytes")]
+    #[error("sealing key {key_id} is not 64 hex characters or base64 of 32 bytes")]
     KeyEncoding {
         /// The key id.
         key_id: KeyId,
@@ -453,9 +491,33 @@ pub enum SealingConfigError {
         /// The decoded length.
         len: usize,
     },
+    /// A symmetric key is one byte repeated 32 times.
+    #[error(
+        "sealing key {key_id} repeats a single byte; generate a random key with openssl rand -hex 32"
+    )]
+    KeyWeak {
+        /// The key id.
+        key_id: KeyId,
+    },
     /// A KEM key file is not a PEM key OpenSSL can parse.
     #[error("sealing KEM key {key_id}: cannot parse the PEM key")]
     KemKeyParse {
+        /// The key id.
+        key_id: KeyId,
+        /// The OpenSSL failure.
+        source: ErrorStack,
+    },
+    /// A KEM private key is not a single unencrypted PEM PKCS#8 `PRIVATE KEY` block.
+    #[error(
+        "sealing KEM key {key_id}: the private key must be one unencrypted PEM PKCS#8 block (-----BEGIN PRIVATE KEY-----); convert it with openssl pkey -in old.pem -out new.pem"
+    )]
+    KemKeyFormat {
+        /// The key id.
+        key_id: KeyId,
+    },
+    /// A KEM private key fails OpenSSL's consistency check.
+    #[error("sealing KEM key {key_id}: the private key fails validation")]
+    KemKeyInvalid {
         /// The key id.
         key_id: KeyId,
         /// The OpenSSL failure.
@@ -516,6 +578,7 @@ mod tests {
     use openssl::ec::{EcGroup, EcKey};
     use openssl::nid::Nid;
     use openssl::pkey::PKey;
+    use openssl::symm::Cipher;
     use serde_json::json;
 
     use crate::sealing::sealer::{self, EnvelopeSealer};
@@ -1140,8 +1203,17 @@ mod tests {
         let raw: Vec<u8> = (0x80u8..0xa0).collect();
         let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let base64 = openssl::base64::encode_block(&raw);
-        let reference = build(symmetric_settings(&[("k", &dir.write("raw", &raw))], "k")).unwrap();
+        let reference = build(symmetric_settings(
+            &[("k", &dir.write("reference", hex.as_bytes()))],
+            "k",
+        ))
+        .unwrap();
         let sealed = reference.seal(AAD, PLAINTEXT).unwrap();
+        let raw_file = build(symmetric_settings(&[("k", &dir.write("raw", &raw))], "k"));
+        assert!(
+            matches!(raw_file, Err(SealingConfigError::KeyEncoding { .. })),
+            "raw key bytes are refused: {raw_file:?}"
+        );
         let files: [(&str, Vec<u8>); 5] = [
             ("hex", hex.clone().into_bytes()),
             ("hex newline", format!("{hex}\n").into_bytes()),
@@ -1196,6 +1268,36 @@ mod tests {
         let pair = p384_pair(&dir, "w1");
         let other = p384_pair(&dir, "w2");
         let p256 = ec_pair(&dir, "p256", Nid::X9_62_PRIME256V1);
+        let weak = dir.write("weak.key", "ab".repeat(32).as_bytes());
+        let raw = dir.write("raw.key", &(0x80u8..0xa0).collect::<Vec<u8>>());
+        let p384 = EcGroup::from_curve_name(Nid::SECP384R1).unwrap();
+        let ec = PKey::from_ec_key(EcKey::generate(&p384).unwrap()).unwrap();
+        let sec1 = dir.write(
+            "sec1.key.pem",
+            &ec.ec_key().unwrap().private_key_to_pem().unwrap(),
+        );
+        let encrypted = dir.write(
+            "encrypted.key.pem",
+            &ec.private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"passphrase")
+                .unwrap(),
+        );
+        let pkcs8 = ec.private_key_to_pem_pkcs8().unwrap();
+        let two_blocks = dir.write("two.key.pem", &[pkcs8.as_slice(), &pkcs8].concat());
+        let unrelated_public = EcKey::generate(&p384).unwrap();
+        let inconsistent = dir.write(
+            "inconsistent.key.pem",
+            &PKey::from_ec_key(
+                EcKey::from_private_components(
+                    &p384,
+                    ec.ec_key().unwrap().private_key(),
+                    unrelated_public.public_key(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .private_key_to_pem_pkcs8()
+            .unwrap(),
+        );
         let kem_key = |extra: serde_json::Value| {
             let mut key = json!({"id": "w1", "algorithm": "ecdh-p384"});
             for (k, v) in extra.as_object().unwrap() {
@@ -1373,6 +1475,16 @@ mod tests {
                 |e| matches!(e, SealingConfigError::KeyLength { len: 16, .. }),
             ),
             (
+                "one repeated byte",
+                json!({"symmetric": {"active_key": "a", "keys": [{"id": "a", "file": weak}]}}),
+                |e| matches!(e, SealingConfigError::KeyWeak { key_id } if key_id.as_str() == "a"),
+            ),
+            (
+                "raw key bytes",
+                json!({"symmetric": {"active_key": "a", "keys": [{"id": "a", "file": raw}]}}),
+                |e| matches!(e, SealingConfigError::KeyEncoding { .. }),
+            ),
+            (
                 "unparsable kem key",
                 kem_key(json!({"public_key_file": garbage})),
                 |e| matches!(e, SealingConfigError::KemKeyParse { .. }),
@@ -1380,7 +1492,32 @@ mod tests {
             (
                 "symmetric key file as kem key",
                 kem_key(json!({"private_key_file": a})),
-                |e| matches!(e, SealingConfigError::KemKeyParse { .. }),
+                |e| matches!(e, SealingConfigError::KemKeyFormat { .. }),
+            ),
+            (
+                "public key as kem private key",
+                kem_key(json!({"private_key_file": pair.public})),
+                |e| matches!(e, SealingConfigError::KemKeyFormat { .. }),
+            ),
+            (
+                "sec1 kem private key",
+                kem_key(json!({"private_key_file": sec1})),
+                |e| matches!(e, SealingConfigError::KemKeyFormat { .. }),
+            ),
+            (
+                "encrypted pkcs8 kem private key",
+                kem_key(json!({"private_key_file": encrypted})),
+                |e| matches!(e, SealingConfigError::KemKeyFormat { .. }),
+            ),
+            (
+                "two pkcs8 blocks",
+                kem_key(json!({"private_key_file": two_blocks})),
+                |e| matches!(e, SealingConfigError::KemKeyFormat { .. }),
+            ),
+            (
+                "private scalar does not match the embedded public point",
+                kem_key(json!({"private_key_file": inconsistent})),
+                |e| matches!(e, SealingConfigError::KemKeyInvalid { key_id, .. } if key_id.as_str() == "w1"),
             ),
             (
                 "p-256 public key as ecdh-p384",
@@ -1571,6 +1708,60 @@ mod tests {
             ] {
                 assert!(!text.contains(secret), "{secret:?} in {text}");
             }
+        }
+    }
+
+    #[test]
+    fn accepting_plaintext_while_sealing_warns_at_build() {
+        let dir = TestDir::new();
+        let a = dir.write("a.key", KEY_A_HEX.as_bytes());
+        let warning = "sealing.accept_plaintext is true";
+        let mut accepting = symmetric_settings(&[("key-a", &a)], "key-a");
+        accepting["accept_plaintext"] = json!(true);
+        let cases = [
+            ("enabled, accepting plaintext", accepting, 1),
+            (
+                "enabled, refusing plaintext",
+                symmetric_settings(&[("key-a", &a)], "key-a"),
+                0,
+            ),
+            (
+                "disabled, accepting plaintext",
+                json!({"enabled": false, "accept_plaintext": true}),
+                0,
+            ),
+        ];
+        for (name, settings, expected) in cases {
+            let (logs, _guard) = crate::test_logs::Logs::capture();
+            build(settings).unwrap();
+            let lines = logs.lines_with(warning);
+            assert_eq!(lines.len(), expected, "{name}: {}", logs.text());
+            assert!(lines.iter().all(|line| line.contains("WARN")), "{lines:?}");
+            assert!(!logs.text().contains("4d41"), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_backend_failures_are_transient() {
+        let dir = TestDir::new();
+        let sealer = symmetric_sealer(&dir);
+        let sealed = sealer.seal(AAD, PLAINTEXT).unwrap();
+        assert!(SealError::Backend(openssl::error::ErrorStack::get()).is_transient());
+        let permanent = [
+            sealer.open(b"other", &sealed).unwrap_err(),
+            kem_sealer(&dir).open(AAD, &sealed).unwrap_err(),
+            sealer
+                .open(AAD, &SealedBytes::from_stored(vec![9]))
+                .unwrap_err(),
+            sealer
+                .open(AAD, &SealedBytes::from_stored(vec![1, 0, 0, 0]))
+                .unwrap_err(),
+            sealer
+                .open(AAD, &SealedBytes::from_stored(vec![1, 1]))
+                .unwrap_err(),
+        ];
+        for error in permanent {
+            assert!(!error.is_transient(), "{error:?}");
         }
     }
 }

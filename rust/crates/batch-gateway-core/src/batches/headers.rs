@@ -1,17 +1,101 @@
 //! Request headers captured when a batch is created and forwarded on every
-//! request dispatched for it, and their sealed storage encoding.
+//! request dispatched for it, the allowlist that selects them, and their
+//! sealed storage encoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{batches::model::BatchId, secret::Secret};
+use crate::{
+    batches::model::BatchId,
+    sealing::{SealError, SealedBytes, Sealer, keys::SecretBuf},
+    secret::Secret,
+};
 
 /// Domain prefix of the additional authenticated data of sealed headers.
 const AAD_DOMAIN: &[u8] = b"batch-gateway/pass-through-headers/v1";
+
+/// Hop-by-hop headers (RFC 9110 section 7.6.1) and headers describing the
+/// framing or target of a message. They are never captured or forwarded,
+/// nor is any header named `proxy-*`.
+const NEVER_FORWARDED: [&str; 9] = [
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "keep-alive",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
 
 /// Captured header values keyed by lowercase header name. Values are
 /// [`Secret`]s, so they never appear in `Debug` output or logs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PassThroughHeaders(BTreeMap<String, Secret>);
+
+/// The pass-through allowlist: lowercase names of the headers captured at
+/// batch creation and forwarded on dispatch. Hop-by-hop and framing headers
+/// and `proxy-*` headers are never on it, even when configured.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeaderAllowlist(BTreeSet<String>);
+
+impl HeaderAllowlist {
+    /// Allow `names`, matched case-insensitively. A configured name that is
+    /// never forwarded is left out with a warning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHeaderName`] for a name that is empty or not an
+    /// RFC 9110 token.
+    pub fn new<S: AsRef<str>>(
+        names: impl IntoIterator<Item = S>,
+    ) -> Result<Self, InvalidHeaderName> {
+        let mut allowed = BTreeSet::new();
+        for name in names {
+            let name = name.as_ref();
+            if name.is_empty() || !name.chars().all(is_token_char) {
+                return Err(InvalidHeaderName(name.to_owned()));
+            }
+            let name = name.to_ascii_lowercase();
+            if never_forwarded(&name) {
+                tracing::warn!(
+                    header = %name,
+                    "configured pass-through header is hop-by-hop or framing and is never forwarded"
+                );
+                continue;
+            }
+            allowed.insert(name);
+        }
+        Ok(Self(allowed))
+    }
+
+    /// Whether `name` is allowed, ignoring ASCII case.
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    }
+
+    /// Remove every header of `headers` that is not allowed and return the
+    /// removed names.
+    pub fn retain_allowed(&self, headers: &mut PassThroughHeaders) -> Vec<String> {
+        let mut dropped = Vec::new();
+        headers.0.retain(|name, _value| {
+            let allowed = self.0.contains(name);
+            if !allowed {
+                dropped.push(name.clone());
+            }
+            allowed
+        });
+        dropped
+    }
+}
+
+/// Whether the lowercase header `name` is never captured or forwarded.
+fn never_forwarded(name: &str) -> bool {
+    NEVER_FORWARDED.contains(&name) || name.starts_with("proxy-")
+}
 
 impl PassThroughHeaders {
     /// Record `value` under `name`, lowercased, replacing an earlier value.
@@ -63,7 +147,55 @@ impl PassThroughHeaders {
             .iter()
             .map(|(name, value)| (name.as_str(), value.expose()))
             .collect();
-        serde_json::to_vec(&plain)
+        let capacity = plain
+            .iter()
+            .map(|(name, value)| name.len() + 2 * value.len() + 6)
+            .sum::<usize>()
+            + 2;
+        let mut encoded = Vec::with_capacity(capacity);
+        serde_json::to_writer(&mut encoded, &plain)?;
+        Ok(encoded)
+    }
+
+    /// Seal the headers of `batch` of tenant `tenant_id` for storage, bound
+    /// to their [`sealing_aad`]. The encoded plaintext is overwritten once
+    /// sealed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealHeadersError`] when encoding or sealing fails.
+    pub fn seal(
+        &self,
+        sealer: &dyn Sealer,
+        tenant_id: &str,
+        batch: &BatchId,
+    ) -> Result<SealedBytes, SealHeadersError> {
+        let encoded = SecretBuf::new(self.encode().map_err(SealHeadersError::Encoding)?);
+        sealer
+            .seal(&sealing_aad(tenant_id, batch), encoded.as_slice())
+            .map_err(SealHeadersError::Sealing)
+    }
+
+    /// Open the headers [`Self::seal`] sealed for `batch` of tenant
+    /// `tenant_id` and decode them. The opened plaintext is overwritten once
+    /// decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenHeadersError`] when the envelope does not open or its
+    /// contents are not valid headers.
+    pub fn open(
+        sealer: &dyn Sealer,
+        tenant_id: &str,
+        batch: &BatchId,
+        sealed: &SealedBytes,
+    ) -> Result<Self, OpenHeadersError> {
+        let plain = SecretBuf::new(
+            sealer
+                .open(&sealing_aad(tenant_id, batch), sealed)
+                .map_err(OpenHeadersError::Sealing)?,
+        );
+        Self::decode(plain.as_slice()).map_err(OpenHeadersError::Decoding)
     }
 
     /// Decode [`Self::encode`] output, validating every header again.
@@ -125,12 +257,246 @@ pub enum InvalidHeader {
     Encoding,
 }
 
+/// A configured pass-through header name is empty or not an RFC 9110 token.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("invalid pass-through header name `{0}`")]
+pub struct InvalidHeaderName(pub String);
+
+/// Headers could not be sealed.
+#[derive(Debug, thiserror::Error)]
+pub enum SealHeadersError {
+    /// The headers could not be encoded.
+    #[error("could not encode pass-through headers")]
+    Encoding(#[source] serde_json::Error),
+    /// The encoded headers could not be sealed.
+    #[error("could not seal pass-through headers")]
+    Sealing(#[source] SealError),
+}
+
+/// Sealed headers could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenHeadersError {
+    /// The envelope did not open.
+    #[error("could not open pass-through headers")]
+    Sealing(#[source] SealError),
+    /// The opened contents are not valid headers.
+    #[error("opened pass-through headers are invalid")]
+    Decoding(#[source] InvalidHeader),
+}
+
+impl OpenHeadersError {
+    /// Whether opening again may succeed: only a crypto backend failure is
+    /// transient.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Sealing(error) if error.is_transient())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::batches::{
-        headers::{InvalidHeader, PassThroughHeaders, sealing_aad},
-        model::BatchId,
+    use std::sync::Arc;
+
+    use crate::{
+        batches::{
+            headers::{
+                HeaderAllowlist, InvalidHeader, InvalidHeaderName, OpenHeadersError,
+                PassThroughHeaders, sealing_aad,
+            },
+            model::BatchId,
+        },
+        sealing::{SealError, Sealer, SealingSettings},
+        test_logs::Logs,
     };
+
+    fn batch(n: u8) -> BatchId {
+        format!("batch_{n:032x}").parse().unwrap()
+    }
+
+    fn symmetric_sealer() -> Arc<dyn Sealer> {
+        let mut name = [0u8; 8];
+        openssl::rand::rand_bytes(&mut name).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "headers-key-{}",
+            name.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let mut key = [0u8; 32];
+        openssl::rand::rand_bytes(&mut key).unwrap();
+        std::fs::write(&path, openssl::base64::encode_block(&key)).unwrap();
+        let settings: SealingSettings = serde_json::from_value(serde_json::json!({
+            "symmetric": {"active_key": "k1", "keys": [{"id": "k1", "file": path}]}
+        }))
+        .unwrap();
+        let sealer = settings.build().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        sealer
+    }
+
+    fn sample() -> PassThroughHeaders {
+        let mut headers = PassThroughHeaders::default();
+        headers.insert("Authorization", "Bearer sk-SECRET").unwrap();
+        headers.insert("x-api-key", "hunter2").unwrap();
+        headers
+    }
+
+    #[test]
+    fn seal_and_open_round_trip_bound_to_tenant_and_batch() {
+        let disabled = SealingSettings {
+            enabled: false,
+            ..SealingSettings::default()
+        }
+        .build()
+        .unwrap();
+        for sealer in [symmetric_sealer(), disabled] {
+            let sealed = sample().seal(sealer.as_ref(), "t1", &batch(1)).unwrap();
+            assert_eq!(
+                PassThroughHeaders::open(sealer.as_ref(), "t1", &batch(1), &sealed).unwrap(),
+                sample()
+            );
+            let direct = sealer.open(&sealing_aad("t1", &batch(1)), &sealed).unwrap();
+            assert_eq!(PassThroughHeaders::decode(&direct).unwrap(), sample());
+        }
+        let sealer = symmetric_sealer();
+        let sealed = sample().seal(sealer.as_ref(), "t1", &batch(1)).unwrap();
+        assert!(
+            !sealed
+                .as_bytes()
+                .windows(6)
+                .any(|window| window == b"SECRET")
+        );
+        for (tenant, id) in [("t2", batch(1)), ("t1", batch(2))] {
+            let error =
+                PassThroughHeaders::open(sealer.as_ref(), tenant, &id, &sealed).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    OpenHeadersError::Sealing(SealError::AuthenticationFailed)
+                ),
+                "{error:?}"
+            );
+            assert!(!error.is_transient());
+        }
+    }
+
+    #[test]
+    fn opened_contents_that_are_not_headers_fail_to_decode() {
+        let sealer = symmetric_sealer();
+        for (contents, expected) in [
+            (&b"[]"[..], InvalidHeader::Encoding),
+            (br#"{"bad name":"v"}"#, InvalidHeader::Name),
+            (
+                br#"{"x-k":"a\nb"}"#,
+                InvalidHeader::Value {
+                    name: "x-k".to_owned(),
+                },
+            ),
+        ] {
+            let sealed = sealer
+                .seal(&sealing_aad("t1", &batch(1)), contents)
+                .unwrap();
+            let error =
+                PassThroughHeaders::open(sealer.as_ref(), "t1", &batch(1), &sealed).unwrap_err();
+            assert!(
+                matches!(&error, OpenHeadersError::Decoding(invalid) if *invalid == expected),
+                "{error:?}"
+            );
+            assert!(!error.is_transient());
+        }
+        assert!(
+            OpenHeadersError::Sealing(SealError::Backend(openssl::error::ErrorStack::get()))
+                .is_transient()
+        );
+    }
+
+    #[test]
+    fn the_allowlist_keeps_configured_headers_only() {
+        let (logs, _guard) = Logs::capture();
+        let allowlist = HeaderAllowlist::new([
+            "Authorization",
+            "X-Api-Key",
+            "Host",
+            "Content-Length",
+            "Proxy-Authorization",
+            "TE",
+        ])
+        .unwrap();
+        let warnings = logs.lines_with("never forwarded");
+        assert_eq!(warnings.len(), 4, "{}", logs.text());
+        for name in ["host", "content-length", "proxy-authorization", "te"] {
+            assert!(
+                warnings.iter().any(|line| line.contains(name)),
+                "{name}: {warnings:?}"
+            );
+        }
+        for allowed in ["authorization", "AUTHORIZATION", "x-api-key"] {
+            assert!(allowlist.allows(allowed), "{allowed}");
+        }
+        for refused in [
+            "host",
+            "content-length",
+            "proxy-authorization",
+            "te",
+            "x-other",
+            "",
+        ] {
+            assert!(!allowlist.allows(refused), "{refused}");
+        }
+
+        let mut forged = sample();
+        for name in [
+            "x-forged",
+            "host",
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+            "content-length",
+            "content-type",
+        ] {
+            forged.insert(name, "injected").unwrap();
+        }
+        let dropped = allowlist.retain_allowed(&mut forged);
+        assert_eq!(forged, sample());
+        assert_eq!(
+            dropped,
+            [
+                "connection",
+                "content-length",
+                "content-type",
+                "host",
+                "keep-alive",
+                "proxy-connection",
+                "te",
+                "trailer",
+                "transfer-encoding",
+                "upgrade",
+                "x-forged",
+            ]
+        );
+        assert!(
+            HeaderAllowlist::default()
+                .retain_allowed(&mut sample())
+                .len()
+                == 2
+        );
+    }
+
+    #[test]
+    fn allowlist_names_must_be_tokens() {
+        for name in ["", "x api", "x:y", "t\u{e9}"] {
+            assert_eq!(
+                HeaderAllowlist::new([name]),
+                Err(InvalidHeaderName(name.to_owned()))
+            );
+        }
+        assert_eq!(
+            HeaderAllowlist::new(Vec::<String>::new()).unwrap(),
+            HeaderAllowlist::default()
+        );
+    }
 
     #[test]
     fn encoding_round_trips_and_validates() {

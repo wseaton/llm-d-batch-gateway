@@ -58,6 +58,15 @@ pub enum RequestBodyKind {
     Multipart,
 }
 
+/// The API a request path belongs to.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ApiFamily {
+    /// The Files API under `/v1/files`.
+    Files,
+    /// The Batch API under `/v1/batches`.
+    Batches,
+}
+
 /// One of the nine Files and Batch operations.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Operation {
@@ -197,6 +206,14 @@ impl Resource {
         }
     }
 
+    /// The API the resource belongs to.
+    const fn family(self) -> ApiFamily {
+        match self {
+            Self::Files | Self::File | Self::FileContent => ApiFamily::Files,
+            Self::Batches | Self::Batch | Self::BatchCancel => ApiFamily::Batches,
+        }
+    }
+
     /// The path parameter name.
     const fn parameter(self) -> Option<&'static str> {
         match self {
@@ -293,14 +310,55 @@ pub fn route_label(path: &str) -> Option<&'static str> {
     Resource::parse(path).map(|(resource, _id)| resource.template())
 }
 
+/// The API a request path (without its query string) belongs to, or `None`
+/// for a path outside the route table.
+#[must_use]
+pub fn route_family(path: &str) -> Option<ApiFamily> {
+    Resource::parse(path).map(|(resource, _id)| resource.family())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use crate::api::routes::{
-        HttpMethod, MatchedRoute, Operation, RequestBodyKind, RouteMatch, allow_header,
-        match_route, route_label,
+        ApiFamily, HttpMethod, MatchedRoute, Operation, RequestBodyKind, RouteMatch, allow_header,
+        match_route, route_family, route_label,
     };
+
+    #[test]
+    fn route_families_follow_the_path() {
+        for (path, family) in [
+            ("/v1/files", ApiFamily::Files),
+            ("/v1/files/file-1", ApiFamily::Files),
+            ("/v1/files/file-1/content", ApiFamily::Files),
+            ("/v1/batches", ApiFamily::Batches),
+            ("/v1/batches/batch_1", ApiFamily::Batches),
+            ("/v1/batches/batch_1/cancel", ApiFamily::Batches),
+        ] {
+            assert_eq!(route_family(path), Some(family), "{path}");
+        }
+        for path in [
+            "/v1/files/",
+            "/v1/files_extra",
+            "/v1/batches/batch_1/content",
+            "/v1/models",
+        ] {
+            assert_eq!(route_family(path), None, "{path}");
+        }
+        for operation in Operation::ALL {
+            let path = operation
+                .path_template()
+                .replace("{file_id}", "f")
+                .replace("{batch_id}", "b");
+            let expected = if path.starts_with("/v1/files") {
+                ApiFamily::Files
+            } else {
+                ApiFamily::Batches
+            };
+            assert_eq!(route_family(&path), Some(expected), "{operation:?}");
+        }
+    }
 
     #[test]
     fn every_operation_matches_its_own_template() {

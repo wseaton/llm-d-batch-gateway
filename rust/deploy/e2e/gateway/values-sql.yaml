@@ -1,0 +1,11 @@
+# The sql transport, matching manifests/llm-d-async-sql.yaml. llm-d-async
+# must have applied its schema migrations before the worker starts.
+secretFiles:
+  BATCH_GATEWAY_WORKER_SQL_URL: {secretName: e2e-postgres, key: async-url}
+
+config:
+  worker:
+    transport:
+      kind: sql
+      result_queue: batch-rs.results
+      max_connections: 8

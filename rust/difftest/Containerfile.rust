@@ -1,7 +1,7 @@
 # The batch-gateway product image. Build context is the `rust/` workspace:
 #   docker build -f difftest/Containerfile.rust -t batch-gateway .
 
-FROM registry.access.redhat.com/ubi10/ubi:10.2 AS builder
+FROM registry.access.redhat.com/ubi10/ubi:10.2@sha256:65201965dbdf33aecf3796ba454684be29083708fadb6335507b86a56d2df06c AS builder
 RUN dnf install -y --nodocs --setopt=install_weak_deps=False rust-toolset openssl-devel \
     && dnf clean all
 WORKDIR /src
@@ -12,9 +12,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     cargo build --release --locked --bin batch-gateway \
     && install -D -m 0755 target/release/batch-gateway /out/batch-gateway
 
-FROM registry.access.redhat.com/ubi10/ubi-micro:10.2 AS micro
+FROM registry.access.redhat.com/ubi10/ubi-micro:10.2@sha256:8488f5ec082768a01d1ce4e0ef3878f782a40ff6d233afa74bc23d4e740620a4 AS micro
 
-FROM registry.access.redhat.com/ubi10/ubi:10.2 AS rootfs
+FROM registry.access.redhat.com/ubi10/ubi:10.2@sha256:65201965dbdf33aecf3796ba454684be29083708fadb6335507b86a56d2df06c AS rootfs
 COPY --from=micro / /rootfs
 RUN dnf install -y --installroot=/rootfs --releasever=10 --nodocs \
         --setopt=install_weak_deps=False openssl-libs ca-certificates \
@@ -22,7 +22,7 @@ RUN dnf install -y --installroot=/rootfs --releasever=10 --nodocs \
     && rm -rf /rootfs/var/cache/* /rootfs/var/log/dnf* /rootfs/var/log/hawkey.log
 COPY --from=builder /out/batch-gateway /rootfs/usr/local/bin/batch-gateway
 
-FROM registry.access.redhat.com/ubi10/ubi-micro:10.2
+FROM registry.access.redhat.com/ubi10/ubi-micro:10.2@sha256:8488f5ec082768a01d1ce4e0ef3878f782a40ff6d233afa74bc23d4e740620a4
 COPY --from=rootfs /rootfs/ /
 USER 65532:65532
 EXPOSE 8000 9090

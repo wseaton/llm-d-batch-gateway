@@ -1,0 +1,119 @@
+# Deploying the Rust batch gateway
+
+`chart/batch-gateway/` is the Helm chart. `e2e/` brings up a full stack (Postgres, Valkey,
+SeaweedFS, vLLM on two GPUs, llm-d-async) in one namespace and runs the acceptance test.
+Recipes below run from `rust/`.
+
+## Image
+
+One image runs every role: `batch-gateway --config FILE`, uid 65532, built from
+`difftest/Containerfile.rust` (UBI 10.2, system OpenSSL) with `docker build -f
+difftest/Containerfile.rust .`, or for amd64 on a cluster with `just e2e-build CONTEXT NS TAG`
+(buildit; the last stdout line is `repo@sha256:...`). New quay repositories are private: set
+`imagePullSecrets`.
+
+## Installing the chart
+
+The `config` value is the gateway configuration file (`crates/batch-gateway/config.example.yaml`)
+passed through verbatim. The chart renders one ConfigMap per Deployment and sets `roles` from the
+Deployment entry; do not set `config.roles`. Container ports come from `config.api.listen` and
+`config.observability.listen`; the grace period from `config.api.shutdown_timeout`.
+
+`helm upgrade --install batch-gateway chart/batch-gateway -n NS -f my-values.yaml`.
+
+Required secrets, delivered as files through `secretFiles` (`VARIABLE: {secretName, key}`; the
+chart mounts the key and sets `VARIABLE_FILE`):
+
+| Variable | Setting | When |
+|---|---|---|
+| `BATCH_GATEWAY_POSTGRES_URL` | `postgres.url` | always |
+| `BATCH_GATEWAY_S3_SECRET_ACCESS_KEY` | `store.s3.secret_access_key` | S3 with static keys |
+| `BATCH_GATEWAY_GCS_SERVICE_ACCOUNT_KEY` | `store.gcs.service_account_key` | GCS with a key |
+| `BATCH_GATEWAY_WORKER_REDIS_URL` | `worker.transport.url` | `transport.kind: redis` |
+| `BATCH_GATEWAY_WORKER_SQL_URL` | `worker.transport.url` | `transport.kind: sql` |
+
+`devSecrets` and `sealing.devKeys` create them from values, for development only. Probes:
+`/health` (liveness, startup) and `/ready` (Postgres and schema) on the observability port,
+which also serves `/metrics` (`serviceMonitor.enabled: true`).
+
+## Sealing keys
+
+Pass-through headers are sealed at rest; the gateway refuses to start with sealing enabled and no
+key. Keys live in a Secret named by `sealing.secretName`, mounted at `/etc/batch-gateway/sealing`
+with mode 0440 and group 65532 (the pod `fsGroup`, which a non-root reader of a Secret volume
+needs; the gateway logs a warning that the key file is group-readable). Generate a key with
+`openssl rand -hex 32 > k1.key` and store it with `kubectl create secret generic NAME
+--from-file=k1.key`. `config.sealing.symmetric.keys` lists `{id: k1, file: /etc/batch-gateway/sealing/k1.key}` with
+`active_key: k1`. To rotate: add `k2.key` to the Secret and `k2` to `keys` and upgrade, so every
+pod can open both; then set `active_key: k2` and upgrade; remove `k1` once every batch sealed
+under it is terminal (headers are cleared at terminal status, so wait at least the longest
+`completion_window` accepted, `batches.max_completion_window`). The `kem` scheme takes PEM keys
+the same way (rustdoc of `batch_gateway_core::sealing`); the api role seals and needs only
+`public_key_file`, the worker opens and needs the private key.
+
+## Transport and llm-d-async
+
+The worker dispatches every batch line through llm-d-async and reads results from one result
+route (`worker.transport.result_queue`) shared by all worker replicas. Working v1.1.0 examples:
+`e2e/manifests/llm-d-async-{redis,sql}.yaml`.
+
+- `redis` (redis-sortedset): standalone Redis or Valkey only (no Cluster or Sentinel), with
+  `maxmemory-policy noeviction`.
+- `sql`: Postgres, no Redis. The llm-d-async processor owns the schema and applies migrations at
+  startup, so start (and upgrade) llm-d-async before the gateway worker. It can share the
+  gateway's Postgres server; use a separate database.
+
+llm-d-async requirements:
+- Every queue named in `worker.routing` (`models.*.queue`, `default_route.queue`) is a
+  `queue_name` in the llm-d-async transport config, with `igw_base_url` pointing at the
+  inference gateway or model server. The gateway sets each request's path from the batch endpoint.
+- No queue entry sets `result_queue_name`: it overrides the per-message route the gateway sets.
+  The top-level `result_queue_name` may equal `worker.transport.result_queue`.
+- The processor needs Kubernetes client configuration even with `--metrics-endpoint-auth=false`:
+  give it a service account (no RBAC needed with auth off).
+- `--request-timeout` (default 5m) bounds one inference request; raise it for long generations.
+
+## Scaling the roles
+
+`deployments` holds one entry per Deployment; each role runs in at most one enabled entry.
+`api` is stateless; scale replicas freely (a PodDisruptionBudget covers it). `worker` replicas
+share batches through Postgres leases, each running up to `worker.max_concurrent_batches`. `gc`
+needs one replica; more are safe. To run everything in one process, disable `api`, `worker` and
+`gc` and enable `combined`. Budget Postgres connections: pods times `postgres.max_connections`,
+plus `worker.transport.max_connections` per worker pod on `sql`. The filesystem store needs a
+single combined replica and a volume (`extraVolumes`, `extraVolumeMounts`).
+
+## Embedded in praxis
+
+The praxis filters serve only the Files and Batch HTTP APIs. Alongside them run this chart with
+`deployments.api.enabled: false` (worker and gc), pointed at the same Postgres database and
+tables, the same byte store, and a sealing keyring that opens what the filters seal; plus
+llm-d-async and its broker.
+
+## End to end on a GPU cluster
+
+Cluster-mutating steps are marked (M). Each takes the kube context and namespace explicitly.
+
+```sh
+just deploy-check                                                     # lint, chart tests, shellcheck, mypy
+just deploy-dry-run coreweave-waldorf wseaton-batch-rs redis          # client-side dry run
+IMG=$(just e2e-build coreweave-waldorf weaton-dev rs-e2e-1 | tail -1) # (M) builder pod, image push
+just e2e-deploy coreweave-waldorf wseaton-batch-rs redis "$IMG" \
+  --pull-secret-from weaton-dev/quay-wseaton-pull                     # (M) namespace, secrets, stack
+just e2e-test coreweave-waldorf wseaton-batch-rs                      # port-forward, acceptance, SDK
+just e2e-teardown coreweave-waldorf wseaton-batch-rs                  # (M) vLLM first, then the rest
+just e2e-delete-namespace coreweave-waldorf wseaton-batch-rs          # (M) only namespaces e2e created
+```
+
+For the other transport, tear down (or use another namespace) and deploy with `sql`. `e2e-test`
+writes `target/e2e/report.json` (per scenario: wall time, request counts, HTTP status and error
+code counts, token totals). Against any gateway URL:
+
+```sh
+cd deploy/e2e/acceptance && uv run python acceptance.py --base-url http://127.0.0.1:18000 --report r.json
+cd difftest/sdk && DIFFTEST_SDK_TARGETS=rust=http://127.0.0.1:18000 DIFFTEST_SDK_TENANT_HEADER=x-tenant-id \
+  uv run pytest -k "not test_batch_runs_to_completion"
+```
+
+The SDK test left out compares completions with the recorded fixtures, which a real model does
+not reproduce. The e2e vLLM serves the model as `difftest-model` too, so the rest run unchanged.

@@ -123,6 +123,8 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
     let bodies = requests(&format!("happy {tag}"), 6, 8);
     let mut headers = PassThroughHeaders::default();
     headers.insert("X-Batch-Pass", "through-e2e").unwrap();
+    headers.insert("X-Not-Allowed", "dropped-e2e").unwrap();
+    headers.insert("Transfer-Encoding", "chunked").unwrap();
     let text = format!("\n{}", input(&bodies)).replace('\n', "\r\n");
     let created = scenario.create(&text, "24h", headers).await;
     let batch = scenario.terminal(&created.id, WAIT).await;
@@ -158,6 +160,12 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
             exchange.request_head
         );
         assert_eq!(
+            exchange.header("x-not-allowed"),
+            None,
+            "headers off the allowlist are dropped: {}",
+            exchange.request_head
+        );
+        assert_eq!(
             exchange.header("x-gateway-inference-objective").as_deref(),
             Some(OBJECTIVE)
         );
@@ -187,6 +195,7 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
     assert_eq!(stats.requests_enqueued, 6);
     assert_eq!(stats.results_recorded, 6);
     assert_eq!(stats.output_files_created, 1);
+    assert_eq!(stats.pass_through_headers_dropped, 2);
     worker.stop().await;
 }
 
@@ -206,6 +215,22 @@ async fn invalid_input_fails(gateway: &Gateway, transport: &Transport, recorder:
         .await;
     let empty = scenario
         .create("\n\n", "24h", PassThroughHeaders::default())
+        .await;
+    let control_body = chat("invalid scenario control characters", 4);
+    let control = scenario
+        .create(
+            &[
+                line("nul\\u0000id", &control_body),
+                line(
+                    "nul-model",
+                    &chat_for("m\\u0000x", "invalid scenario nul model", 4),
+                ),
+                line("tab\\tid", &control_body),
+            ]
+            .join("\n"),
+            "24h",
+            PassThroughHeaders::default(),
+        )
         .await;
     let swapped_body = chat("invalid scenario swapped headers", 4);
     let swapped = scenario
@@ -265,7 +290,24 @@ async fn invalid_input_fails(gateway: &Gateway, transport: &Transport, recorder:
         "headers sealed for another batch do not open"
     );
     assert!(recorder.for_body(swapped_body.as_bytes()).is_empty());
-    assert_eq!(worker.snapshot().batches_failed, 3);
+    let control = scenario.terminal(&control.id, WAIT).await;
+    assert_eq!(control.status, BatchStatus::Failed);
+    assert_eq!(
+        control
+            .errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.line, e.param.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("invalid_custom_id", Some(1), Some("custom_id")),
+            ("invalid_model", Some(2), Some("body.model")),
+            ("invalid_custom_id", Some(3), Some("custom_id")),
+        ],
+        "control characters never reach the ledger: {:?}",
+        control.errors
+    );
+    assert!(recorder.for_body(control_body.as_bytes()).is_empty());
+    assert_eq!(worker.snapshot().batches_failed, 4);
     worker.stop().await;
 }
 
@@ -317,10 +359,17 @@ async fn unknown_models_go_to_the_error_file(
     worker.stop().await;
 }
 
-async fn cancel_mid_flight(gateway: &Gateway, transport: &Transport, recorder: &Recorder) {
-    let scenario = gateway.scenario("cancel", transport).await;
+async fn cancel_mid_flight(
+    gateway: &Gateway,
+    transport: &Transport,
+    recorder: &Recorder,
+    tag: &str,
+) {
+    let mut scenario = gateway.scenario(&format!("cancel_{tag}"), transport).await;
+    scenario.config["lease_ttl_ms"] = 60_000.into();
+    scenario.config["lease_renew_interval_ms"] = 20_000.into();
     let worker = scenario.worker().await;
-    let bodies = requests("cancel", 3, 3_000);
+    let bodies = requests(&format!("cancel {tag}"), 3, 3_000);
     let created = scenario
         .create(&input(&bodies), "24h", PassThroughHeaders::default())
         .await;
@@ -331,6 +380,7 @@ async fn cancel_mid_flight(gateway: &Gateway, transport: &Transport, recorder: &
     })
     .await
     .expect("the first request reached the server");
+    let requested = std::time::Instant::now();
     let cancelling = scenario
         .service
         .cancel(&gateway.owner, &created.id)
@@ -339,6 +389,11 @@ async fn cancel_mid_flight(gateway: &Gateway, transport: &Transport, recorder: &
     assert_eq!(cancelling.status, BatchStatus::Cancelling);
     let batch = scenario.terminal(&created.id, WAIT).await;
     assert_eq!(batch.status, BatchStatus::Cancelled, "{batch:?}");
+    assert!(
+        requested.elapsed() < Duration::from_secs(3),
+        "the owner sees the cancellation at its next poll, not its next lease renewal: {:?}",
+        requested.elapsed()
+    );
     assert!(batch.timestamps.cancelled_at >= batch.timestamps.cancelling_at);
     assert_eq!(
         batch.request_counts,
@@ -361,9 +416,9 @@ async fn cancel_mid_flight(gateway: &Gateway, transport: &Transport, recorder: &
             ))
             .collect::<Vec<_>>(),
         [
-            ("cancel-0", "batch_cancelled"),
-            ("cancel-1", "batch_cancelled"),
-            ("cancel-2", "batch_cancelled")
+            (bodies[0].0.as_str(), "batch_cancelled"),
+            (bodies[1].0.as_str(), "batch_cancelled"),
+            (bodies[2].0.as_str(), "batch_cancelled")
         ]
     );
     tokio::time::timeout(WAIT, async {
@@ -379,7 +434,12 @@ async fn cancel_mid_flight(gateway: &Gateway, transport: &Transport, recorder: &
             .is_none(),
         "inference was cut off"
     );
-    assert_eq!(worker.snapshot().batches_cancelled, 1);
+    let stats = worker.snapshot();
+    assert_eq!(stats.batches_cancelled, 1);
+    assert_eq!(
+        stats.results_recorded, 0,
+        "no result was recorded after the cancel"
+    );
     worker.stop().await;
 }
 
@@ -428,10 +488,17 @@ async fn short_windows_expire(gateway: &Gateway, transport: &Transport) {
     worker.stop().await;
 }
 
-async fn takeover_after_a_crash(gateway: &Gateway, transport: &Transport, recorder: &Recorder) {
-    let scenario = gateway.scenario("takeover", transport).await;
+async fn takeover_after_a_crash(
+    gateway: &Gateway,
+    transport: &Transport,
+    recorder: &Recorder,
+    tag: &str,
+) {
+    let scenario = gateway
+        .scenario(&format!("takeover_{tag}"), transport)
+        .await;
     let first = scenario.worker().await;
-    let bodies = requests("takeover", 6, 150);
+    let bodies = requests(&format!("takeover {tag}"), 6, 150);
     let created = scenario
         .create(&input(&bodies), "24h", PassThroughHeaders::default())
         .await;
@@ -695,14 +762,16 @@ async fn batches_run_end_to_end_on_both_transports() {
         happy_path(&gateway, &redis, &recorder, "redis"),
         invalid_input_fails(&gateway, &redis, &recorder),
         unknown_models_go_to_the_error_file(&gateway, &redis, &recorder, "redis"),
-        cancel_mid_flight(&gateway, &redis, &recorder),
+        cancel_mid_flight(&gateway, &redis, &recorder, "redis"),
         short_windows_expire(&gateway, &redis),
-        takeover_after_a_crash(&gateway, &redis, &recorder),
+        takeover_after_a_crash(&gateway, &redis, &recorder, "redis"),
         workers_share_a_result_route(&gateway, &redis, &recorder),
         large_bodies_spill(&gateway, &redis, &recorder),
         gc_sweeps_what_crashes_leave(&gateway, &redis),
         happy_path(&gateway, &sql, &recorder, "sql"),
         unknown_models_go_to_the_error_file(&gateway, &sql, &recorder, "sql"),
+        cancel_mid_flight(&gateway, &sql, &recorder, "sql"),
+        takeover_after_a_crash(&gateway, &sql, &recorder, "sql"),
     );
     let ids: BTreeSet<String> = recorder
         .exchanges()

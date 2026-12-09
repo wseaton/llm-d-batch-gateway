@@ -1,0 +1,20 @@
+[project]
+name = "batch-gateway-e2e-acceptance"
+version = "0.1.0"
+description = "Real-model acceptance test of the Rust batch gateway"
+requires-python = ">=3.12"
+dependencies = [
+    "openai>=3.66.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.19",
+]
+
+[tool.uv]
+package = false
+
+[tool.mypy]
+strict = true
+files = ["acceptance.py"]

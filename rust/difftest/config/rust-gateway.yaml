@@ -2,10 +2,11 @@
 # expirations equal to config/go/apiserver.yaml and config/go/processor.yaml
 # so the diff compares like with like.
 
-roles: [api, gc]
+roles: [api, worker, gc]
 
 api:
   listen: 0.0.0.0:8000
+  shutdown_delay: 0
 
 observability:
   listen: 0.0.0.0:9090
@@ -33,6 +34,25 @@ files:
 
 gc:
   interval: 10
+
+# Both gateways dispatch through the one llm-d-async worker in the stack,
+# which posts every request queue to the same vcr backend; each gateway has
+# its own request queue and result queue (Go: difftest:go:*).
+worker:
+  claim_interval_ms: 500
+  poll_interval_ms: 500
+  ingest:
+    max_lines: 100
+  output:
+    default_expires_after_seconds: 86400
+  routing:
+    models:
+      difftest-model:
+        queue: difftest:rust:requests
+  transport:
+    kind: redis
+    url: redis://redis:6379/0
+    result_queue: difftest:rust:results
 
 logging:
   format: text

@@ -25,7 +25,9 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 batch-gateway-postgres = { workspace = true }
+openssl = { workspace = true }
 redis = { workspace = true }
 sqlx = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+tracing-subscriber = { workspace = true }

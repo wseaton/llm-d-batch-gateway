@@ -1,22 +1,28 @@
 //! Statements of [`BatchLedger`](batch_gateway_core::batches::ledger::BatchLedger).
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 use batch_gateway_core::{
     batches::{
         ledger::{
-            BATCH_EXPIRED, BatchRequestId, DispatchLine, DispatchToken, Enqueued, FinishedKind,
-            FinishedLine, LedgerProgress, LedgerSummary, LineOutcome, LineResult, NewLine,
-            ResponseBody, TokenAssignment,
+            BATCH_CANCELLED, BATCH_EXPIRED, BATCH_FAILED, BatchRequestId, DispatchLine,
+            DispatchToken, Enqueued, FinishedKind, FinishedLine, LedgerProgress, LedgerSummary,
+            LineOutcome, LineResult, NewLine, ResponseBody, TokenAssignment,
         },
-        model::BatchId,
+        model::{BatchId, BatchStatus},
     },
     files::catalog::CatalogBackendError,
 };
 use sqlx::{AssertSqlSafe, Row as _, postgres::PgRow};
 
 use crate::{
-    batches::{schema::TERMINAL_STATUSES, worker::PostgresWorkerCatalog},
+    batches::{
+        schema::TERMINAL_STATUSES,
+        worker::{PostgresWorkerCatalog, storable},
+    },
     files::{to_i64, to_u64},
     retry::invalid,
 };
@@ -34,7 +40,8 @@ fn ordinals(values: impl Iterator<Item = u64>) -> Result<Vec<i64>, CatalogBacken
     values.map(|ordinal| to_i64(ordinal, "ordinal")).collect()
 }
 
-/// Record ingested lines, leaving existing ordinals alone.
+/// Record ingested lines of a `validating` batch, leaving existing
+/// ordinals alone.
 pub(crate) async fn insert_lines(
     c: &PostgresWorkerCatalog,
     batch: &BatchId,
@@ -44,17 +51,22 @@ pub(crate) async fn insert_lines(
         return Ok(());
     }
     let ordinal = ordinals(lines.iter().map(|line| line.ordinal))?;
-    let custom_id: Vec<&str> = lines.iter().map(|line| line.custom_id.as_str()).collect();
+    let custom_id: Vec<Cow<'_, str>> = lines.iter().map(|line| storable(&line.custom_id)).collect();
     let request_id: Vec<&str> = lines.iter().map(|line| line.request_id.as_str()).collect();
-    let model: Vec<Option<&str>> = lines.iter().map(|line| line.model.as_deref()).collect();
+    let model: Vec<Option<Cow<'_, str>>> = lines
+        .iter()
+        .map(|line| line.model.as_deref().map(storable))
+        .collect();
     let mut tx = c.begin().await?;
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {} (batch_id, ordinal, custom_id, request_id, model, state) \
+        "INSERT INTO {ledger} (batch_id, ordinal, custom_id, request_id, model, state) \
          SELECT $1, d.ordinal, d.custom_id, d.request_id, d.model, 'pending' \
          FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[]) \
               AS d(ordinal, custom_id, request_id, model) \
+         WHERE EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 AND b.status = 'validating') \
          ON CONFLICT (batch_id, ordinal) DO NOTHING",
-        c.ledger
+        ledger = c.ledger,
+        batches = c.batches,
     )))
     .bind(batch.as_str())
     .bind(ordinal)
@@ -70,7 +82,7 @@ pub(crate) async fn insert_lines(
 /// The dispatch scan: `pending` and `assigned` lines in ordinal order. Each
 /// state is read through the dispatch index in order and the two short
 /// lists are merged.
-pub(crate) fn dispatch_sql(ledger: &str) -> String {
+pub(crate) fn dispatch_sql(ledger: &str, batches: &str) -> String {
     let part = |state: &str| {
         format!(
             "(SELECT ordinal, request_id, model, token, attempts FROM {ledger} \
@@ -79,7 +91,9 @@ pub(crate) fn dispatch_sql(ledger: &str) -> String {
         )
     };
     format!(
-        "{} UNION ALL {} ORDER BY ordinal LIMIT $3",
+        "SELECT l.* FROM ({} UNION ALL {}) l \
+         WHERE EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 AND b.status = 'in_progress') \
+         ORDER BY l.ordinal LIMIT $3",
         part("pending"),
         part("assigned")
     )
@@ -94,7 +108,7 @@ pub(crate) async fn dispatchable(
 ) -> Result<Vec<DispatchLine>, CatalogBackendError> {
     let decode = |e: sqlx::Error| invalid(e.to_string());
     let mut tx = c.begin().await?;
-    let rows = sqlx::query(AssertSqlSafe(dispatch_sql(&c.ledger)))
+    let rows = sqlx::query(AssertSqlSafe(dispatch_sql(&c.ledger, c.batches.as_str())))
         .bind(batch.as_str())
         .bind(after_ordinal(after)?)
         .bind(i64::from(limit))
@@ -146,14 +160,21 @@ pub(crate) async fn assign(
         .map(|a| a.current.as_ref().map(DispatchToken::as_str))
         .collect();
     let next: Vec<&str> = assignments.iter().map(|a| a.next.as_str()).collect();
+    let holds = "((d.current IS NULL AND r.state = 'pending') \
+                  OR (r.state = 'assigned' AND r.token = d.current))";
     let mut tx = c.begin().await?;
     let assigned: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "UPDATE {ledger} r SET state = 'assigned', token = d.next, attempts = r.attempts + 1 \
-         FROM unnest($2::bigint[], $3::text[], $4::text[]) AS d(ordinal, current, next) \
-         WHERE r.batch_id = $1 AND r.ordinal = d.ordinal \
-           AND ((d.current IS NULL AND r.state = 'pending') \
-                OR (r.state = 'assigned' AND r.token = d.current)) \
-           AND EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 AND b.status = 'in_progress') \
+        "WITH d AS (SELECT * FROM unnest($2::bigint[], $3::text[], $4::text[]) \
+                    AS d(ordinal, current, next)), \
+              locked AS MATERIALIZED ( \
+                SELECT r.ordinal FROM {ledger} r JOIN d ON d.ordinal = r.ordinal \
+                WHERE r.batch_id = $1 AND {holds} \
+                  AND EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 \
+                              AND b.status = 'in_progress') \
+                ORDER BY r.ordinal FOR UPDATE OF r) \
+         UPDATE {ledger} r SET state = 'assigned', token = d.next, attempts = r.attempts + 1 \
+         FROM locked JOIN d ON d.ordinal = locked.ordinal \
+         WHERE r.batch_id = $1 AND r.ordinal = locked.ordinal AND {holds} \
          RETURNING r.ordinal",
         ledger = c.ledger,
         batches = c.batches,
@@ -187,11 +208,16 @@ pub(crate) async fn mark_enqueued(
     let token: Vec<&str> = lines.iter().map(|line| line.token.as_str()).collect();
     let mut tx = c.begin().await?;
     let moved = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {ledger} r SET state = 'enqueued' \
-         FROM unnest($2::bigint[], $3::text[]) AS d(ordinal, token) \
-         WHERE r.batch_id = $1 AND r.ordinal = d.ordinal AND r.state = 'assigned' \
-           AND r.token = d.token \
-           AND EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 AND b.status IN ({OPEN_STATUSES}))",
+        "WITH locked AS MATERIALIZED ( \
+           SELECT r.ordinal FROM {ledger} r \
+           JOIN unnest($2::bigint[], $3::text[]) AS d(ordinal, token) \
+             ON d.ordinal = r.ordinal AND d.token = r.token \
+           WHERE r.batch_id = $1 AND r.state = 'assigned' \
+             AND EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 \
+                         AND b.status IN ({OPEN_STATUSES})) \
+           ORDER BY r.ordinal FOR UPDATE OF r) \
+         UPDATE {ledger} r SET state = 'enqueued' FROM locked \
+         WHERE r.batch_id = $1 AND r.ordinal = locked.ordinal AND r.state = 'assigned'",
         ledger = c.ledger,
         batches = c.batches,
     )))
@@ -232,6 +258,8 @@ pub(crate) async fn fail_lines(
     code: &str,
     message: &str,
 ) -> Result<u64, CatalogBackendError> {
+    let (code, message) = (storable(code), storable(message));
+    let (code, message) = (code.as_ref(), message.as_ref());
     let mut tx = c.begin().await?;
     let finished: Vec<i64> = match only {
         None => sqlx::query_scalar(AssertSqlSafe(fail_unfinished_sql(
@@ -296,30 +324,27 @@ async fn bump(
     Ok(())
 }
 
-/// Request IDs of submitted lines.
-pub(crate) async fn submitted(
+/// Request IDs of lines stopped while their requests may be queued.
+pub(crate) async fn stopped(
     c: &PostgresWorkerCatalog,
     batch: &BatchId,
     after: Option<u64>,
     limit: u32,
 ) -> Result<Vec<(u64, BatchRequestId)>, CatalogBackendError> {
-    let part = |state: &str| {
-        format!(
-            "(SELECT ordinal, request_id FROM {} \
-              WHERE batch_id = $1 AND state = '{state}' AND ordinal > $2 \
-              ORDER BY ordinal LIMIT $3)",
-            c.ledger
-        )
-    };
     let mut tx = c.begin().await?;
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "{} UNION ALL {} ORDER BY ordinal LIMIT $3",
-        part("assigned"),
-        part("enqueued")
+        "SELECT ordinal, request_id FROM {} \
+         WHERE batch_id = $1 AND ordinal > $2 AND state = 'done' AND token IS NOT NULL \
+           AND error_code IN ($4, $5, $6) \
+         ORDER BY ordinal LIMIT $3",
+        c.ledger
     )))
     .bind(batch.as_str())
     .bind(after_ordinal(after)?)
     .bind(i64::from(limit))
+    .bind(BATCH_CANCELLED)
+    .bind(BATCH_EXPIRED)
+    .bind(BATCH_FAILED)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;
@@ -334,27 +359,38 @@ pub(crate) async fn submitted(
 
 /// The progress count: unfinished lines per state, through the dispatch
 /// index.
-pub(crate) fn progress_sql(ledger: &str) -> String {
+pub(crate) fn progress_sql(ledger: &str, batches: &str) -> String {
     format!(
-        "SELECT state, count(*) FROM {ledger} WHERE batch_id = $1 AND state <> 'done' \
-         GROUP BY state"
+        "SELECT b.status, l.state, l.lines FROM {batches} b \
+         LEFT JOIN (SELECT state, count(*) AS lines FROM {ledger} \
+                    WHERE batch_id = $1 AND state <> 'done' GROUP BY state) l ON true \
+         WHERE b.id = $1"
     )
 }
 
-/// Unfinished lines per state.
+/// Unfinished lines per state, and the batch status.
 pub(crate) async fn progress(
     c: &PostgresWorkerCatalog,
     batch: &BatchId,
 ) -> Result<LedgerProgress, CatalogBackendError> {
     let mut tx = c.begin().await?;
-    let rows: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(progress_sql(&c.ledger)))
-        .bind(batch.as_str())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| c.backend_error(&e))?;
+    let rows: Vec<(String, Option<String>, Option<i64>)> =
+        sqlx::query_as(AssertSqlSafe(progress_sql(&c.ledger, c.batches.as_str())))
+            .bind(batch.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| c.backend_error(&e))?;
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
     let mut progress = LedgerProgress::default();
-    for (state, count) in rows {
+    for (status, state, count) in rows {
+        progress.status = Some(
+            status
+                .parse::<BatchStatus>()
+                .map_err(|_| invalid("stored batch status is unknown"))?,
+        );
+        let (Some(state), Some(count)) = (state, count) else {
+            continue;
+        };
         let count = to_u64(count, "count")?;
         match state.as_str() {
             "pending" => progress.pending = count,
@@ -396,17 +432,24 @@ pub(crate) async fn summary(
 }
 
 /// The finished-line scan: `done` lines of one kind in ordinal order,
-/// through the primary key.
+/// through the primary key, up to `$3` lines and cut after the line whose
+/// inline body brings the page past `$4` bytes.
 pub(crate) fn finished_sql(ledger: &str, kind: FinishedKind) -> String {
     let filter = match kind {
         FinishedKind::Responses => "status_code IS NOT NULL",
         FinishedKind::Errors => "error_code IS NOT NULL",
     };
+    let columns = "ordinal, request_id, custom_id, status_code, response_request_id, body, \
+                   body_key, error_code, error_message";
     format!(
-        "SELECT ordinal, request_id, custom_id, status_code, response_request_id, body, \
-                body_key, error_code, error_message \
-         FROM {ledger} WHERE batch_id = $1 AND ordinal > $2 AND {filter} \
-         ORDER BY ordinal LIMIT $3"
+        "SELECT {columns} FROM ( \
+           SELECT {columns}, \
+                  sum(COALESCE(octet_length(body), 0)) OVER (ORDER BY ordinal \
+                    ROWS UNBOUNDED PRECEDING) - COALESCE(octet_length(body), 0) AS before \
+           FROM (SELECT {columns} FROM {ledger} \
+                 WHERE batch_id = $1 AND ordinal > $2 AND {filter} \
+                 ORDER BY ordinal LIMIT $3) page) budgeted \
+         WHERE before < $4 ORDER BY ordinal"
     )
 }
 
@@ -450,12 +493,14 @@ pub(crate) async fn finished(
     kind: FinishedKind,
     after: Option<u64>,
     limit: u32,
+    max_bytes: u64,
 ) -> Result<Vec<FinishedLine>, CatalogBackendError> {
     let mut tx = c.begin().await?;
     let rows = sqlx::query(AssertSqlSafe(finished_sql(&c.ledger, kind)))
         .bind(batch.as_str())
         .bind(after_ordinal(after)?)
         .bind(i64::from(limit))
+        .bind(i64::try_from(max_bytes.max(1)).unwrap_or(i64::MAX))
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| c.backend_error(&e))?;
@@ -568,7 +613,8 @@ impl Finishes {
                 body,
             } => {
                 self.status_code.push(Some(i32::from(*status_code)));
-                self.response_request_id.push(Some(request_id.clone()));
+                self.response_request_id
+                    .push(Some(storable(request_id).into_owned()));
                 match body {
                     ResponseBody::Inline(bytes) => {
                         self.body.push(Some(bytes.to_vec()));
@@ -587,8 +633,9 @@ impl Finishes {
                 self.response_request_id.push(None);
                 self.body.push(None);
                 self.body_key.push(None);
-                self.error_code.push(Some(code.clone()));
-                self.error_message.push(Some(message.clone()));
+                self.error_code.push(Some(storable(code).into_owned()));
+                self.error_message
+                    .push(Some(storable(message).into_owned()));
             }
         }
     }

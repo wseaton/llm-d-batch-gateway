@@ -1,33 +1,24 @@
 //! Role startup, the shared services, and bounded graceful shutdown.
 
-use std::{
-    collections::BTreeSet,
-    future::{Future, IntoFuture as _},
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
-use batch_gateway_core::{
-    api::service::{Api, ApiSettingsError},
-    batches::service::default::DefaultBatchService,
-    files::{
-        service::default::{DefaultFileService, FileServiceConfigError},
-        store::{
-            FileStore,
-            cloud::CloudStoreError,
-            object_store_adapter::{LocalStoreError, ObjectStoreFileStore},
-        },
-    },
-    ids::{OpensslRandom, RandomSource},
-    sealing::{Sealer, SealingConfigError},
-};
+use batch_gateway_config::services::{ServiceSet, ServiceSetError};
+use batch_gateway_core::sealing::{Sealer, SealingConfigError};
 use batch_gateway_postgres::{
-    batches::{PostgresBatchCatalog, schema as batch_schema},
-    files::{FileCatalogInitError, PostgresFileCatalog, schema as file_schema},
-    pool::{Database, PoolError},
+    batches::{
+        schema as batch_schema,
+        worker::{PostgresWorkerCatalog, schema as worker_schema},
+    },
+    files::schema as file_schema,
+    pool::Database,
     schema::SchemaError,
+};
+use batch_gateway_worker::{
+    config::ConfigError as WorkerConfigError,
+    gc::WorkerGc,
+    spill::SpillStore,
+    worker::{Worker, WorkerDeps, WorkerError},
 };
 use tokio::{
     net::TcpListener,
@@ -35,9 +26,10 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, Role, StoreConfig, Validated},
-    gc::{FileSweep, Gc},
-    http::{self, ApiState},
+    config::{Config, ConnectionsConfig, Role, TlsConfig, Validated},
+    gc::{FileSweep, Gc, OrphanedOutputSweep, StrandedLedgerSweep},
+    http::{self, ApiState, UploadTasks},
+    listener::{self, Listener, Tls, TlsError},
     metrics::{Metrics, MetricsError},
     observability::{self, ObservabilityState},
     shutdown::{Shutdown, ShutdownTrigger},
@@ -46,36 +38,33 @@ use crate::{
 /// The process could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
-    /// The worker role is configured but this binary cannot run it.
-    #[error("worker role is not available in this build")]
-    WorkerUnavailable,
     /// The pass-through header sealer could not be built.
     #[error("configure sealing")]
     Sealing(#[source] SealingConfigError),
     /// The metrics registry could not be built.
     #[error("set up metrics")]
     Metrics(#[source] MetricsError),
-    /// Postgres could not be reached.
-    #[error("connect to postgres")]
-    Postgres(#[source] PoolError),
-    /// The local byte store could not be opened.
-    #[error("open the filesystem store")]
-    LocalStore(#[source] LocalStoreError),
-    /// The cloud byte store could not be built.
-    #[error("build the object store client")]
-    CloudStore(#[source] CloudStoreError),
-    /// The file catalog could not be opened.
-    #[error("open the file catalog")]
-    FileCatalog(#[source] FileCatalogInitError),
-    /// The batch catalog could not be opened.
-    #[error("open the batch catalog")]
-    BatchCatalog(#[source] SchemaError),
-    /// The Files service settings are invalid.
-    #[error("configure the files service")]
-    FileService(#[source] FileServiceConfigError),
-    /// The API settings are invalid.
-    #[error("configure the API")]
-    Api(#[source] ApiSettingsError),
+    /// The shared services could not be started.
+    #[error(transparent)]
+    Services(ServiceSetError),
+    /// The batch worker catalog could not be opened.
+    #[error("open the batch worker catalog")]
+    WorkerCatalog(#[source] SchemaError),
+    /// The spill store settings are invalid.
+    #[error("configure the spill store")]
+    SpillStore(#[source] WorkerConfigError),
+    /// The batch worker could not start.
+    #[error("start the batch worker")]
+    Worker(#[source] WorkerError),
+    /// The TLS settings of a listener are unusable.
+    #[error("configure TLS of the {listener} listener")]
+    Tls {
+        /// Which listener.
+        listener: &'static str,
+        /// Why.
+        #[source]
+        source: TlsError,
+    },
     /// A listener could not be bound.
     #[error("bind the {listener} listener on {address}")]
     Bind {
@@ -92,20 +81,11 @@ pub enum StartupError {
 /// The process failed while running or stopping.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
-    /// A listener failed.
-    #[error("{listener} listener failed")]
-    Serve {
-        /// Which listener.
-        listener: &'static str,
-        /// The failure.
-        #[source]
-        source: std::io::Error,
-    },
-    /// In-flight requests did not finish within the shutdown timeout.
-    #[error("{listener} listener did not drain within the shutdown timeout")]
+    /// In-flight work did not finish within the shutdown timeout.
+    #[error("{task} did not drain within the shutdown timeout")]
     DrainTimedOut {
-        /// Which listener.
-        listener: &'static str,
+        /// Which task.
+        task: &'static str,
     },
     /// A role task stopped before shutdown was requested.
     #[error("{task} stopped unexpectedly")]
@@ -127,24 +107,63 @@ pub enum RunError {
     Signal(#[source] std::io::Error),
 }
 
-/// Check that this binary can run the configured roles and build the
-/// header sealer, without touching the network.
+/// What [`preflight`] loads from files.
+pub struct Preflight {
+    /// The header sealer; only the api and worker roles have one.
+    pub sealer: Option<Arc<dyn Sealer>>,
+    /// TLS of the API listener, when the api role runs with TLS.
+    pub api_tls: Option<Tls>,
+    /// TLS of the observability listener.
+    pub observability_tls: Option<Tls>,
+}
+
+/// Load the sealing keys and the TLS certificates without touching the
+/// network.
 ///
 /// # Errors
 ///
-/// Returns [`StartupError::WorkerUnavailable`] when the worker role is
-/// requested, or [`StartupError::Sealing`] for unusable sealing settings.
-pub fn preflight(config: &Config) -> Result<Arc<dyn Sealer>, StartupError> {
-    check_roles(&config.roles)?;
-    config.sealing.build().map_err(StartupError::Sealing)
+/// Returns [`StartupError::Sealing`] for unusable sealing settings and
+/// [`StartupError::Tls`] for unusable TLS settings.
+pub fn preflight(config: &Config) -> Result<Preflight, StartupError> {
+    let api = config.roles.contains(&Role::Api);
+    let sealer = if api || config.roles.contains(&Role::Worker) {
+        Some(
+            config
+                .shared
+                .sealing
+                .build()
+                .map_err(StartupError::Sealing)?,
+        )
+    } else {
+        None
+    };
+    let api_tls = match &config.api.tls {
+        Some(tls) if api => Some(load_tls("api", tls)?),
+        _ => None,
+    };
+    let observability_tls = config
+        .observability
+        .tls
+        .as_ref()
+        .map(|tls| load_tls("observability", tls))
+        .transpose()?;
+    Ok(Preflight {
+        sealer,
+        api_tls,
+        observability_tls,
+    })
 }
 
-/// Reject roles this build cannot run.
-fn check_roles(roles: &BTreeSet<Role>) -> Result<(), StartupError> {
-    if roles.contains(&Role::Worker) {
-        return Err(StartupError::WorkerUnavailable);
-    }
-    Ok(())
+/// Build the TLS context of the listener `name`.
+fn load_tls(name: &'static str, tls: &TlsConfig) -> Result<Tls, StartupError> {
+    let acceptor = listener::acceptor(tls).map_err(|source| StartupError::Tls {
+        listener: name,
+        source,
+    })?;
+    Ok(Tls {
+        acceptor: Arc::new(acceptor),
+        handshake_timeout: tls.handshake_timeout,
+    })
 }
 
 /// The running roles and their listeners.
@@ -153,8 +172,16 @@ pub struct Running {
     api_address: Option<SocketAddr>,
     /// Bound address of the observability listener.
     observability_address: SocketAddr,
+    /// Turns readiness false.
+    ready_trigger: ShutdownTrigger,
+    /// Time between readiness turning false and the roles stopping.
+    shutdown_delay: Duration,
+    /// Time the roles and uploads get to finish once stopping.
+    grace: Duration,
     /// Starts shutdown of the roles.
     roles_trigger: ShutdownTrigger,
+    /// Upload tasks, which outlive requests whose client went away.
+    uploads: UploadTasks,
     /// One task per role.
     roles: JoinSet<(&'static str, Result<(), RunError>)>,
     /// Stops the observability listener once the roles have stopped.
@@ -172,86 +199,131 @@ pub struct Running {
 ///
 /// Returns [`StartupError`] for the first step that fails.
 pub async fn start(config: &Config, validated: Validated) -> Result<Running, StartupError> {
-    let sealer = preflight(config)?;
-    let metrics = Metrics::new().map_err(StartupError::Metrics)?;
-    let random: Arc<dyn RandomSource> = Arc::new(OpensslRandom);
-    let db = config
-        .postgres
-        .connect()
-        .await
-        .map_err(StartupError::Postgres)?;
-    let store = open_store(&config.store, &validated)?;
-    let file_catalog = PostgresFileCatalog::new(
-        db.clone(),
-        validated.files_table.clone(),
-        config.files.tenant_quota_bytes,
-        store.identity(),
-    )
-    .await
-    .map_err(StartupError::FileCatalog)?;
-    let batch_catalog = PostgresBatchCatalog::new(db.clone(), validated.batches_table.clone())
-        .await
-        .map_err(StartupError::BatchCatalog)?;
-    let files = Arc::new(
-        DefaultFileService::new(
-            Arc::new(file_catalog),
-            store,
-            Arc::clone(&random),
-            validated.file_service,
-        )
-        .map_err(StartupError::FileService)?,
-    );
-    let batches = Arc::new(DefaultBatchService::new(
-        Arc::new(batch_catalog),
-        files.clone(),
-        Arc::clone(&random),
+    let Preflight {
         sealer,
-        validated.batch_service.clone(),
-    ));
+        api_tls,
+        observability_tls,
+    } = preflight(config)?;
+    let metrics = Metrics::new().map_err(StartupError::Metrics)?;
+    let services = ServiceSet::start(&validated.shared.services)
+        .await
+        .map_err(StartupError::Services)?;
+    let object_store = services.store.object_store();
+    let tables = &validated.shared.services;
+    let worker_catalog = if validated.worker.is_some() || validated.worker_gc.is_some() {
+        Some(Arc::new(
+            PostgresWorkerCatalog::new(services.db.clone(), tables.batches_table.clone())
+                .await
+                .map_err(StartupError::WorkerCatalog)?,
+        ))
+    } else {
+        None
+    };
+    let files = Arc::clone(&services.files);
+    let worker = match (&validated.worker, &worker_catalog, &sealer) {
+        (Some(worker_config), Some(catalog), Some(sealer)) => {
+            let worker = Worker::start(
+                worker_config,
+                WorkerDeps {
+                    ownership: Arc::clone(catalog) as _,
+                    ledger: Arc::clone(catalog) as _,
+                    files: Arc::clone(&files) as _,
+                    sealer: Arc::clone(sealer),
+                    pass_through_headers: validated.shared.pass_through_headers.clone(),
+                    spill_store: Arc::clone(&object_store),
+                    random: Arc::clone(&services.random),
+                },
+            )
+            .await
+            .map_err(StartupError::Worker)?;
+            metrics
+                .register_worker(worker.metrics())
+                .map_err(StartupError::Metrics)?;
+            Some(worker)
+        }
+        _ => None,
+    };
 
+    let (ready_trigger, not_ready) = ShutdownTrigger::new();
     let (roles_trigger, shutdown) = ShutdownTrigger::new();
+    let uploads = UploadTasks::default();
     let (observability_trigger, observability_shutdown) = ShutdownTrigger::new();
     let mut roles = JoinSet::new();
     let grace = config.api.shutdown_timeout;
 
-    let observability_listener = bind("observability", config.observability.listen).await?;
-    let observability_address = local_address(
+    let observability_listener = bind(
         "observability",
-        &observability_listener,
         config.observability.listen,
-    )?;
+        &config.observability.connections,
+        observability_tls,
+    )
+    .await?;
+    let observability_address =
+        local_address(&observability_listener, config.observability.listen)?;
+    let mut version_tables = vec![
+        file_schema::version_table(&tables.files_table),
+        batch_schema::version_table(&tables.batches_table),
+    ];
+    if worker.is_some() {
+        version_tables.push(worker_schema::worker_version_table(&tables.batches_table));
+    }
     let observability_router = observability::router(ObservabilityState {
         metrics: metrics.clone(),
-        db: db.clone(),
-        version_tables: vec![
-            file_schema::version_table(&validated.files_table),
-            batch_schema::version_table(&validated.batches_table),
-        ],
+        db: services.db.clone(),
+        version_tables,
         readiness_timeout: config.observability.readiness_timeout,
-        shutdown: shutdown.clone(),
+        shutdown: not_ready,
     });
 
     let mut api_address = None;
-    if config.roles.contains(&Role::Api) {
-        let api =
-            Api::new(files.clone(), batches, validated.api.clone()).map_err(StartupError::Api)?;
-        let listener = bind("api", config.api.listen).await?;
-        api_address = Some(local_address("api", &listener, config.api.listen)?);
+    if let (true, Some(sealer)) = (config.roles.contains(&Role::Api), sealer) {
+        let api = services.api(sealer).map_err(StartupError::Services)?;
+        let listener = bind("api", config.api.listen, &config.api.connections, api_tls).await?;
+        api_address = Some(local_address(&listener, config.api.listen)?);
         let router = http::router(ApiState {
             api: Arc::new(api),
-            tenancy: Arc::new(validated.tenancy.clone()),
+            tenancy: Arc::new(validated.shared.tenancy.clone()),
             metrics: metrics.clone(),
-            request_timeout: config.api.request_timeout,
-            max_json_body_bytes: config.api.max_json_body_bytes,
-            upload_body_limit: validated.upload_body_limit,
-            random,
+            request_timeout: validated.shared.limits.request_timeout,
+            max_json_body_bytes: validated.shared.limits.max_json_body_bytes,
+            upload_body_limit: validated.shared.limits.upload_body_limit,
+            random: Arc::clone(&services.random),
+            uploads: uploads.clone(),
         });
         let shutdown = shutdown.clone();
-        roles.spawn(async move { ("api", serve("api", listener, router, shutdown, grace).await) });
+        roles.spawn(async move { ("api", serve(listener, router, shutdown, grace).await) });
+    }
+    if let Some(worker) = worker {
+        let mut stop = shutdown.clone();
+        let run = async move {
+            worker.run(async move { stop.signalled().await }).await;
+            Ok(())
+        };
+        let shutdown = shutdown.clone();
+        roles.spawn(async move { ("worker", within_grace("worker", run, shutdown, grace).await) });
     }
     if config.roles.contains(&Role::Gc) {
         let mut gc = Gc::new(config.gc.interval, metrics.clone());
-        gc.register(Box::new(FileSweep(files)));
+        gc.register(Box::new(FileSweep(files.clone())));
+        if let (Some(settings), Some(catalog)) = (&validated.worker_gc, &worker_catalog) {
+            let spill = SpillStore::new(object_store, &settings.spill_prefix)
+                .map_err(StartupError::SpillStore)?;
+            let worker_gc = WorkerGc::new(
+                Arc::clone(catalog) as _,
+                Arc::clone(catalog) as _,
+                files as _,
+                spill,
+                settings.orphaned_output_grace,
+            );
+            gc.register(Box::new(StrandedLedgerSweep {
+                gc: worker_gc.clone(),
+                limit: settings.limit,
+            }));
+            gc.register(Box::new(OrphanedOutputSweep {
+                gc: worker_gc,
+                limit: settings.limit,
+            }));
+        }
         let shutdown = shutdown.clone();
         roles.spawn(async move {
             gc.run(shutdown).await;
@@ -259,7 +331,6 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         });
     }
     let observability = tokio::spawn(serve(
-        "observability",
         observability_listener,
         observability_router,
         observability_shutdown,
@@ -274,11 +345,15 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
     Ok(Running {
         api_address,
         observability_address,
+        ready_trigger,
+        shutdown_delay: config.api.shutdown_delay,
+        grace,
         roles_trigger,
+        uploads,
         roles,
         observability_trigger,
         observability,
-        db,
+        db: services.db,
     })
 }
 
@@ -295,10 +370,12 @@ impl Running {
         self.observability_address
     }
 
-    /// Run until `signal` resolves or a task stops, then shut down: the
-    /// roles stop first, with listeners draining in-flight requests within
-    /// the shutdown timeout while `/ready` reports not ready, then the
-    /// observability listener stops.
+    /// Run until `signal` resolves or a task stops, then shut down:
+    /// `/ready` reports not ready at once; after a signal the listeners keep
+    /// accepting for the shutdown delay; then the roles stop, listeners
+    /// draining in-flight requests and the worker releasing its batches
+    /// within the shutdown timeout; upload tasks get the same time to
+    /// finish; then the observability listener stops.
     ///
     /// # Errors
     ///
@@ -310,24 +387,38 @@ impl Running {
     ) -> Result<(), RunError> {
         let mut errors = Vec::new();
         let mut observability_done = false;
-        tokio::select! {
+        let signalled = tokio::select! {
             result = signal => {
                 if let Err(error) = result {
                     errors.push(RunError::Signal(error));
                 }
+                true
             }
             Some(joined) = self.roles.join_next() => {
                 errors.push(role_outcome(joined).map_or_else(|error| error, |task| RunError::Exited { task }));
+                false
             }
             joined = &mut self.observability => {
                 observability_done = true;
                 errors.push(listener_outcome(joined).map_or_else(|error| error, |()| RunError::Exited { task: "observability" }));
+                false
             }
+        };
+        self.ready_trigger.trigger();
+        if signalled && !self.shutdown_delay.is_zero() {
+            tracing::info!(delay = ?self.shutdown_delay, "not ready, stopping after the shutdown delay");
+            tokio::time::sleep(self.shutdown_delay).await;
         }
         tracing::info!("shutting down");
         self.roles_trigger.trigger();
         while let Some(joined) = self.roles.join_next().await {
             errors.extend(role_outcome(joined).err());
+        }
+        if tokio::time::timeout(self.grace, self.uploads.idle())
+            .await
+            .is_err()
+        {
+            errors.push(RunError::DrainTimedOut { task: "uploads" });
         }
         self.observability_trigger.trigger();
         if !observability_done {
@@ -376,76 +467,76 @@ fn listener_outcome(
     })
 }
 
-/// Open the configured byte store.
-fn open_store(
-    store: &StoreConfig,
-    validated: &Validated,
-) -> Result<Arc<dyn FileStore>, StartupError> {
-    Ok(match store {
-        StoreConfig::Filesystem(local) => {
-            let stale_after = validated
-                .file_service
-                .stale_write_after()
-                .map_err(StartupError::FileService)?;
-            Arc::new(
-                ObjectStoreFileStore::local(&local.root, stale_after)
-                    .map_err(StartupError::LocalStore)?,
-            )
-        }
-        StoreConfig::S3(settings) => Arc::new(settings.build().map_err(StartupError::CloudStore)?),
-        StoreConfig::Gcs(settings) => Arc::new(settings.build().map_err(StartupError::CloudStore)?),
+/// Bind the listener `name`.
+async fn bind(
+    name: &'static str,
+    address: SocketAddr,
+    connections: &ConnectionsConfig,
+    tls: Option<Tls>,
+) -> Result<Listener, StartupError> {
+    let socket = TcpListener::bind(address)
+        .await
+        .map_err(|source| StartupError::Bind {
+            listener: name,
+            address,
+            source,
+        })?;
+    Ok(Listener {
+        name,
+        socket,
+        connections: connections.clone(),
+        tls,
     })
 }
 
-/// Bind a listener.
-async fn bind(listener: &'static str, address: SocketAddr) -> Result<TcpListener, StartupError> {
-    TcpListener::bind(address)
-        .await
+/// The bound address of a listener configured with `address`.
+fn local_address(bound: &Listener, address: SocketAddr) -> Result<SocketAddr, StartupError> {
+    bound
+        .socket
+        .local_addr()
         .map_err(|source| StartupError::Bind {
-            listener,
+            listener: bound.name,
             address,
             source,
         })
 }
 
-/// The bound address of a listener.
-fn local_address(
-    listener: &'static str,
-    bound: &TcpListener,
-    address: SocketAddr,
-) -> Result<SocketAddr, StartupError> {
-    bound.local_addr().map_err(|source| StartupError::Bind {
-        listener,
-        address,
-        source,
-    })
-}
-
 /// Serve `router` until shutdown, then drain in-flight requests for at most
 /// `grace`.
 async fn serve(
-    listener_name: &'static str,
-    listener: TcpListener,
+    listener: Listener,
     router: Router,
     shutdown: Shutdown,
     grace: Duration,
 ) -> Result<(), RunError> {
-    let mut drain = shutdown.clone();
-    let server = axum::serve(listener, router)
-        .with_graceful_shutdown(async move { drain.signalled().await })
-        .into_future();
-    let mut deadline_shutdown = shutdown;
+    let name = listener.name;
+    let server = listener.serve(router, shutdown.clone());
+    within_grace(
+        name,
+        async move {
+            server.await;
+            Ok(())
+        },
+        shutdown,
+        grace,
+    )
+    .await
+}
+
+/// Run `work`, which stops on its own once `shutdown` fires, giving it at
+/// most `grace` after the signal to finish.
+async fn within_grace(
+    task: &'static str,
+    work: impl Future<Output = Result<(), RunError>>,
+    mut shutdown: Shutdown,
+    grace: Duration,
+) -> Result<(), RunError> {
     let deadline = async move {
-        deadline_shutdown.signalled().await;
+        shutdown.signalled().await;
         tokio::time::sleep(grace).await;
     };
     tokio::select! {
-        result = server => result.map_err(|source| RunError::Serve {
-            listener: listener_name,
-            source,
-        }),
-        () = deadline => Err(RunError::DrainTimedOut {
-            listener: listener_name,
-        }),
+        result = work => result,
+        () = deadline => Err(RunError::DrainTimedOut { task }),
     }
 }

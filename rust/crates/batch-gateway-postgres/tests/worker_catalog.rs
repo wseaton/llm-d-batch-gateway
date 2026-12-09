@@ -298,7 +298,13 @@ async fn concurrent_claims_are_disjoint() {
     let mut seen = BTreeSet::new();
     let mut total = 0;
     while let Some(claimed) = tasks.join_next().await {
-        for owned in claimed.unwrap() {
+        let claimed = claimed.unwrap();
+        assert!(
+            claimed.len() <= 15,
+            "a claim took {} batches",
+            claimed.len()
+        );
+        for owned in claimed {
             total += 1;
             assert!(
                 seen.insert(owned.info.id.clone()),
@@ -312,8 +318,104 @@ async fn concurrent_claims_are_disjoint() {
         total += 1;
         assert!(seen.insert(owned.info.id));
     }
+    assert!(h.claim(&worker(), 100).await.is_empty());
     assert_eq!(total, 60);
     assert_eq!(seen.len(), 60);
+}
+
+#[tokio::test]
+async fn an_unreadable_batch_is_failed_and_the_rest_are_claimed() {
+    let h = Harness::new().await;
+    h.create(1, "1h").await;
+    h.create(2, "24h").await;
+    let metadata = (0..17)
+        .map(|i| format!("\"k{i}\":\"v\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    h.exec(&format!(
+        "UPDATE {{b}} SET metadata = '{{{metadata}}}'::jsonb WHERE id = '{}'",
+        bid(1)
+    ))
+    .await;
+    let w = worker();
+    let claimed = h.claim(&w, 10).await;
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|o| o.info.id.clone())
+            .collect::<Vec<_>>(),
+        [bid(2)],
+        "a healthy batch behind an unreadable one is still claimed"
+    );
+    let (status, worker_id, epoch, ..) = h.row(&bid(1)).await;
+    assert_eq!(
+        (status.as_str(), worker_id, epoch),
+        ("failed", None, 2),
+        "the unreadable batch is failed and released"
+    );
+    let (code, failed): (String, bool) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT errors->0->>'code', failed_at IS NOT NULL FROM {} WHERE id = $1",
+        h.table()
+    )))
+    .bind(bid(1).as_str())
+    .fetch_one(&h.pg.pool)
+    .await
+    .unwrap();
+    assert_eq!((code.as_str(), failed), ("batch_unreadable", true));
+    assert!(h.claim(&worker(), 10).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opposite_order_ledger_writes_do_not_deadlock() {
+    let h = Harness::new().await;
+    h.started(1, 400).await;
+    for _ in 0..20 {
+        let lines = h.worker.dispatchable(&bid(1), None, 10_000).await.unwrap();
+        let forward: Vec<TokenAssignment> = lines
+            .iter()
+            .map(|line| TokenAssignment {
+                ordinal: line.ordinal,
+                current: line.token.clone(),
+                next: token(),
+            })
+            .collect();
+        let backward: Vec<TokenAssignment> = lines
+            .iter()
+            .rev()
+            .map(|line| TokenAssignment {
+                ordinal: line.ordinal,
+                current: line.token.clone(),
+                next: token(),
+            })
+            .collect();
+        let (a, b) = (Arc::clone(&h.worker), Arc::clone(&h.worker));
+        let first = tokio::spawn(async move { a.assign(&bid(1), &forward).await });
+        let second = tokio::spawn(async move { b.assign(&bid(1), &backward).await });
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let mut all: Vec<u64> = first.into_iter().chain(second).collect();
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            (0..400).collect::<Vec<_>>(),
+            "every line takes exactly one of the two tokens"
+        );
+        let held = h.worker.dispatchable(&bid(1), None, 10_000).await.unwrap();
+        let forward: Vec<Enqueued> = held
+            .iter()
+            .map(|line| Enqueued {
+                ordinal: line.ordinal,
+                token: line.token.clone().unwrap(),
+            })
+            .collect();
+        let backward: Vec<Enqueued> = forward.iter().rev().cloned().collect();
+        let (a, b) = (Arc::clone(&h.worker), Arc::clone(&h.worker));
+        let first = tokio::spawn(async move { a.mark_enqueued(&bid(1), &forward).await });
+        let second = tokio::spawn(async move { b.mark_enqueued(&bid(1), &backward).await });
+        let moved = first.await.unwrap().unwrap() + second.await.unwrap().unwrap();
+        assert_eq!(moved, 400);
+        h.exec("UPDATE {r} SET state = 'assigned'").await;
+    }
 }
 
 #[tokio::test]
@@ -689,13 +791,14 @@ async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
     changed[0].custom_id = "other".to_owned();
     h.worker.insert_lines(&bid(1), &changed).await.unwrap();
     h.worker.insert_lines(&bid(1), &[]).await.unwrap();
-    let pending = h.worker.dispatchable(&bid(1), None, 10).await.unwrap();
-    assert_eq!(pending.len(), 5);
-    assert_eq!(pending[0].request_id, lines[0].request_id);
-    assert_eq!(pending[0].model.as_deref(), Some("m"));
-    assert_eq!(pending[1].model, None);
-    assert!(pending.iter().all(|l| l.token.is_none() && l.attempts == 0));
-
+    assert!(
+        h.worker
+            .dispatchable(&bid(1), None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing to dispatch while validating"
+    );
     let early = TokenAssignment {
         ordinal: 0,
         current: None,
@@ -713,6 +816,13 @@ async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
         .transition(&lease, &Transition::Start { total: 5 })
         .await
         .unwrap();
+    let pending = h.worker.dispatchable(&bid(1), None, 10).await.unwrap();
+    assert_eq!(pending.len(), 5);
+    assert_eq!(pending[0].request_id, lines[0].request_id);
+    assert_eq!(pending[0].model.as_deref(), Some("m"));
+    assert_eq!(pending[1].model, None);
+    assert!(pending.iter().all(|l| l.token.is_none() && l.attempts == 0));
+
     let (t0, t1, t2) = (token(), token(), token());
     let assigned = h
         .worker
@@ -816,23 +926,156 @@ async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
             pending: 3,
             assigned: 1,
             enqueued: 1,
+            status: Some(BatchStatus::InProgress),
         }
     );
-    let submitted = h.worker.submitted(&bid(1), None, 10).await.unwrap();
     assert_eq!(
-        submitted,
-        [
-            (0, lines[0].request_id.clone()),
-            (1, lines[1].request_id.clone())
-        ]
+        h.worker.progress(&bid(77)).await.unwrap(),
+        LedgerProgress::default(),
+        "an unknown batch has no status"
     );
-    assert_eq!(
+    assert!(
         h.worker
-            .submitted(&bid(1), Some(0), 10)
+            .stopped(&bid(1), None, 10)
             .await
             .unwrap()
-            .len(),
+            .is_empty()
+    );
+    h.worker
+        .fail_lines(&bid(1), &[1], "dispatch_failed", "x")
+        .await
+        .unwrap();
+    assert_eq!(
+        h.worker
+            .fail_unfinished(&bid(1), BATCH_CANCELLED, "c")
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        h.worker.stopped(&bid(1), None, 10).await.unwrap(),
+        [(0, lines[0].request_id.clone())],
+        "only stopped lines that hold a token may still be queued"
+    );
+    assert!(
+        h.worker
+            .stopped(&bid(1), Some(0), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn text_with_nul_never_fails_a_ledger_write() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let lease = h.claim(&worker(), 1).await.remove(0).lease;
+    let lines = vec![
+        NewLine {
+            ordinal: 0,
+            custom_id: "a\0b".to_owned(),
+            request_id: BatchRequestId::derive(&bid(1), "a\0b"),
+            model: Some("m\0".to_owned()),
+        },
+        NewLine {
+            ordinal: 1,
+            custom_id: "c".to_owned(),
+            request_id: BatchRequestId::derive(&bid(1), "c"),
+            model: None,
+        },
+        NewLine {
+            ordinal: 2,
+            custom_id: "d".to_owned(),
+            request_id: BatchRequestId::derive(&bid(1), "d"),
+            model: None,
+        },
+    ];
+    h.worker.insert_lines(&bid(1), &lines).await.unwrap();
+    h.worker
+        .transition(&lease, &Transition::Start { total: 3 })
+        .await
+        .unwrap();
+    let pending = h.worker.dispatchable(&bid(1), None, 10).await.unwrap();
+    assert_eq!(pending[0].model.as_deref(), Some("m\u{fffd}"));
+    let keys = enqueue_all(&h, &bid(1)).await;
+    assert_eq!(
+        h.worker
+            .fail_lines(&bid(1), &[0], "model_not_found\0", "model `m\0`")
+            .await
+            .unwrap(),
         1
+    );
+    let recorded = h
+        .worker
+        .checkpoint(&[
+            LineResult {
+                request_id: keys[1].0.clone(),
+                token: keys[1].1.clone(),
+                outcome: LineOutcome::Error {
+                    code: "INFERENCE_ERROR".to_owned(),
+                    message: "upstream said \0".to_owned(),
+                },
+            },
+            LineResult {
+                request_id: keys[2].0.clone(),
+                token: keys[2].1.clone(),
+                outcome: LineOutcome::Response {
+                    status_code: 200,
+                    request_id: "up\0".to_owned(),
+                    body: ResponseBody::Inline(b"{}".to_vec().into()),
+                },
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(recorded, [true, true]);
+    let errors = h
+        .worker
+        .finished(&bid(1), FinishedKind::Errors, None, 10, u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(errors[0].custom_id, "a\u{fffd}b");
+    assert_eq!(
+        errors[0].outcome,
+        LineOutcome::Error {
+            code: "model_not_found\u{fffd}".to_owned(),
+            message: "model `m\u{fffd}`".to_owned(),
+        }
+    );
+    assert_eq!(
+        errors[1].outcome,
+        LineOutcome::Error {
+            code: "INFERENCE_ERROR".to_owned(),
+            message: "upstream said \u{fffd}".to_owned(),
+        }
+    );
+    let responses = h
+        .worker
+        .finished(&bid(1), FinishedKind::Responses, None, 10, u64::MAX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &responses[0].outcome,
+        LineOutcome::Response { request_id, .. } if request_id == "up\u{fffd}"
+    ));
+}
+
+#[tokio::test]
+async fn lines_are_only_inserted_while_validating() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    h.exec("UPDATE {b} SET status = 'cancelled', cancelling_at = created_at, cancelled_at = created_at")
+        .await;
+    h.worker
+        .insert_lines(&bid(1), &new_lines(1, 3))
+        .await
+        .unwrap();
+    assert!(h.worker.stranded(10).await.unwrap().is_empty());
+    assert_eq!(
+        h.worker.summary(&bid(1)).await.unwrap(),
+        LedgerSummary::default(),
+        "a terminal batch gets no lines back"
     );
 }
 
@@ -889,7 +1132,7 @@ async fn checkpoints_record_the_first_result_once() {
 
     let responses = h
         .worker
-        .finished(&bid(1), FinishedKind::Responses, None, 10)
+        .finished(&bid(1), FinishedKind::Responses, None, 10, u64::MAX)
         .await
         .unwrap();
     assert_eq!(
@@ -901,18 +1144,41 @@ async fn checkpoints_record_the_first_result_once() {
     assert_eq!(responses[0].request_id, keys[0].0);
     let errors = h
         .worker
-        .finished(&bid(1), FinishedKind::Errors, None, 10)
+        .finished(&bid(1), FinishedKind::Errors, None, 10, u64::MAX)
         .await
         .unwrap();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].outcome, error("DEADLINE_EXCEEDED"));
     let page = h
         .worker
-        .finished(&bid(1), FinishedKind::Responses, Some(0), 1)
+        .finished(&bid(1), FinishedKind::Responses, Some(0), 1, u64::MAX)
         .await
         .unwrap();
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].ordinal, 1);
+    let ordinals = |page: Vec<batch_gateway_core::batches::ledger::FinishedLine>| {
+        page.iter().map(|l| l.ordinal).collect::<Vec<_>>()
+    };
+    for (after, max_bytes, expected) in [
+        (None, 1, vec![0]),
+        (None, 7, vec![0]),
+        (None, 8, vec![0, 1]),
+        (None, 20, vec![0, 1, 4]),
+        (Some(0), 1, vec![1]),
+        (Some(1), 1, vec![4]),
+        (Some(4), 1, vec![]),
+    ] {
+        assert_eq!(
+            ordinals(
+                h.worker
+                    .finished(&bid(1), FinishedKind::Responses, after, 10, max_bytes)
+                    .await
+                    .unwrap()
+            ),
+            expected,
+            "after {after:?}, budget {max_bytes}: the line crossing the budget closes the page"
+        );
+    }
     assert_eq!(
         h.worker.summary(&bid(1)).await.unwrap(),
         LedgerSummary {
@@ -945,7 +1211,7 @@ async fn spilled_bodies_are_recorded_by_key() {
         .unwrap();
     let lines = h
         .worker
-        .finished(&bid(1), FinishedKind::Responses, None, 10)
+        .finished(&bid(1), FinishedKind::Responses, None, 10, u64::MAX)
         .await
         .unwrap();
     assert_eq!(lines[0].outcome, spilled);
@@ -1044,7 +1310,10 @@ async fn unfinished_lines_are_failed_in_bulk() {
     assert_eq!((completed, failed_count), (1, 4));
     assert_eq!(
         h.worker.progress(&bid(1)).await.unwrap(),
-        LedgerProgress::default()
+        LedgerProgress {
+            status: Some(BatchStatus::Cancelling),
+            ..LedgerProgress::default()
+        }
     );
     assert_eq!(
         h.worker
@@ -1060,7 +1329,7 @@ async fn unfinished_lines_are_failed_in_bulk() {
     );
     let errors = h
         .worker
-        .finished(&bid(1), FinishedKind::Errors, None, 10)
+        .finished(&bid(1), FinishedKind::Errors, None, 10, u64::MAX)
         .await
         .unwrap();
     assert_eq!(
@@ -1349,14 +1618,14 @@ async fn ledger_statements_use_their_indexes() {
         ),
         (
             h.worker.finished_statement(FinishedKind::Responses),
-            "text, bigint, bigint",
-            format!("{batch}, -1, 100"),
+            "text, bigint, bigint, bigint",
+            format!("{batch}, -1, 100, 1048576"),
             &pkey,
         ),
         (
             h.worker.finished_statement(FinishedKind::Errors),
-            "text, bigint, bigint",
-            format!("{batch}, 100, 100"),
+            "text, bigint, bigint, bigint",
+            format!("{batch}, 100, 100, 1048576"),
             &pkey,
         ),
         (

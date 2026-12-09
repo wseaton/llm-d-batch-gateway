@@ -1,0 +1,46 @@
+# Creates the gateway bucket with the e2e-s3 credentials. Idempotent.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seaweedfs-bucket
+  labels:
+    app.kubernetes.io/name: seaweedfs-bucket
+    app.kubernetes.io/part-of: batch-gateway-e2e
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seaweedfs-bucket
+        app.kubernetes.io/part-of: batch-gateway-e2e
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: create-bucket
+          image: ghcr.io/chrislusf/seaweedfs:4.47
+          command: ["sh", "-ec"]
+          args:
+            - |
+              code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+                --aws-sigv4 "aws:amz:us-east-1:s3" \
+                --user "$ACCESS_KEY_ID:$SECRET_ACCESS_KEY" \
+                "http://seaweedfs:8333/$BUCKET")
+              case "$code" in
+                200|409) echo "bucket $BUCKET ready (HTTP $code)" ;;
+                *) echo "create bucket $BUCKET: HTTP $code" >&2; exit 1 ;;
+              esac
+          env:
+            - name: BUCKET
+              value: batch-files
+            - name: ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: {name: e2e-s3, key: access-key-id}
+            - name: SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: e2e-s3, key: secret-access-key}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false

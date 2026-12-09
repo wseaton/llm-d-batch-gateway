@@ -149,6 +149,33 @@ async fn routing_and_owner_errors_are_openai_envelopes() {
     let id = generated.headers()["x-request-id"].to_str().unwrap();
     assert_eq!(id.len(), 32);
     assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    let longest = "r".repeat(128);
+    for (sent, kept) in [
+        (vec![longest.clone()], true),
+        (vec!["r".repeat(129)], false),
+        (vec!["has space".to_owned()], false),
+        (vec!["semi;colon".to_owned()], false),
+        (vec!["a".to_owned(), "b".to_owned()], false),
+    ] {
+        let mut request = gateway.get("t1", "/v1/files");
+        for value in &sent {
+            request = request.header("x-request-id", value);
+        }
+        let response = request.send().await.unwrap();
+        let echoed = response
+            .headers()
+            .get_all("x-request-id")
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(echoed.len(), 1, "{sent:?}");
+        let echoed = echoed[0].to_str().unwrap();
+        if kept {
+            assert_eq!(echoed, sent[0]);
+        } else {
+            assert_eq!(echoed.len(), 32, "{sent:?} became {echoed}");
+            assert!(echoed.chars().all(|c| c.is_ascii_hexdigit()), "{echoed}");
+        }
+    }
     gateway.stop().await;
 }
 
@@ -192,6 +219,13 @@ async fn a_default_tenant_admits_requests_without_the_header() {
     )
     .await;
     assert_eq!(other["data"], serde_json::json!([]));
+    assert!(
+        gateway
+            .metrics()
+            .await
+            .contains("batch_gateway_default_tenant_requests_total 1"),
+        "only the request without the header counts"
+    );
     gateway.stop().await;
 }
 
@@ -314,6 +348,115 @@ async fn shutdown_lets_an_in_flight_download_finish() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shutdown_delay_keeps_accepting_while_not_ready() {
+    let postgres = Postgres::start().await;
+    let mut gateway = Gateway::start(
+        &postgres,
+        Options {
+            shutdown_delay: 3,
+            ..Options::default()
+        },
+    )
+    .await;
+    let running = gateway.running.take().unwrap();
+    let stopping = tokio::spawn(running.shutdown());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ready = gateway
+        .client
+        .get(format!("{}/ready", gateway.obs))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json(ready, 503).await["reason"], "shutting down");
+    let fresh = reqwest::Client::new();
+    json(
+        fresh
+            .get(format!("{}/v1/files", gateway.api))
+            .header(TENANT_HEADER, "t1")
+            .send()
+            .await
+            .unwrap(),
+        200,
+    )
+    .await;
+    assert!(
+        !stopping.is_finished(),
+        "the listeners closed before the delay"
+    );
+    tokio::time::timeout(Duration::from_secs(10), stopping)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        reqwest::Client::new()
+            .get(format!("{}/health", gateway.api))
+            .send()
+            .await
+            .is_err(),
+        "the API listener is closed after the delay"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gc_only_process_starts_without_sealing_keys() {
+    let postgres = Postgres::start().await;
+    let dir = TempDir::new();
+    let text = config_text(
+        &postgres.url,
+        dir.path(),
+        &Options {
+            roles: "[gc]",
+            ..Options::default()
+        },
+    );
+    let text = &text[..text.find("sealing:").unwrap()];
+    let config = batch_gateway::config::Config::parse(text, |_name| None).unwrap();
+    let validated = config.validate().unwrap();
+    let running = batch_gateway::app::start(&config, validated).await.unwrap();
+    assert!(running.api_address().is_none());
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_for_uploads_whose_client_went_away() {
+    let postgres = Postgres::start().await;
+    let mut gateway = Gateway::start(&postgres, Options::default()).await;
+    let (sender, body) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, std::io::Error>>();
+    sender
+        .unbounded_send(Ok(b"--b\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.jsonl\"\r\n\r\n{\"x\": 1}\n"
+            .to_vec()))
+        .unwrap();
+    let upload = tokio::spawn(
+        gateway
+            .post("t1", "/v1/files")
+            .header("content-type", "multipart/form-data; boundary=b")
+            .body(reqwest::Body::wrap_stream(body))
+            .send(),
+    );
+    let pool = sqlx::PgPool::connect(&postgres.url).await.unwrap();
+    let states = || async {
+        sqlx::query_scalar::<_, String>("SELECT state FROM batch_gateway_files")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    common::eventually("the pending upload", || async {
+        states().await == ["pending"]
+    })
+    .await;
+    upload.abort();
+    drop(sender);
+    gateway.running.take().unwrap().shutdown().await.unwrap();
+    assert_eq!(
+        states().await,
+        ["failed"],
+        "the upload task marked the file failed before the database closed"
+    );
+    pool.close().await;
+}
+
 /// Run the binary with `args` and the configuration `text`.
 fn run_binary(text: &str, args: &[&str]) -> std::process::Output {
     let dir = TempDir::new();
@@ -340,10 +483,71 @@ fn check_validates_the_configuration_and_exits() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty());
 
+    let without_sealing = valid[..valid.find("sealing:").unwrap()].to_owned();
+    let output = run_binary(
+        &without_sealing.replace("roles: [api]", "roles: [gc]"),
+        &["--check"],
+    );
+    assert!(
+        output.status.success(),
+        "a gc-only process needs no keys: {output:?}"
+    );
+
+    let output = run_binary(
+        &format!("{without_sealing}sealing:\n  enabled: false\n"),
+        &["--check"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("sealing is disabled"), "{stderr}");
+
+    let output = run_binary(
+        &valid.replace(
+            "pass_through_headers: []",
+            "pass_through_headers: [Connection]",
+        ),
+        &["--check"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("configured pass-through header is hop-by-hop or framing"),
+        "{stderr}"
+    );
+
+    let shared_key = TempDir::new();
+    let shared = config_text(
+        "postgres://u:p@127.0.0.1:1/x",
+        shared_key.path(),
+        &Options::default(),
+    );
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            shared_key.path().join("sealing.key"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    let output = run_binary(&shared, &["--check"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("sealing key file is accessible by"),
+        "{stderr}"
+    );
+
     for (text, expected) in [
         (
             valid.replace("roles: [api]", "roles: [api, worker]"),
-            "worker role is not available in this build",
+            "roles include worker but the configuration has no `worker` section",
+        ),
+        (
+            format!(
+                "{}worker:\n  routing: {{models: {{m: {{queue: q}}}}}}\n  transport: {{kind: redis, url: redis://r, result_queue: \"\"}}\n",
+                valid.replace("roles: [api]", "roles: [api, worker]")
+            ),
+            "invalid worker settings",
         ),
         (
             valid.replace("roles: [api]", "roles: []"),

@@ -1,4 +1,6 @@
 target
 **/target
+deploy
+**/*.key
 difftest/sdk
 **/.venv

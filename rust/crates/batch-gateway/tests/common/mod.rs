@@ -125,12 +125,18 @@ pub struct Options {
     pub default_tenant: Option<&'static str>,
     /// `api.max_json_body_bytes`.
     pub max_json_body_bytes: u64,
+    /// `api.shutdown_delay`.
+    pub shutdown_delay: u64,
     /// `api.shutdown_timeout`.
     pub shutdown_timeout: u64,
     /// `gc.interval`.
     pub gc_interval: u64,
     /// `batches.pass_through_headers`.
     pub pass_through_headers: &'static str,
+    /// Further `api` settings, as YAML indented by two spaces.
+    pub api_settings: String,
+    /// Further `observability` settings, as YAML indented by two spaces.
+    pub observability_settings: String,
 }
 
 impl Default for Options {
@@ -142,9 +148,12 @@ impl Default for Options {
             default_expires_after: None,
             default_tenant: None,
             max_json_body_bytes: 16 * 1024,
+            shutdown_delay: 0,
             shutdown_timeout: 30,
             gc_interval: 1,
             pass_through_headers: "[]",
+            api_settings: String::new(),
+            observability_settings: String::new(),
         }
     }
 }
@@ -177,10 +186,11 @@ pub fn config_text(postgres_url: &str, dir: &Path, options: &Options) -> String 
 api:
   listen: 127.0.0.1:0
   max_json_body_bytes: {max_json}
+  shutdown_delay: {delay}
   shutdown_timeout: {shutdown}
-observability:
+{api_settings}observability:
   listen: 127.0.0.1:0
-tenancy:
+{observability_settings}tenancy:
   header: {TENANT_HEADER}
 {default_tenant}postgres:
   url: {postgres_url}
@@ -203,6 +213,7 @@ logging:
 {sealing}",
         roles = options.roles,
         max_json = options.max_json_body_bytes,
+        delay = options.shutdown_delay,
         shutdown = options.shutdown_timeout,
         root = root.display(),
         max_file = options.max_file_bytes,
@@ -210,6 +221,8 @@ logging:
         headers = options.pass_through_headers,
         gc = options.gc_interval,
         sealing = sealing_section(dir),
+        api_settings = options.api_settings,
+        observability_settings = options.observability_settings,
     )
 }
 

@@ -1,0 +1,173 @@
+{{- $secretFiles := include "batch-gateway.secretFiles" . | fromJson }}
+{{- $sealingSecret := include "batch-gateway.sealingSecretName" . }}
+{{- $apiPort := include "batch-gateway.apiPort" . }}
+{{- $observabilityPort := include "batch-gateway.observabilityPort" . }}
+{{- $secretsChecksum := toJson (list .Values.secretFiles .Values.devSecrets .Values.sealing) | sha256sum }}
+{{- range $name, $deployment := include "batch-gateway.deployments" . | fromJson }}
+{{- $component := include "batch-gateway.componentName" (dict "root" $ "name" $name) }}
+{{- $hasApi := has "api" $deployment.roles }}
+{{- $preStop := include "batch-gateway.preStopSleepSeconds" (dict "root" $ "deployment" $deployment) | int }}
+{{- $podAnnotations := merge (dict) ($deployment.podAnnotations | default dict) $.Values.podAnnotations }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $component }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "batch-gateway.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  replicas: {{ hasKey $deployment "replicas" | ternary $deployment.replicas 1 | int }}
+  selector:
+    matchLabels:
+      {{- include "batch-gateway.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $name }}
+  template:
+    metadata:
+      labels:
+        {{- include "batch-gateway.selectorLabels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $name }}
+        {{- if $hasApi }}
+        batch-gateway.llm-d.ai/api: "true"
+        {{- end }}
+        {{- with $.Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include "batch-gateway.configDocument" (dict "root" $ "deployment" $deployment) | sha256sum }}
+        checksum/secrets: {{ $secretsChecksum }}
+        {{- with $podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "batch-gateway.serviceAccountName" $ }}
+      automountServiceAccountToken: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ include "batch-gateway.terminationGracePeriodSeconds" (dict "root" $ "deployment" $deployment) }}
+      {{- with ($deployment.nodeSelector | default $.Values.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ($deployment.tolerations | default $.Values.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ($deployment.affinity | default $.Values.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ($deployment.topologySpreadConstraints | default $.Values.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: batch-gateway
+          image: {{ include "batch-gateway.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/batch-gateway/config/config.yaml
+          {{- if or $secretFiles $.Values.extraEnv $deployment.extraEnv }}
+          env:
+            {{- range $variable, $ref := $secretFiles }}
+            - name: {{ $variable }}_FILE
+              value: {{ printf "%s/%s" $.Values.secretMountPath $variable }}
+            {{- end }}
+            {{- with $.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $deployment.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          ports:
+            {{- if $hasApi }}
+            - name: api
+              containerPort: {{ $apiPort }}
+              protocol: TCP
+            {{- end }}
+            - name: observability
+              containerPort: {{ $observabilityPort }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /health
+              port: observability
+            {{- toYaml $.Values.probes.startup | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: observability
+            {{- toYaml $.Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: observability
+            {{- toYaml $.Values.probes.readiness | nindent 12 }}
+          {{- if gt $preStop 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ $preStop }}
+          {{- end }}
+          {{- with $deployment.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/batch-gateway/config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $secretFiles }}
+            - name: secret-files
+              mountPath: {{ $.Values.secretMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if $sealingSecret }}
+            - name: sealing
+              mountPath: {{ $.Values.sealing.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- with $.Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $component }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if $secretFiles }}
+        - name: secret-files
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- range $variable, $ref := $secretFiles }}
+              - secret:
+                  name: {{ $ref.secretName }}
+                  items:
+                    - key: {{ $ref.key }}
+                      path: {{ $variable }}
+              {{- end }}
+        {{- end }}
+        {{- if $sealingSecret }}
+        - name: sealing
+          secret:
+            secretName: {{ $sealingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- with $.Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

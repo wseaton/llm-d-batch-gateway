@@ -1,5 +1,19 @@
 //! Stable error codes the worker writes into batch errors and error files.
 
+use std::borrow::Cow;
+
+/// Most characters of client or upstream text quoted in one error message.
+pub(crate) const MAX_QUOTED_CHARS: usize = 256;
+
+/// `text` for quoting in an error message: at most [`MAX_QUOTED_CHARS`]
+/// characters, with `...` appended when it was cut.
+pub(crate) fn excerpt(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(MAX_QUOTED_CHARS) {
+        Some((cut, _)) => Cow::Owned(format!("{}...", text.get(..cut).unwrap_or_default())),
+        None => Cow::Borrowed(text),
+    }
+}
+
 /// The input file is missing, deleted, expired or unreadable.
 pub(crate) const INPUT_FILE_UNAVAILABLE: &str = "input_file_unavailable";
 
@@ -17,6 +31,20 @@ pub(crate) const MODEL_NOT_FOUND: &str = "model_not_found";
 
 /// The transport refused the line's request on every attempt.
 pub(crate) const DISPATCH_FAILED: &str = "dispatch_failed";
+
+/// Processing of the batch failed for good.
+pub(crate) const PROCESSING_FAILED: &str = "processing_failed";
+
+/// Message of a batch failed with [`PROCESSING_FAILED`].
+pub(crate) const PROCESSING_FAILED_MESSAGE: &str =
+    "the batch could not be processed; requests that finished are in the output and error files";
+
+/// Message of lines failed with `batch_failed`.
+pub(crate) const BATCH_FAILED_MESSAGE: &str =
+    "This request was not executed because processing of the batch failed.";
+
+/// Message of a line whose spilled response body is missing.
+pub(crate) const RESPONSE_BODY_LOST_MESSAGE: &str = "the inference response body was lost";
 
 /// Message of lines failed with [`INPUT_FILE_UNAVAILABLE`].
 pub(crate) const INPUT_FILE_UNAVAILABLE_MESSAGE: &str =
@@ -36,3 +64,21 @@ pub(crate) const BATCH_EXPIRED_MESSAGE: &str =
 /// Message of lines failed with `batch_cancelled`.
 pub(crate) const BATCH_CANCELLED_MESSAGE: &str =
     "This request was not executed because the batch was cancelled.";
+
+#[cfg(test)]
+mod tests {
+    use crate::codes::{MAX_QUOTED_CHARS, excerpt};
+
+    #[test]
+    fn excerpts_cut_long_text_on_a_character_boundary() {
+        assert_eq!(excerpt("short"), "short");
+        let exact = "\u{e9}".repeat(MAX_QUOTED_CHARS);
+        assert_eq!(excerpt(&exact), exact);
+        let long = "\u{e9}".repeat(MAX_QUOTED_CHARS + 1);
+        assert_eq!(
+            excerpt(&long),
+            format!("{}...", "\u{e9}".repeat(MAX_QUOTED_CHARS))
+        );
+        assert_eq!(excerpt(&"x".repeat(8 << 20)).len(), MAX_QUOTED_CHARS + 3);
+    }
+}

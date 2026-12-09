@@ -12,20 +12,32 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+praxis-e2e = []
+
 [dependencies]
 async-trait = { workspace = true }
+batch-gateway-config = { workspace = true }
 batch-gateway-core = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
+multer = { workspace = true }
 praxis-filter = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 batch-gateway-postgres = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 testcontainers = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "process"] }
+
+[[test]]
+name = "praxis_e2e"
+required-features = ["praxis-e2e"]

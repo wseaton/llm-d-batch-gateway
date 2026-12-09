@@ -1,12 +1,22 @@
 //! Result collection: lease results from the shared result route, record
 //! them in the ledger in one transaction per receive, and acknowledge every
 //! delivery once that transaction committed.
+//!
+//! A checkpoint the ledger refuses as non-retryable is split: each result
+//! is recorded on its own, and a result the ledger still refuses is
+//! recorded as `invalid_response` instead, so one bad result cannot hold
+//! back the others or come back forever.
 
 use std::{collections::HashMap, sync::Arc};
 
-use batch_gateway_core::batches::{
-    ledger::{BatchRequestId, DispatchToken, LineOutcome, LineResult, ResponseBody},
-    model::BatchId,
+use batch_gateway_core::{
+    batches::{
+        ledger::{
+            BatchRequestId, DispatchToken, LedgerError, LineOutcome, LineResult, ResponseBody,
+        },
+        model::BatchId,
+    },
+    files::catalog::BackendFailure,
 };
 use llm_d_async_producer::producer::{Delivery, Producer, ProducerError};
 use tokio::sync::watch;
@@ -14,7 +24,7 @@ use tokio::sync::watch;
 use crate::{
     batch::{StepError, chain},
     metrics::Counter,
-    results::outcome,
+    results::{INVALID_RESPONSE, outcome},
     worker::Context,
 };
 
@@ -43,10 +53,17 @@ pub(crate) async fn run(context: Arc<Context>, mut stopped: watch::Receiver<bool
         );
         let recorded = tokio::select! {
             recorded = record(&context, &deliveries) => recorded,
-            () = renew_leases(&context, producer.as_ref(), &deliveries) => Ok(()),
+            never = renew_leases(&context, producer.as_ref(), &deliveries) => match never {},
         };
         match recorded {
-            Ok(()) => acknowledge(producer.as_ref(), &deliveries).await,
+            Ok(acks) => {
+                let acked: Vec<&Delivery> = deliveries
+                    .iter()
+                    .zip(acks)
+                    .filter_map(|(delivery, ack)| ack.then_some(delivery))
+                    .collect();
+                acknowledge(producer.as_ref(), &acked).await;
+            }
             Err(error) => {
                 tracing::warn!(error = %chain(&error), deliveries = deliveries.len(), "recording results failed, leaving them for redelivery");
                 tokio::time::sleep(context.settings.retry_backoff).await;
@@ -56,8 +73,12 @@ pub(crate) async fn run(context: Arc<Context>, mut stopped: watch::Receiver<bool
 }
 
 /// Keep the leases of `deliveries` alive while they are being recorded.
-async fn renew_leases(context: &Context, producer: &dyn Producer, deliveries: &[Delivery]) {
-    let interval = context.result_lease / 3;
+async fn renew_leases(
+    context: &Context,
+    producer: &dyn Producer,
+    deliveries: &[Delivery],
+) -> std::convert::Infallible {
+    let interval = context.settings.result_lease / 3;
     loop {
         tokio::time::sleep(interval).await;
         for delivery in deliveries {
@@ -70,26 +91,70 @@ async fn renew_leases(context: &Context, producer: &dyn Producer, deliveries: &[
 
 /// A parsed result of a delivery.
 struct Parsed {
+    /// Index of the delivery.
+    delivery: usize,
     /// The line and generation it answers.
     result: LineResult,
     /// Spill key written for its body.
     spilled: Option<String>,
 }
 
-/// Map deliveries to ledger results, spill large bodies and record them in
-/// one checkpoint. Spilled bodies that were not recorded are deleted.
-async fn record(context: &Context, deliveries: &[Delivery]) -> Result<(), StepError> {
+/// Message of a line whose result did not parse.
+const UNPARSABLE_MESSAGE: &str = "the inference result could not be parsed";
+
+/// Message of a line whose result the ledger refused.
+const UNRECORDABLE_MESSAGE: &str = "the inference result could not be recorded";
+
+/// Whether `error` would fail the same way on every attempt.
+fn deterministic(error: &LedgerError) -> bool {
+    match error {
+        LedgerError::Backend(error) => error.failure == BackendFailure::NonRetryable,
+    }
+}
+
+/// Map deliveries to ledger results, spill large bodies and record them.
+/// Returns, per delivery, whether to acknowledge it. Spilled bodies that
+/// were not recorded are deleted.
+///
+/// # Errors
+///
+/// A retryable failure; nothing was recorded and nothing is to be
+/// acknowledged.
+async fn record(context: &Context, deliveries: &[Delivery]) -> Result<Vec<bool>, StepError> {
+    let mut acks = vec![true; deliveries.len()];
     let mut parsed = Vec::with_capacity(deliveries.len());
-    for delivery in deliveries {
+    for (index, delivery) in deliveries.iter().enumerate() {
         match &delivery.result {
             Err(unparsable) => {
                 context.metrics.add(Counter::ResultsUnparsable, 1);
+                let request_id = unparsable
+                    .id
+                    .as_ref()
+                    .and_then(|id| id.as_str().parse::<BatchRequestId>().ok());
+                let token = unparsable
+                    .request_token
+                    .as_ref()
+                    .and_then(|token| token.as_str().parse::<DispatchToken>().ok());
                 tracing::warn!(
                     request_id = unparsable.id.as_ref().map(|id| id.as_str()),
                     request_token = unparsable.request_token.as_ref().map(|token| token.as_str()),
                     error = %chain(unparsable),
-                    "discarding unparsable result"
+                    "unparsable result"
                 );
+                if let (Some(request_id), Some(token)) = (request_id, token) {
+                    parsed.push(Parsed {
+                        delivery: index,
+                        result: LineResult {
+                            request_id,
+                            token,
+                            outcome: LineOutcome::Error {
+                                code: INVALID_RESPONSE.to_owned(),
+                                message: UNPARSABLE_MESSAGE.to_owned(),
+                            },
+                        },
+                        spilled: None,
+                    });
+                }
             }
             Ok(message) => {
                 let request_id = message.id.as_str().parse::<BatchRequestId>().ok();
@@ -106,6 +171,7 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<(), StepEr
                     continue;
                 };
                 parsed.push(Parsed {
+                    delivery: index,
                     result: LineResult {
                         outcome: outcome(message, &request_id),
                         request_id,
@@ -118,18 +184,41 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<(), StepEr
     }
     spill(context, &mut parsed).await?;
     let results: Vec<LineResult> = parsed.iter().map(|parsed| parsed.result.clone()).collect();
-    let checkpointed = context.ledger.checkpoint(&results).await;
-    let recorded = match checkpointed {
-        Ok(recorded) => recorded,
+    match context.ledger.checkpoint(&results).await {
+        Ok(recorded) => {
+            settle(context, &parsed, &recorded).await;
+            Ok(acks)
+        }
+        Err(error) if deterministic(&error) => {
+            tracing::warn!(error = %chain(&error), results = parsed.len(), "checkpoint refused, recording results one by one");
+            let alone = parsed.len() == 1;
+            for one in parsed {
+                let index = one.delivery;
+                let acked = if alone {
+                    record_substitute(context, one, &error).await
+                } else {
+                    record_one(context, one).await
+                };
+                if !acked && let Some(ack) = acks.get_mut(index) {
+                    *ack = false;
+                }
+            }
+            Ok(acks)
+        }
         Err(error) => {
             discard_spills(context, parsed.iter().filter_map(|p| p.spilled.as_deref())).await;
-            return Err(error.into());
+            Err(error.into())
         }
-    };
+    }
+}
+
+/// Count the outcome of a checkpoint and delete the spilled bodies of
+/// results it did not record.
+async fn settle(context: &Context, parsed: &[Parsed], recorded: &[bool]) {
     let mut kept = 0_u64;
     let mut orphaned = Vec::new();
     for (parsed, recorded) in parsed.iter().zip(recorded) {
-        if recorded {
+        if *recorded {
             kept = kept.saturating_add(1);
         } else {
             orphaned.extend(parsed.spilled.as_deref());
@@ -144,7 +233,58 @@ async fn record(context: &Context, deliveries: &[Delivery]) -> Result<(), StepEr
             .unwrap_or(u64::MAX)
             .saturating_sub(kept),
     );
-    Ok(())
+}
+
+/// Record one result on its own. Returns whether to acknowledge it.
+async fn record_one(context: &Context, one: Parsed) -> bool {
+    match context
+        .ledger
+        .checkpoint(std::slice::from_ref(&one.result))
+        .await
+    {
+        Ok(recorded) => {
+            settle(context, std::slice::from_ref(&one), &recorded).await;
+            true
+        }
+        Err(error) if deterministic(&error) => record_substitute(context, one, &error).await,
+        Err(error) => {
+            tracing::warn!(request_id = %one.result.request_id, error = %chain(&error), "recording a result failed, leaving it for redelivery");
+            discard_spills(context, one.spilled.as_deref().into_iter()).await;
+            false
+        }
+    }
+}
+
+/// Record `one`, which the ledger refused with `refusal`, as an
+/// `invalid_response` error. Returns whether to acknowledge it.
+async fn record_substitute(context: &Context, one: Parsed, refusal: &LedgerError) -> bool {
+    tracing::warn!(request_id = %one.result.request_id, error = %chain(refusal), "result refused by the ledger, recording it as invalid_response");
+    discard_spills(context, one.spilled.as_deref().into_iter()).await;
+    let substitute = Parsed {
+        delivery: one.delivery,
+        result: LineResult {
+            outcome: LineOutcome::Error {
+                code: INVALID_RESPONSE.to_owned(),
+                message: UNRECORDABLE_MESSAGE.to_owned(),
+            },
+            ..one.result
+        },
+        spilled: None,
+    };
+    match context
+        .ledger
+        .checkpoint(std::slice::from_ref(&substitute.result))
+        .await
+    {
+        Ok(recorded) => {
+            settle(context, std::slice::from_ref(&substitute), &recorded).await;
+            true
+        }
+        Err(error) => {
+            tracing::error!(request_id = %substitute.result.request_id, error = %chain(&error), "recording a substitute result failed, leaving it for redelivery");
+            false
+        }
+    }
 }
 
 /// Move bodies above the spill threshold to the byte store. Results of
@@ -220,8 +360,8 @@ async fn discard_spills<'a>(context: &Context, keys: impl Iterator<Item = &'a st
     }
 }
 
-/// Acknowledge every delivery.
-async fn acknowledge(producer: &dyn Producer, deliveries: &[Delivery]) {
+/// Acknowledge `deliveries`.
+async fn acknowledge(producer: &dyn Producer, deliveries: &[&Delivery]) {
     for delivery in deliveries {
         match producer.ack(&delivery.lease).await {
             Ok(()) => {}

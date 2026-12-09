@@ -115,9 +115,11 @@ struct Scripts {
 ///
 /// `submit_many` sends one pipelined round trip per 1000 requests or 4 MiB, whichever comes
 /// first. A transport failure marks that round trip's requests and every later one
-/// [`SubmitOutcome::Unknown`]; a script error marks its own request
-/// [`SubmitOutcome::Rejected`]. Same-token idempotency rests on the worker's enqueue guard key,
-/// which lives two minutes.
+/// [`SubmitOutcome::Unknown`]. A server error marks its own request: refusals that happen before
+/// the script writes (`LOADING`, `BUSY`, `NOSCRIPT`, `READONLY`, `OOM`, `MISCONF`,
+/// `NOREPLICAS`, `MASTERDOWN`, `TRYAGAIN`, `CLUSTERDOWN`, `NOAUTH`, `NOPERM`, `WRONGPASS`) are
+/// [`SubmitOutcome::Unknown`], any other error is [`SubmitOutcome::Rejected`]. Same-token
+/// idempotency rests on the worker's enqueue guard key, which lives two minutes.
 ///
 /// `receive` reads the pending list length, then leases through one pipeline of receive-script
 /// calls. If that pipeline's reply is lost, the leases it took are stranded until their TTL
@@ -585,31 +587,60 @@ fn pipeline_chunks(sizes: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> 
     chunks
 }
 
-/// Maps a submit pipeline's replies, the script load first, to one outcome per request.
+/// Error codes Redis answers before the submit script writes anything: the server is loading,
+/// busy, read-only, out of memory, refusing writes, missing the script, or denying the client.
+/// The script's first command is the guard `SET NX`, and every one of these refusals happens at
+/// or before the first write, so the request was not enqueued and its guard was not set.
+const UNWRITTEN_CODES: [&str; 13] = [
+    "LOADING",
+    "BUSY",
+    "NOSCRIPT",
+    "READONLY",
+    "OOM",
+    "MISCONF",
+    "NOREPLICAS",
+    "MASTERDOWN",
+    "TRYAGAIN",
+    "CLUSTERDOWN",
+    "NOAUTH",
+    "NOPERM",
+    "WRONGPASS",
+];
+
+/// Maps one submit script reply to its outcome.
+///
+/// ```text
+/// integer                                   Enqueued (0: the guard says an earlier call did)
+/// error with a code in UNWRITTEN_CODES      Unknown  (nothing written; same token is safe)
+/// any other error, such as ERR or WRONGTYPE Rejected (the script may have set the guard)
+/// any other reply                           Unknown
+/// ```
+fn submit_outcome(reply: Value) -> SubmitOutcome {
+    match reply {
+        Value::Int(_) => SubmitOutcome::Enqueued,
+        Value::ServerError(error) if UNWRITTEN_CODES.contains(&error.code()) => {
+            SubmitOutcome::Unknown(Arc::new(ProducerError::Redis(error.into())))
+        }
+        Value::ServerError(error) => {
+            SubmitOutcome::Rejected(Arc::new(ProducerError::Redis(error.into())))
+        }
+        _ => SubmitOutcome::Unknown(Arc::new(ProducerError::UnexpectedReply("submit_request"))),
+    }
+}
+
+/// Maps a submit pipeline's replies, the script load first, to one outcome per request. A
+/// failed load needs no handling of its own: each invocation then either ran a script cached
+/// earlier or answered `NOSCRIPT`, and its own reply says which.
 fn submit_outcomes(replies: Vec<Value>, requests: usize) -> Vec<SubmitOutcome> {
     let mut replies = replies.into_iter();
-    let load = replies.next();
+    let _load = replies.next();
     if replies.len() != requests {
         let error = Arc::new(ProducerError::UnexpectedReply("submit_request"));
         return (0..requests)
             .map(|_| SubmitOutcome::Unknown(error.clone()))
             .collect();
     }
-    if let Some(Value::ServerError(error)) = load {
-        let error = Arc::new(ProducerError::Redis(error.into()));
-        return (0..requests)
-            .map(|_| SubmitOutcome::Rejected(error.clone()))
-            .collect();
-    }
-    replies
-        .map(|reply| match reply {
-            Value::Int(_) => SubmitOutcome::Enqueued,
-            Value::ServerError(error) => {
-                SubmitOutcome::Rejected(Arc::new(ProducerError::Redis(error.into())))
-            }
-            _ => SubmitOutcome::Unknown(Arc::new(ProducerError::UnexpectedReply("submit_request"))),
-        })
-        .collect()
+    replies.map(submit_outcome).collect()
 }
 
 /// Turns a receive pipeline's replies, the script load first, into deliveries leased by
@@ -736,8 +767,9 @@ mod tests {
     use crate::producer::{Lease, LeaseKind, ProducerError, SubmitOutcome, UnparsableReason};
     use crate::redis_sortedset::{
         PIPELINE_MAX_BYTES, PIPELINE_MAX_REQUESTS, ReceiveReply, ResultKeys, SubmitPlan,
-        SubmitRoute, assemble_receive, identity_of, parse_receive_reply, parse_result,
-        pipeline_chunks, plan_submit, redis_lease, split_at_enqueue_seq, submit_outcomes,
+        SubmitRoute, UNWRITTEN_CODES, assemble_receive, identity_of, parse_receive_reply,
+        parse_result, pipeline_chunks, plan_submit, redis_lease, split_at_enqueue_seq,
+        submit_outcome, submit_outcomes,
     };
     use crate::wire::{QueueName, Request, RequestId, RequestToken, UnixSeconds};
     use redis::Value;
@@ -934,7 +966,34 @@ mod tests {
             vec![server_error("ERR load failed"), server_error("NOSCRIPT x")],
             1,
         );
-        assert!(matches!(unloaded[..], [SubmitOutcome::Rejected(_)]));
+        assert!(
+            matches!(unloaded[..], [SubmitOutcome::Unknown(_)]),
+            "NOSCRIPT means the script never ran"
+        );
+        let cached = submit_outcomes(vec![server_error("LOADING x"), Value::Int(3)], 1);
+        assert!(matches!(cached[..], [SubmitOutcome::Enqueued]));
+    }
+
+    #[test]
+    fn refusals_before_the_first_write_are_unknown() {
+        for code in UNWRITTEN_CODES {
+            let outcome = submit_outcome(server_error(&format!("{code} refused")));
+            assert!(
+                matches!(outcome, SubmitOutcome::Unknown(_)),
+                "{code}: {outcome:?}"
+            );
+        }
+        for message in [
+            "ERR user_script:4: value is not an integer",
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+            "EXECABORT x",
+        ] {
+            let outcome = submit_outcome(server_error(message));
+            assert!(
+                matches!(outcome, SubmitOutcome::Rejected(_)),
+                "{message}: {outcome:?}"
+            );
+        }
     }
 
     #[test]

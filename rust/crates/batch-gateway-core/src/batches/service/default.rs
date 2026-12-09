@@ -10,7 +10,7 @@ use crate::{
         completion_window::{CompletionWindow, CompletionWindowBounds},
         contracts::{BatchFileExpirationAfter, CreateBatchRequest},
         endpoint::{Endpoint, EndpointAllowlist},
-        headers::{PassThroughHeaders, sealing_aad},
+        headers::{PassThroughHeaders, SealHeadersError},
         metadata::Metadata,
         model::{BatchId, BatchInfo, BatchListQuery, BatchPage},
         service::{BatchService, BatchServiceError},
@@ -177,13 +177,12 @@ impl BatchService for DefaultBatchService {
         let input_file_id = self.input_file(owner, request.input_file_id).await?;
         let id =
             BatchId::generate(self.random.as_ref()).map_err(BatchServiceError::IdGeneration)?;
-        let encoded = pass_through_headers
-            .encode()
-            .map_err(BatchServiceError::HeaderEncoding)?;
-        let sealed_headers = self
-            .sealer
-            .seal(&sealing_aad(owner.tenant_id(), &id), &encoded)
-            .map_err(BatchServiceError::Sealing)?;
+        let sealed_headers = pass_through_headers
+            .seal(self.sealer.as_ref(), owner.tenant_id(), &id)
+            .map_err(|error| match error {
+                SealHeadersError::Encoding(error) => BatchServiceError::HeaderEncoding(error),
+                SealHeadersError::Sealing(error) => BatchServiceError::Sealing(error),
+            })?;
         let batch = NewBatch {
             id,
             owner: owner.clone(),

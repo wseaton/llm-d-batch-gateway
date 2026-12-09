@@ -3,13 +3,27 @@
 //!
 //! The owner records a finalization attempt before creating files, so files
 //! of an attempt whose batch ended up referencing others can be found and
-//! deleted by the gc role.
+//! deleted by the gc role. It checks its lease again after each file is
+//! created and deletes the file itself when it lost the batch meanwhile,
+//! so an owner that stalled past its lease does not leave a file behind
+//! after the gc role already examined its attempt.
+//!
+//! A response whose spilled body is gone is written as an `invalid_response`
+//! error line and counted as failed.
 
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use batch_gateway_core::{
     batches::{
-        ledger::{BatchLedger, FinishedKind, LedgerSummary, LineOutcome, ResponseBody},
+        ledger::{
+            BatchLedger, FinishedKind, FinishedLine, LedgerSummary, LineOutcome, ResponseBody,
+        },
         model::{BatchId, RequestCounts},
         ownership::BatchResults,
     },
@@ -20,14 +34,21 @@ use batch_gateway_core::{
     },
 };
 use bytes::Bytes;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _};
 
 use crate::{
-    batch::{BatchRun, StepError},
+    batch::{BatchRun, StepError, chain},
+    codes::RESPONSE_BODY_LOST_MESSAGE,
     metrics::Counter,
     output::write_line,
-    spill::SpillStore,
+    results::INVALID_RESPONSE,
+    spill::{SpillError, SpillStore},
 };
+
+/// Spilled bodies fetched at a time while writing a file. Together with the
+/// output page byte budget, it bounds the memory of one file write to about
+/// one page of inline bodies plus this many spilled bodies.
+pub(crate) const SPILL_FETCH_CONCURRENCY: usize = 8;
 
 /// Name of the output file of `batch`.
 pub(crate) fn output_filename(batch: &BatchId) -> String {
@@ -45,31 +66,41 @@ pub(crate) async fn write(run: &mut BatchRun) -> Result<(BatchResults, LedgerSum
     let context = Arc::clone(&run.context);
     context.ownership.begin_finalize_attempt(&run.lease).await?;
     let summary = context.ledger.summary(run.id()).await?;
+    let lost = Arc::new(AtomicU64::new(0));
     let output_file_id = if summary.responses > 0 {
-        Some(create(run, FinishedKind::Responses).await?)
+        Some(create(run, FinishedKind::Responses, &lost).await?)
     } else {
         None
     };
     let error_file_id = if summary.errors > 0 {
-        Some(create(run, FinishedKind::Errors).await?)
+        Some(create(run, FinishedKind::Errors, &lost).await?)
     } else {
         None
     };
+    let lost = lost.load(Ordering::Acquire).min(summary.completed);
     let results = BatchResults {
         output_file_id,
         error_file_id,
         counts: RequestCounts {
             total: summary.total,
-            completed: summary.completed,
-            failed: summary.failed(),
+            completed: summary.completed.saturating_sub(lost),
+            failed: summary.failed().saturating_add(lost),
         },
     };
     Ok((results, summary))
 }
 
-/// Create the file of `kind` for the batch owner.
-async fn create(run: &mut BatchRun, kind: FinishedKind) -> Result<FileId, StepError> {
-    let context = &run.context;
+/// Create the file of `kind` for the batch owner, counting into `lost` the
+/// completed responses whose body is gone. The finalization attempt is
+/// checked before and after; a file created by an owner that lost the
+/// batch meanwhile is deleted again.
+async fn create(
+    run: &mut BatchRun,
+    kind: FinishedKind,
+    lost: &Arc<AtomicU64>,
+) -> Result<FileId, StepError> {
+    let context = Arc::clone(&run.context);
+    context.ownership.begin_finalize_attempt(&run.lease).await?;
     let filename = match kind {
         FinishedKind::Responses => output_filename(run.id()),
         FinishedKind::Errors => error_filename(run.id()),
@@ -79,7 +110,8 @@ async fn create(run: &mut BatchRun, kind: FinishedKind) -> Result<FileId, StepEr
         context.spill.clone(),
         run.id().clone(),
         kind,
-        context.settings.page_size,
+        (context.settings.page_size, context.settings.page_bytes),
+        Arc::clone(lost),
     );
     let file = context
         .files
@@ -100,47 +132,87 @@ async fn create(run: &mut BatchRun, kind: FinishedKind) -> Result<FileId, StepEr
         .await?;
     context.metrics.add(Counter::OutputFilesCreated, 1);
     tracing::info!(file_id = %file.id, bytes = file.bytes, kind = ?kind, "output file created");
+    if let Err(error) = context.ownership.begin_finalize_attempt(&run.lease).await {
+        tracing::warn!(file_id = %file.id, error = %chain(&error), "batch lost while writing, deleting the file");
+        if let Err(delete) = context.files.delete(&run.owner, &file.id).await {
+            tracing::warn!(file_id = %file.id, error = %chain(&delete), "deleting the file failed");
+            run.created_files.push(file.id);
+        }
+        return Err(error.into());
+    }
     run.created_files.push(file.id.clone());
     Ok(file.id)
 }
 
-/// The finished lines of `kind`, page by page, as file content.
+/// The finished lines of `kind` as file content, one chunk per line. Pages
+/// of up to `page.0` lines and about `page.1` inline bytes are read one at
+/// a time; spilled bodies are fetched [`SPILL_FETCH_CONCURRENCY`] at a time.
 fn lines(
     ledger: Arc<dyn BatchLedger>,
     spill: SpillStore,
     batch: BatchId,
     kind: FinishedKind,
-    page_size: u32,
+    page: (u32, u64),
+    lost: Arc<AtomicU64>,
 ) -> FileStream<io::Error> {
+    let (page_size, page_bytes) = page;
     futures::stream::try_unfold(Some(None), move |cursor: Option<Option<u64>>| {
         let ledger = Arc::clone(&ledger);
-        let spill = spill.clone();
         let batch = batch.clone();
         async move {
             let Some(after) = cursor else {
-                return Ok(None);
+                return Ok::<_, io::Error>(None);
             };
             let page = ledger
-                .finished(&batch, kind, after, page_size)
+                .finished(&batch, kind, after, page_size, page_bytes)
                 .await
                 .map_err(io::Error::other)?;
-            let Some(last) = page.last().map(|line| line.ordinal) else {
-                return Ok(None);
-            };
-            let mut out = Vec::new();
-            for line in &page {
-                let spilled = match &line.outcome {
-                    LineOutcome::Response {
-                        body: ResponseBody::Spilled(key),
-                        ..
-                    } => Some(spill.get(key).await.map_err(io::Error::other)?),
-                    LineOutcome::Response { .. } | LineOutcome::Error { .. } => None,
-                };
-                write_line(&mut out, line, spilled.as_deref()).map_err(io::Error::other)?;
-            }
-            let full = u32::try_from(page.len()).is_ok_and(|len| len >= page_size);
-            Ok(Some((Bytes::from(out), full.then_some(Some(last)))))
+            let next = page.last().map(|line| Some(line.ordinal));
+            Ok(Some((
+                futures::stream::iter(page.into_iter().map(Ok::<_, io::Error>)),
+                next,
+            )))
         }
     })
+    .try_flatten()
+    .map_ok(move |line| render(spill.clone(), line, Arc::clone(&lost)))
+    .try_buffered(SPILL_FETCH_CONCURRENCY)
     .boxed()
+}
+
+/// `line` as one output line, fetching its spilled body. A body that is
+/// gone makes it an `invalid_response` error line, counted in `lost` when
+/// the response had completed.
+async fn render(
+    spill: SpillStore,
+    mut line: FinishedLine,
+    lost: Arc<AtomicU64>,
+) -> Result<Bytes, io::Error> {
+    let spilled = match &line.outcome {
+        LineOutcome::Response {
+            body: ResponseBody::Spilled(key),
+            status_code,
+            ..
+        } => match spill.get(key).await {
+            Ok(body) => Some(body),
+            Err(
+                SpillError::Store(object_store::Error::NotFound { .. }) | SpillError::ForeignKey,
+            ) => {
+                tracing::error!(request_id = %line.request_id, "spilled response body is missing");
+                if (200..300).contains(status_code) {
+                    lost.fetch_add(1, Ordering::AcqRel);
+                }
+                line.outcome = LineOutcome::Error {
+                    code: INVALID_RESPONSE.to_owned(),
+                    message: RESPONSE_BODY_LOST_MESSAGE.to_owned(),
+                };
+                None
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        },
+        LineOutcome::Response { .. } | LineOutcome::Error { .. } => None,
+    };
+    let mut out = Vec::new();
+    write_line(&mut out, &line, spilled.as_deref()).map_err(io::Error::other)?;
+    Ok(Bytes::from(out))
 }

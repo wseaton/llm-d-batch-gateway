@@ -8,7 +8,11 @@ use opentelemetry::{
     trace::TracerProvider as _,
 };
 use opentelemetry_otlp::{SpanExporter, WithExportConfig as _};
-use opentelemetry_sdk::{Resource, propagation::TraceContextPropagator, trace::SdkTracerProvider};
+use opentelemetry_sdk::{
+    Resource,
+    propagation::TraceContextPropagator,
+    trace::{Sampler, SdkTracerProvider},
+};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry, layer::Layered, layer::SubscriberExt as _,
@@ -75,6 +79,7 @@ impl Telemetry {
                     .build()
                     .map_err(TelemetryError::Exporter)?;
                 let provider = SdkTracerProvider::builder()
+                    .with_sampler(sampler())
                     .with_batch_exporter(exporter)
                     .with_resource(
                         Resource::builder()
@@ -109,6 +114,36 @@ impl Telemetry {
     }
 }
 
+/// The span sampler: every span is sampled, whatever the sampled flag of a
+/// client's `traceparent`, which still links the span to the client's
+/// trace.
+const fn sampler() -> Sampler {
+    Sampler::AlwaysOn
+}
+
+/// Install a log-only subscriber writing to standard error, for commands
+/// that do not start the roles: `rust_log`, when set, replaces the
+/// configured filter.
+///
+/// # Errors
+///
+/// Returns [`TelemetryError`] for an invalid filter or a subscriber that is
+/// already installed.
+pub fn init_stderr(logging: &LoggingConfig, rust_log: Option<&str>) -> Result<(), TelemetryError> {
+    let filter =
+        EnvFilter::try_new(rust_log.unwrap_or(&logging.level)).map_err(TelemetryError::Filter)?;
+    let layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let layer = match logging.format {
+        LogFormat::Json => layer.json().boxed(),
+        LogFormat::Text => layer.with_ansi(std::io::stderr().is_terminal()).boxed(),
+    };
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(layer)
+        .try_init()
+        .map_err(TelemetryError::Install)
+}
+
 /// Make the W3C `traceparent` of `headers`, if any, the parent of `span`.
 pub fn set_remote_parent(span: &tracing::Span, headers: &HeaderMap) {
     let context = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
@@ -135,11 +170,44 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use opentelemetry::{
         propagation::{Extractor as _, TextMapPropagator as _},
-        trace::TraceContextExt as _,
+        trace::{SpanKind, TraceContextExt as _},
     };
-    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::{
+        propagation::TraceContextPropagator,
+        trace::{SamplingDecision, ShouldSample as _},
+    };
 
-    use crate::telemetry::HeaderExtractor;
+    use crate::telemetry::{HeaderExtractor, sampler};
+
+    #[test]
+    fn a_remote_parent_does_not_decide_sampling() {
+        for flags in ["00", "01"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "traceparent",
+                HeaderValue::from_str(&format!(
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-{flags}"
+                ))
+                .unwrap(),
+            );
+            let parent = TraceContextPropagator::new().extract(&HeaderExtractor(&headers));
+            let trace_id = parent.span().span_context().trace_id();
+            assert!(parent.span().span_context().is_remote());
+            let result = sampler().should_sample(
+                Some(&parent),
+                trace_id,
+                "GET /v1/files",
+                &SpanKind::Server,
+                &[],
+                &[],
+            );
+            assert_eq!(
+                result.decision,
+                SamplingDecision::RecordAndSample,
+                "{flags}"
+            );
+        }
+    }
 
     #[test]
     fn traceparent_is_extracted_from_headers() {

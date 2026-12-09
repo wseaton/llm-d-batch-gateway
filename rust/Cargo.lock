@@ -298,11 +298,17 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "batch-gateway-config",
  "batch-gateway-core",
  "batch-gateway-postgres",
+ "batch-gateway-worker",
  "bytes",
  "clap",
  "futures",
+ "hyper-util",
+ "llm-d-async-producer",
+ "object_store",
+ "openssl",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -314,10 +320,26 @@ dependencies = [
  "testcontainers",
  "thiserror",
  "tokio",
+ "tokio-openssl",
  "tower-http 0.7.1",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "yaml_serde",
+]
+
+[[package]]
+name = "batch-gateway-config"
+version = "0.1.0"
+dependencies = [
+ "batch-gateway-core",
+ "batch-gateway-postgres",
+ "bytes",
+ "futures",
+ "serde",
+ "testcontainers",
+ "thiserror",
+ "tokio",
  "yaml_serde",
 ]
 
@@ -337,6 +359,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
 ]
 
@@ -368,6 +391,7 @@ dependencies = [
  "futures",
  "llm-d-async-producer",
  "object_store",
+ "openssl",
  "redis",
  "serde",
  "serde_json",
@@ -376,6 +400,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2352,11 +2377,15 @@ name = "praxis-batch-filters"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "batch-gateway-config",
  "batch-gateway-core",
  "batch-gateway-postgres",
  "bytes",
  "futures",
+ "http",
+ "multer",
  "praxis-proxy-filter",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
@@ -2364,6 +2393,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -3542,6 +3572,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
 dependencies = [
  "native-tls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-openssl"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59df6849caa43bb7567f9a36f863c447d95a11d5903c9cc334ba32576a27eadd"
+dependencies = [
+ "openssl",
+ "openssl-sys",
  "tokio",
 ]
 

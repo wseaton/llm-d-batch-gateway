@@ -1,0 +1,24 @@
+[package]
+name = "batch-gateway-config"
+description = "Configuration sections and service construction shared by the batch gateway adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+batch-gateway-core = { workspace = true }
+batch-gateway-postgres = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+testcontainers = { workspace = true }
+tokio = { workspace = true }

@@ -11,19 +11,21 @@
 #
 # Secrets can stay out of this file. Each variable below replaces one setting;
 # VARIABLE_FILE names a file holding the value instead (one trailing newline
-# is removed). Setting both forms is an error, and a store secret needs the
-# matching store kind in this file.
+# is removed). Setting both forms is an error, and a store or transport
+# secret needs the matching kind in this file.
 #
 #   BATCH_GATEWAY_POSTGRES_URL[_FILE]             postgres.url
 #   BATCH_GATEWAY_S3_SECRET_ACCESS_KEY[_FILE]     store.s3.secret_access_key
 #   BATCH_GATEWAY_S3_SESSION_TOKEN[_FILE]         store.s3.session_token
 #   BATCH_GATEWAY_GCS_SERVICE_ACCOUNT_KEY[_FILE]  store.gcs.service_account_key
+#   BATCH_GATEWAY_WORKER_REDIS_URL[_FILE]         worker.transport.url (kind redis)
+#   BATCH_GATEWAY_WORKER_SQL_URL[_FILE]           worker.transport.url (kind sql)
 #
 # Sealing keys are read from files or variables named in the sealing section.
 
-# Required. Any combination of api, worker and gc. This build cannot run the
-# worker role and refuses to start when it is listed.
-roles: [api, gc]
+# Required. Any combination of api, worker and gc. The worker role needs the
+# worker section.
+roles: [api, worker, gc]
 
 api:
   # Files and Batch API listener. It also serves GET /health.
@@ -31,16 +33,59 @@ api:
   # Time a request other than an upload may take to produce its response
   # head; past it the answer is 408. Uploads use files.upload_timeout.
   request_timeout: 60
-  # Time in-flight requests get to finish after SIGTERM or SIGINT.
+  # Time after SIGTERM or SIGINT during which /ready reports not ready while
+  # both listeners still accept requests, so load balancers stop routing
+  # here before the listeners close. 0 closes them at once.
+  shutdown_delay: 5
+  # Time in-flight requests get to finish once the listeners close. The
+  # worker role gets the same time to release the batches it owns, and
+  # uploads whose client went away the same time to clean up.
   shutdown_timeout: 30
   # Largest JSON request body (POST /v1/batches); larger ones get 413.
   max_json_body_bytes: 1048576
+  # Connection handling; the observability listener takes the same keys.
+  connections:
+    # Time a client has to send a complete request head, counted from the
+    # connection opening and, on a kept-alive HTTP/1.1 connection, from the
+    # end of the previous response, so it is also the HTTP/1.1 idle timeout.
+    # The connection is closed past it.
+    header_read_timeout: 30
+    # Connections served at once. Further connections wait in the kernel
+    # accept backlog until one closes.
+    max_connections: 1024
+    # Time between HTTP/2 PING frames on a connection; 0 disables them, and
+    # then an idle HTTP/2 connection stays open until the client closes it.
+    http2_keep_alive_interval: 20
+    # Time to wait for the PING acknowledgement before closing.
+    http2_keep_alive_timeout: 20
+  # TLS; plaintext when unset. The observability listener takes the same
+  # keys. Files are read at startup and checked by --check; restart the
+  # process to pick up a renewed certificate. Offers ALPN h2 and http/1.1.
+  # tls:
+  #   # PEM certificate chain, leaf first.
+  #   cert_file: /etc/batch-gateway/tls/tls.crt
+  #   # PEM private key of the leaf certificate; it must match it.
+  #   key_file: /etc/batch-gateway/tls/tls.key
+  #   # Oldest accepted protocol version: "1.2" (default) or "1.3".
+  #   min_version: "1.2"
+  #   # PEM CA bundle. When set, every client must present a certificate
+  #   # that it verifies (mutual TLS).
+  #   client_ca_file: /etc/batch-gateway/tls/client-ca.crt
+  #   # Time a client has to complete the handshake.
+  #   handshake_timeout: 10
 
 observability:
-  # GET /health, /ready and /metrics. Port 0 picks a free port.
+  # GET /health, /ready and /metrics. Port 0 picks a free port. /ready checks
+  # that Postgres answers and every schema this process uses is initialized.
   listen: 0.0.0.0:9090
   # Time the readiness probe waits for Postgres.
   readiness_timeout: 2
+  connections:
+    header_read_timeout: 30
+    max_connections: 1024
+    http2_keep_alive_interval: 20
+    http2_keep_alive_timeout: 20
+  # tls: as under api.
 
 tenancy:
   # Header carrying the tenant, set by a trusted proxy in front of the
@@ -135,12 +180,106 @@ batches:
   min_completion_window: 1
   max_completion_window: 2592000
   # Request headers captured at batch creation and sent on every request
-  # dispatched for the batch. They are sealed (see sealing) before storage.
+  # dispatched for the batch. They are sealed (see sealing) before storage,
+  # and the worker forwards only those still on this list. Hop-by-hop and
+  # framing headers are never forwarded.
   pass_through_headers: []
 
 gc:
   # Time between garbage collection passes.
   interval: 60
+  # The sweeps below run when the worker section is present.
+  # Age of an interrupted batch finalization before the output and error
+  # files it wrote that its batch does not reference are deleted. Greater
+  # than files.system_write_timeout.
+  orphaned_output_grace: 7200
+  # Terminal batches whose ledger lines and spilled bodies are swept, and
+  # finalization attempts examined, per pass of each sweep.
+  worker_sweep_limit: 100
+
+# Required by the worker role; the gc role also sweeps what workers leave
+# behind when it is present. Durations in this section are milliseconds.
+worker:
+  # Batches one process works on at a time.
+  max_concurrent_batches: 4
+  # Pause between attempts to claim more batches.
+  claim_interval_ms: 1000
+  # Lifetime of a batch lease after its last renewal. Another worker takes
+  # over a batch whose lease lapsed.
+  lease_ttl_ms: 60000
+  # Pause between lease renewals; less than half of lease_ttl_ms.
+  lease_renew_interval_ms: 15000
+  # Pause between progress checks of a batch waiting for results.
+  poll_interval_ms: 1000
+  # Pause before retrying a step that failed on a transient error.
+  retry_backoff_ms: 1000
+  ingest:
+    # Most request lines in one input file; more fail the batch.
+    max_lines: 50000
+    # Most bytes in one input line.
+    max_line_bytes: 8388608
+    # Most validation errors recorded on a failed batch.
+    max_recorded_errors: 100
+    # Lines recorded per ledger insert.
+    insert_chunk: 1000
+  dispatch:
+    # Lines submitted per round.
+    chunk_size: 500
+    # Submissions of one line before it fails with dispatch_failed.
+    max_submit_attempts: 5
+  results:
+    # Concurrent receive loops on the result queue.
+    collectors: 1
+    # Most results received at once.
+    receive_batch: 100
+    # Longest one receive waits for its first result.
+    receive_wait_ms: 1000
+    # Response bodies larger than this are written to the byte store
+    # instead of Postgres.
+    spill_threshold_bytes: 262144
+    # Byte-store prefix of spilled bodies, in the files store.
+    spill_prefix: batch-results
+  output:
+    # Expiration in seconds of output and error files of batches without
+    # output_expires_after.
+    default_expires_after_seconds: 2592000
+    # Ledger lines read per output file page.
+    page_size: 1000
+  # Required. Where each request is queued, by the model in its body. A
+  # line whose model has no route and no default_route fails.
+  routing:
+    models:
+      Qwen/Qwen2.5-0.5B-Instruct:
+        # Required. llm-d-async request queue.
+        queue: batch-gateway:requests
+        # Sent as x-gateway-inference-objective. Unset by default.
+        # inference_objective: batch
+    # Route of every other model. Unset by default.
+    # default_route:
+    #   queue: batch-gateway:requests
+    # Send the batch tenant as x-gateway-inference-fairness-id.
+    fairness_id_from_tenant: true
+  # Required. The llm-d-async transport, kind redis (a sorted-set queue per
+  # queue name on a standalone Redis) or sql (Postgres).
+  transport:
+    kind: redis
+    # Required. rediss:// for TLS.
+    url: redis://redis:6379/0
+    # Required. Queue every worker replica receives results from.
+    result_queue: batch-gateway:results
+    # Lease of a received result before another replica may receive it.
+    result_lease_ms: 300000
+    # Pause between checks of an empty result queue.
+    reclaim_interval_ms: 1000
+    # Timeout of one Redis round trip.
+    response_timeout_ms: 5000
+  # transport:
+  #   kind: sql
+  #   url: postgres://llmd:secret@postgres:5432/llm_d_async  # required
+  #   result_queue: batch-gateway:results                    # required
+  #   result_lease_ms: 300000
+  #   poll_interval_ms: 1000
+  #   max_connections: 8
 
 logging:
   # json or text.

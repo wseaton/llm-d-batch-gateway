@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/batch-gateway-core",
     "crates/batch-gateway-postgres",
+    "crates/batch-gateway-config",
     "crates/llm-d-async-producer",
     "crates/batch-gateway-worker",
     "crates/batch-gateway",
@@ -20,6 +21,7 @@ publish = false
 [workspace.dependencies]
 batch-gateway-core = { path = "crates/batch-gateway-core" }
 batch-gateway-postgres = { path = "crates/batch-gateway-postgres" }
+batch-gateway-config = { path = "crates/batch-gateway-config" }
 llm-d-async-producer = { path = "crates/llm-d-async-producer" }
 batch-gateway-worker = { path = "crates/batch-gateway-worker" }
 
@@ -30,7 +32,8 @@ bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 futures = "0.3.34"
 http = "1.6.0"
-native-tls = "0.2.18"
+hyper-util = { version = "0.1.21", default-features = false, features = ["server", "server-auto", "server-graceful", "service", "http1", "http2", "tokio"] }
+multer = "3.1.0"
 object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws-base", "gcp-base"] }
 openssl = "0.10.82"
 opentelemetry = "0.33.1"
@@ -45,13 +48,12 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 testcontainers = { version = "0.28.0", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-tower = "0.5.3"
+tokio-openssl = "0.6.5"
 tower-http = { version = "0.7.1", features = ["limit", "request-id", "timeout", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 utoipa = "6.0.0"
-uuid = { version = "1.29.3", features = ["serde"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 
 praxis-filter = { git = "https://github.com/praxis-proxy/praxis", rev = "89d800201325b3e141ccdf0ee56c8cec31ec57e3", package = "praxis-proxy-filter", default-features = false }

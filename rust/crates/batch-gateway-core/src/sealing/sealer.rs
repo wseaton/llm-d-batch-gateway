@@ -178,6 +178,11 @@ pub(crate) fn build(
     )?;
 
     let target = if settings.enabled {
+        if settings.accept_plaintext {
+            tracing::warn!(
+                "sealing.accept_plaintext is true: plaintext envelopes are opened without authentication, so anyone able to write the database can inject pass-through headers; set it to false once envelopes written while sealing was disabled are gone"
+            );
+        }
         match settings.scheme {
             SealingScheme::Symmetric => {
                 let key_id = required(

@@ -8,10 +8,11 @@ Batch lines are dispatched through the llm-d-async protocol.
 |---|---|
 | `batch-gateway-core` | Wire contracts, domain models, services, storage traits, byte stores |
 | `batch-gateway-postgres` | Postgres catalogs and schema |
+| `batch-gateway-config` | Configuration sections, secret overrides and service construction shared by the binary and the filters |
 | `llm-d-async-producer` | llm-d-async producer over Redis and Postgres |
 | `batch-gateway-worker` | Ingest, dispatch, result collection, finalize, cancel, expiry |
 | `batch-gateway` | Binary with the `api`, `worker` and `gc` roles |
-| `praxis-batch-filters` | `openai_files` and `openai_batches` praxis filters |
+| `praxis-batch-filters` | `batch_gateway_files` and `batch_gateway_batches` praxis filters |
 
 ## Build and test
 

@@ -62,7 +62,7 @@ struct Harness {
 /// A symmetric sealer with a fresh key file in `keys`.
 fn sealer(keys: &TempDir) -> Arc<dyn Sealer> {
     let key = keys.path().join("sealing.key");
-    std::fs::write(&key, format!("{}\n", "ab".repeat(32))).unwrap();
+    std::fs::write(&key, format!("{}\n", "a0b1".repeat(16))).unwrap();
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();

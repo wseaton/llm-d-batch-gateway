@@ -27,6 +27,15 @@ pub enum SpillError {
     ForeignKey,
 }
 
+/// `prefix` as a non-empty object path.
+pub(crate) fn parse_prefix(prefix: &str) -> Result<Path, ConfigError> {
+    let path = Path::parse(prefix).map_err(|_invalid| ConfigError::SpillPrefix)?;
+    if path.as_ref().is_empty() {
+        return Err(ConfigError::SpillPrefix);
+    }
+    Ok(path)
+}
+
 /// Spilled response bodies.
 #[derive(Clone, Debug)]
 pub struct SpillStore {
@@ -43,11 +52,10 @@ impl SpillStore {
     ///
     /// Returns [`ConfigError::SpillPrefix`] for an empty or invalid prefix.
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Result<Self, ConfigError> {
-        let prefix = Path::parse(prefix).map_err(|_invalid| ConfigError::SpillPrefix)?;
-        if prefix.as_ref().is_empty() {
-            return Err(ConfigError::SpillPrefix);
-        }
-        Ok(Self { store, prefix })
+        Ok(Self {
+            store,
+            prefix: parse_prefix(prefix)?,
+        })
     }
 
     /// The directory of a batch's spilled bodies.

@@ -1,0 +1,9 @@
+# The redis-sortedset transport, matching manifests/llm-d-async-redis.yaml.
+secretFiles:
+  BATCH_GATEWAY_WORKER_REDIS_URL: {secretName: e2e-redis, key: url}
+
+config:
+  worker:
+    transport:
+      kind: redis
+      result_queue: batch-rs.results

@@ -1,10 +1,11 @@
 //! The [`Worker`]: claims batches, processes each under a lease with bounded
 //! concurrency, and runs the result collectors.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 
 use batch_gateway_core::{
     batches::{
+        headers::HeaderAllowlist,
         ledger::BatchLedger,
         ownership::{BatchOwnership, WorkerId},
     },
@@ -18,7 +19,7 @@ use tracing::Instrument as _;
 
 use crate::{
     batch, collector,
-    config::{ConfigError, Settings, TransportConfig, WorkerConfig},
+    config::{ConfigError, Settings, WorkerConfig},
     metrics::{Counter, WorkerMetrics},
     routing::Router,
     spill::SpillStore,
@@ -36,6 +37,8 @@ pub struct WorkerDeps {
     pub files: Arc<dyn FileService>,
     /// Opens pass-through headers.
     pub sealer: Arc<dyn Sealer>,
+    /// Headers forwarded on dispatch; every other opened header is dropped.
+    pub pass_through_headers: HeaderAllowlist,
     /// Byte store of spilled response bodies.
     pub spill_store: Arc<dyn ObjectStore>,
     /// Source of worker IDs, dispatch tokens and spill keys.
@@ -68,6 +71,8 @@ pub(crate) struct Context {
     pub(crate) files: Arc<dyn FileService>,
     /// Opens pass-through headers.
     pub(crate) sealer: Arc<dyn Sealer>,
+    /// Headers forwarded on dispatch.
+    pub(crate) pass_through_headers: HeaderAllowlist,
     /// Spilled bodies.
     pub(crate) spill: SpillStore,
     /// Randomness.
@@ -78,8 +83,6 @@ pub(crate) struct Context {
     pub(crate) router: Router,
     /// Timing and limits.
     pub(crate) settings: Settings,
-    /// Lease of a received result.
-    pub(crate) result_lease: Duration,
     /// Counters.
     pub(crate) metrics: Arc<WorkerMetrics>,
 }
@@ -109,13 +112,6 @@ impl Worker {
         let settings = config.settings()?;
         let router = Router::new(&config.routing);
         let spill = SpillStore::new(deps.spill_store, &config.results.spill_prefix)?;
-        let result_lease = Duration::from_millis(match &config.transport {
-            TransportConfig::Redis(redis) => redis.result_lease_ms,
-            TransportConfig::Sql(sql) => sql.result_lease_ms,
-        });
-        if result_lease.is_zero() {
-            return Err(ConfigError::Zero("transport.result_lease_ms").into());
-        }
         let transports = Transports::open(&config.transport, router.queues()).await?;
         let worker = WorkerId::generate(deps.random.as_ref())?;
         tracing::info!(worker_id = %worker, queues = router.queues().len(), "batch worker started");
@@ -126,12 +122,12 @@ impl Worker {
                 ledger: deps.ledger,
                 files: deps.files,
                 sealer: deps.sealer,
+                pass_through_headers: deps.pass_through_headers,
                 spill,
                 random: deps.random,
                 transports,
                 router,
                 settings,
-                result_lease,
                 metrics: Arc::new(WorkerMetrics::default()),
             }),
         })

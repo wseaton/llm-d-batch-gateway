@@ -175,7 +175,8 @@ impl InputLines {
 pub(crate) enum LineErrorCode {
     /// Not a JSON object.
     InvalidJson,
-    /// `custom_id` missing, not a string or empty.
+    /// `custom_id` missing, not a string, empty or holding a control
+    /// character.
     InvalidCustomId,
     /// `custom_id` repeats an earlier line's.
     DuplicateCustomId,
@@ -185,6 +186,8 @@ pub(crate) enum LineErrorCode {
     InvalidUrl,
     /// `body` missing or not a JSON object.
     InvalidBody,
+    /// `body.model` holds a control character.
+    InvalidModel,
     /// The line is longer than the limit.
     LineTooLarge,
 }
@@ -199,6 +202,7 @@ impl LineErrorCode {
             Self::InvalidMethod => "invalid_method",
             Self::InvalidUrl => "invalid_url",
             Self::InvalidBody => "invalid_body",
+            Self::InvalidModel => "invalid_model",
             Self::LineTooLarge => "line_too_large",
         }
     }
@@ -211,6 +215,7 @@ impl LineErrorCode {
             Self::InvalidMethod => Some("method"),
             Self::InvalidUrl => Some("url"),
             Self::InvalidBody => Some("body"),
+            Self::InvalidModel => Some("body.model"),
         }
     }
 }
@@ -287,11 +292,11 @@ pub(crate) fn validate(bytes: &[u8], endpoint: &Endpoint) -> Result<ValidLine, L
     let line: RawLine<'_> =
         serde_json::from_slice(bytes).map_err(|error| not_object(format!(": {error}")))?;
     let custom_id = string(line.custom_id)
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
         .ok_or_else(|| {
             LineError::new(
                 LineErrorCode::InvalidCustomId,
-                "custom_id must be a non-empty string",
+                "custom_id must be a non-empty string without control characters",
             )
         })?;
     if string(line.method).as_deref() != Some("POST") {
@@ -317,6 +322,15 @@ pub(crate) fn validate(bytes: &[u8], endpoint: &Endpoint) -> Result<ValidLine, L
             serde_json::Value::String(model) if !model.is_empty() => Some(model),
             _ => None,
         });
+    if model
+        .as_deref()
+        .is_some_and(|model| model.chars().any(char::is_control))
+    {
+        return Err(LineError::new(
+            LineErrorCode::InvalidModel,
+            "body.model must not contain control characters",
+        ));
+    }
     Ok(ValidLine { custom_id, model })
 }
 
@@ -476,7 +490,7 @@ mod tests {
 
     #[test]
     fn invalid_lines_name_a_stable_code() {
-        let cases: [(&str, LineErrorCode); 13] = [
+        let cases: [(&str, LineErrorCode); 18] = [
             ("not json", LineErrorCode::InvalidJson),
             ("[1]", LineErrorCode::InvalidJson),
             (r#"{"custom_id":"a""#, LineErrorCode::InvalidJson),
@@ -520,6 +534,26 @@ mod tests {
                 r#"{"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":"{}"}"#,
                 LineErrorCode::InvalidBody,
             ),
+            (
+                r#"{"custom_id":"a\u0000b","method":"POST","url":"/v1/chat/completions","body":{}}"#,
+                LineErrorCode::InvalidCustomId,
+            ),
+            (
+                r#"{"custom_id":"a\nb","method":"POST","url":"/v1/chat/completions","body":{}}"#,
+                LineErrorCode::InvalidCustomId,
+            ),
+            (
+                r#"{"custom_id":"a\u007fb","method":"POST","url":"/v1/chat/completions","body":{}}"#,
+                LineErrorCode::InvalidCustomId,
+            ),
+            (
+                r#"{"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"m\u0000"}}"#,
+                LineErrorCode::InvalidModel,
+            ),
+            (
+                r#"{"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{"model":"\u0085m"}}"#,
+                LineErrorCode::InvalidModel,
+            ),
         ];
         for (line, code) in cases {
             let error = validate(line.as_bytes(), &endpoint()).unwrap_err();
@@ -528,6 +562,17 @@ mod tests {
         assert_eq!(LineErrorCode::InvalidJson.as_str(), "invalid_json_line");
         assert_eq!(LineErrorCode::DuplicateCustomId.param(), Some("custom_id"));
         assert_eq!(LineErrorCode::LineTooLarge.param(), None);
+        assert_eq!(LineErrorCode::InvalidModel.as_str(), "invalid_model");
+        assert_eq!(LineErrorCode::InvalidModel.param(), Some("body.model"));
+        assert!(
+            validate(
+                r#"{"custom_id":"tab\u00e9 \ud83d\ude00","method":"POST","url":"/v1/chat/completions","body":{}}"#
+                    .as_bytes(),
+                &endpoint()
+            )
+            .is_ok(),
+            "non-ASCII text is not a control character"
+        );
     }
 
     #[test]

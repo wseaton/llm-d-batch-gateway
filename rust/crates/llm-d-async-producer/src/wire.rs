@@ -168,8 +168,9 @@ impl UnixSeconds {
     }
 }
 
-/// One request for the worker to dispatch to the inference gateway.
-#[derive(Debug, Clone)]
+/// One request for the worker to dispatch to the inference gateway. Its `Debug` output names the
+/// header keys but not their values, and leaves the payload and metadata out.
+#[derive(Clone)]
 pub struct Request {
     /// Caller-chosen identifier, echoed in the result.
     pub id: RequestId,
@@ -190,6 +191,20 @@ pub struct Request {
     pub endpoint: Option<String>,
     /// Model name the worker reports on traces. It does not change the dispatched body.
     pub model: Option<String>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("token", &self.token)
+            .field("created", &self.created)
+            .field("deadline", &self.deadline)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request {
@@ -552,6 +567,29 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn debug_names_header_keys_without_values() {
+        let mut request = Request::new(
+            RequestId::new("req-1").unwrap(),
+            RequestToken::from_bytes([7; 16]),
+            UnixSeconds(1),
+            UnixSeconds(2),
+            Some(raw(r#"{"prompt":"secret prompt"}"#)),
+        );
+        request
+            .headers
+            .insert("authorization".to_owned(), "Bearer sk-secret".to_owned());
+        request
+            .metadata
+            .insert("note".to_owned(), "secret note".to_owned());
+        let debug = format!("{request:?}");
+        assert!(debug.contains("authorization"), "{debug}");
+        assert!(debug.contains("req-1"), "{debug}");
+        for secret in ["sk-secret", "secret prompt", "secret note"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
     }
 
     const GO_ENVELOPES: &str = include_str!("../tests/fixtures/go_envelopes.jsonl");

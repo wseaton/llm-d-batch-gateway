@@ -96,7 +96,10 @@ pub(crate) async fn ingest(run: &BatchRun) -> Result<Ingested, StepError> {
             } else {
                 Err((
                     LineErrorCode::DuplicateCustomId,
-                    format!("custom_id `{}` appears on an earlier line", valid.custom_id),
+                    format!(
+                        "custom_id `{}` appears on an earlier line",
+                        codes::excerpt(&valid.custom_id)
+                    ),
                 ))
             }
         });

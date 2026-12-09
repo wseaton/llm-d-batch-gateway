@@ -3,15 +3,19 @@
 //!
 //! Status writes are single conditional statements fenced on the batch ID,
 //! the worker, the epoch and the expected source status. Ledger writes are
-//! conditional on line state and token. Statements that lock ledger rows
-//! take them in `(batch_id, ordinal)` order before any batch row, so ledger
-//! transactions never deadlock with each other.
+//! conditional on line state and token. Statements that write ledger rows
+//! lock them in `(batch_id, ordinal)` order before they update any batch
+//! row, so ledger writes do not deadlock with each other. A statement that
+//! locks a batch row first and then its ledger rows (a cascading delete of
+//! the batch) can still deadlock with a ledger write; Postgres aborts one of
+//! them with SQLSTATE 40P01, which is classified retryable, and every
+//! transaction runs under a five second lock timeout.
 
 mod ledger;
 mod ownership;
 pub mod schema;
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use async_trait::async_trait;
 use batch_gateway_core::{
@@ -84,7 +88,7 @@ impl PostgresWorkerCatalog {
     /// ordinal to start after (-1 for none), `$3` limit.
     #[must_use]
     pub fn dispatch_statement(&self) -> String {
-        ledger::dispatch_sql(&self.ledger)
+        ledger::dispatch_sql(&self.ledger, self.batches.as_str())
     }
 
     /// The statement that locks the lines results answer, for plan
@@ -111,7 +115,7 @@ impl PostgresWorkerCatalog {
     /// The progress count, for plan inspection. Parameter: `$1` batch.
     #[must_use]
     pub fn progress_statement(&self) -> String {
-        ledger::progress_sql(&self.ledger)
+        ledger::progress_sql(&self.ledger, self.batches.as_str())
     }
 
     /// The stranded-ledger sweep, for plan inspection. Parameter: `$1`
@@ -147,6 +151,16 @@ impl PostgresWorkerCatalog {
         .await
         .map_err(|e| self.backend_error(&e))?;
         Ok(tx)
+    }
+}
+
+/// `text` as Postgres stores it: TEXT and JSONB cannot hold NUL, so each
+/// NUL becomes U+FFFD.
+fn storable(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', "\u{fffd}"))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -258,13 +272,13 @@ impl BatchLedger for PostgresWorkerCatalog {
         ledgered(ledger::fail_lines(self, batch, None, code, message).await)
     }
 
-    async fn submitted(
+    async fn stopped(
         &self,
         batch: &BatchId,
         after: Option<u64>,
         limit: u32,
     ) -> Result<Vec<(u64, BatchRequestId)>, LedgerError> {
-        ledgered(ledger::submitted(self, batch, after, limit).await)
+        ledgered(ledger::stopped(self, batch, after, limit).await)
     }
 
     async fn progress(&self, batch: &BatchId) -> Result<LedgerProgress, LedgerError> {
@@ -281,8 +295,9 @@ impl BatchLedger for PostgresWorkerCatalog {
         kind: FinishedKind,
         after: Option<u64>,
         limit: u32,
+        max_bytes: u64,
     ) -> Result<Vec<FinishedLine>, LedgerError> {
-        ledgered(ledger::finished(self, batch, kind, after, limit).await)
+        ledgered(ledger::finished(self, batch, kind, after, limit, max_bytes).await)
     }
 
     async fn locate(

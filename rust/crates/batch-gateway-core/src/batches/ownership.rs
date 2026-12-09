@@ -127,6 +127,17 @@ pub enum Transition {
         /// Files and counts; empty for a batch cancelled before it started.
         results: BatchResults,
     },
+    /// `in_progress`, `finalizing` or `cancelling` to `failed` when
+    /// processing cannot continue. Releases the batch.
+    Abort {
+        /// The status the batch is in.
+        from: BatchStatus,
+        /// Why processing stopped.
+        errors: Vec<BatchErrorEntry>,
+        /// Files and counts written before stopping; `None` keeps the
+        /// recorded counts and sets no file.
+        results: Option<BatchResults>,
+    },
 }
 
 /// Terminal status reached from `finalizing`.
@@ -149,6 +160,7 @@ impl Transition {
             Self::Finalize => BatchStatus::InProgress,
             Self::Finish { .. } => BatchStatus::Finalizing,
             Self::Cancel { .. } => BatchStatus::Cancelling,
+            Self::Abort { from, .. } => *from,
         }
     }
 
@@ -157,7 +169,7 @@ impl Transition {
     pub const fn to(&self) -> BatchStatus {
         match self {
             Self::Start { .. } => BatchStatus::InProgress,
-            Self::Fail { .. } => BatchStatus::Failed,
+            Self::Fail { .. } | Self::Abort { .. } => BatchStatus::Failed,
             Self::ExpireUnstarted
             | Self::Finish {
                 status: TerminalStatus::Expired,
@@ -227,7 +239,9 @@ pub enum OwnershipError {
 #[async_trait]
 pub trait BatchOwnership: Send + Sync {
     /// Claim up to `limit` claimable batches for `worker` with a lease of
-    /// `ttl`, skipping batches locked by concurrent claims.
+    /// `ttl`, skipping batches locked by concurrent claims. A claimed batch
+    /// whose stored record cannot be read is moved to `failed` in the same
+    /// transaction and not returned.
     ///
     /// # Errors
     ///
@@ -361,14 +375,38 @@ mod tests {
                 BatchStatus::Expired,
             ),
             (
-                Transition::Cancel { results },
+                Transition::Cancel {
+                    results: results.clone(),
+                },
                 BatchStatus::Cancelling,
                 BatchStatus::Cancelled,
             ),
         ];
-        for (transition, from, to) in transitions {
+        let aborts = [
+            BatchStatus::InProgress,
+            BatchStatus::Finalizing,
+            BatchStatus::Cancelling,
+        ]
+        .map(|from| {
+            (
+                Transition::Abort {
+                    from,
+                    errors: Vec::new(),
+                    results: Some(results.clone()),
+                },
+                from,
+                BatchStatus::Failed,
+            )
+        });
+        for (transition, from, to) in transitions.into_iter().chain(aborts) {
             assert_eq!((transition.from(), transition.to()), (from, to));
             assert!(from.can_transition_to(to), "{from} -> {to}");
         }
+        let terminal = Transition::Abort {
+            from: BatchStatus::Completed,
+            errors: Vec::new(),
+            results: None,
+        };
+        assert!(!terminal.from().can_transition_to(terminal.to()));
     }
 }

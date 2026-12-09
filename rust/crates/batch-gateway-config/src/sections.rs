@@ -1,0 +1,914 @@
+//! The shared configuration sections, their defaults, and their validation
+//! into [`SharedSettings`]. Durations are whole seconds.
+
+use std::{path::PathBuf, time::Duration};
+
+use batch_gateway_core::{
+    api::{
+        owner::{Tenancy, TenancyError},
+        service::{ApiSettings, ApiSettingsError},
+    },
+    batches::{
+        completion_window::{CompletionWindowBounds, CompletionWindowBoundsError},
+        endpoint::{EndpointAllowlist, EndpointError},
+        headers::HeaderAllowlist,
+        service::default::BatchServiceConfig,
+    },
+    files::{
+        contracts::InvalidField,
+        model::FileExpiration,
+        service::default::{FileServiceConfig, FileServiceConfigError, MIN_ABANDON_MARGIN},
+        store::cloud::{CloudStoreError, GcsSettings, S3Settings},
+    },
+    sealing::SealingSettings,
+};
+use batch_gateway_postgres::{
+    batches::schema::{DEFAULT_BATCHES_TABLE, batches_table},
+    files::schema::{DEFAULT_FILES_TABLE, files_table},
+    pool::PostgresSettings,
+    schema::{SchemaError, TableName},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+
+/// The shared top-level sections of a configuration document. Adapters
+/// embed it with `#[serde(flatten)]` in a document that denies unknown
+/// fields; on its own it ignores the keys of other sections.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct SharedConfig {
+    /// Owner resolution.
+    #[serde(default)]
+    pub tenancy: TenancyConfig,
+    /// The metadata database.
+    pub postgres: PostgresSettings,
+    /// The byte store of file contents.
+    #[serde(with = "serde_yaml::with::singleton_map")]
+    pub store: StoreConfig,
+    /// The Files API and file lifecycle.
+    #[serde(default)]
+    pub files: FilesConfig,
+    /// The Batch API.
+    #[serde(default)]
+    pub batches: BatchesConfig,
+    /// Encryption at rest of pass-through headers.
+    #[serde(default)]
+    pub sealing: SealingSettings,
+}
+
+/// Request limits of the `api` section. An adapter whose `api` section has
+/// keys of its own embeds it there with `#[serde(flatten)]`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApiLimits {
+    /// Seconds a request other than an upload may take to produce its
+    /// response head.
+    #[serde(with = "crate::seconds")]
+    pub request_timeout: Duration,
+    /// Largest accepted JSON request body in bytes.
+    pub max_json_body_bytes: u64,
+}
+
+impl Default for ApiLimits {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(60),
+            max_json_body_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Owner resolution from a trusted header.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct TenancyConfig {
+    /// Name of the header carrying the tenant, set by a trusted component
+    /// in front of the gateway.
+    pub header: String,
+    /// Tenant of requests without the header; such requests are rejected
+    /// with 401 when unset.
+    pub default_tenant: Option<String>,
+}
+
+impl Default for TenancyConfig {
+    fn default() -> Self {
+        Self {
+            header: "x-tenant-id".to_owned(),
+            default_tenant: None,
+        }
+    }
+}
+
+/// Where file bytes are stored.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreConfig {
+    /// A local directory, for a single replica.
+    Filesystem(FilesystemStoreConfig),
+    /// An S3 or S3-compatible bucket.
+    S3(S3Settings),
+    /// A Google Cloud Storage bucket.
+    Gcs(GcsSettings),
+}
+
+/// Settings of the local filesystem byte store.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FilesystemStoreConfig {
+    /// Root directory, created if missing.
+    pub root: PathBuf,
+}
+
+/// Settings of the Files API and file lifecycle.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct FilesConfig {
+    /// Files table name.
+    pub table: String,
+    /// Largest uploaded file in bytes.
+    pub max_file_bytes: u64,
+    /// Bytes every tenant may store.
+    pub tenant_quota_bytes: u64,
+    /// Bytes an upload request may carry beyond the file: multipart
+    /// framing and text fields.
+    pub max_form_overhead_bytes: u64,
+    /// Time allowed for one upload.
+    #[serde(with = "crate::seconds")]
+    pub upload_timeout: Duration,
+    /// Extra time for upload completion recovery and cleanup.
+    #[serde(with = "crate::seconds")]
+    pub reconciliation_timeout: Duration,
+    /// Age after which a pending upload is treated as abandoned.
+    #[serde(with = "crate::seconds")]
+    pub abandon_after: Duration,
+    /// Slack between the longest write and its abandonment; at least 5.
+    #[serde(with = "crate::seconds")]
+    pub abandon_margin: Duration,
+    /// Time allowed for writing a batch output or error file.
+    #[serde(with = "crate::seconds")]
+    pub system_write_timeout: Duration,
+    /// Lease a reaper holds on a cleanup row.
+    #[serde(with = "crate::seconds")]
+    pub cleanup_lease: Duration,
+    /// Rows each reaper step handles per pass.
+    pub reap_batch_size: u32,
+    /// Expiration in seconds of uploads without `expires_after`; when unset,
+    /// `batch` uploads expire after thirty days and others never.
+    pub default_expires_after: Option<u32>,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        let service = FileServiceConfig::default();
+        Self {
+            table: DEFAULT_FILES_TABLE.to_owned(),
+            max_file_bytes: service.max_file_bytes,
+            tenant_quota_bytes: 10 * 1024 * 1024 * 1024,
+            max_form_overhead_bytes: 64 * 1024,
+            upload_timeout: service.upload_timeout,
+            reconciliation_timeout: service.reconciliation_timeout,
+            abandon_after: service.abandon_after,
+            abandon_margin: MIN_ABANDON_MARGIN,
+            system_write_timeout: service.system_write_timeout,
+            cleanup_lease: service.cleanup_lease,
+            reap_batch_size: service.reap_batch_size,
+            default_expires_after: None,
+        }
+    }
+}
+
+/// Settings of the Batch API.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BatchesConfig {
+    /// Batches table name.
+    pub table: String,
+    /// Endpoints batches may target beyond the OpenAI ones.
+    pub extra_endpoints: Vec<String>,
+    /// Shortest accepted `completion_window`, in seconds.
+    #[serde(with = "crate::seconds")]
+    pub min_completion_window: Duration,
+    /// Longest accepted `completion_window`, in seconds.
+    #[serde(with = "crate::seconds")]
+    pub max_completion_window: Duration,
+    /// Request headers captured at batch creation and forwarded on every
+    /// request dispatched for the batch.
+    pub pass_through_headers: Vec<String>,
+}
+
+impl Default for BatchesConfig {
+    fn default() -> Self {
+        Self {
+            table: DEFAULT_BATCHES_TABLE.to_owned(),
+            extra_endpoints: Vec::new(),
+            min_completion_window: CompletionWindowBounds::DEFAULT_MIN,
+            max_completion_window: CompletionWindowBounds::DEFAULT_MAX,
+            pass_through_headers: Vec::new(),
+        }
+    }
+}
+
+/// Deserialize from YAML `text` an adapter document that embeds
+/// [`SharedConfig`] with `#[serde(flatten)]`. The shared sections are read
+/// on their own first, so their errors carry the key path, line and column
+/// that flattening drops.
+///
+/// # Errors
+///
+/// Returns the first error of the shared sections, else of the document.
+pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error> {
+    serde_yaml::from_str::<SharedConfig>(text)?;
+    serde_yaml::from_str(text)
+}
+
+/// The validated shared settings.
+#[derive(Clone, Debug)]
+pub struct SharedSettings {
+    /// Owner resolution.
+    pub tenancy: Tenancy,
+    /// Request limits of the HTTP adapters.
+    pub limits: RequestLimits,
+    /// Headers captured at batch creation that the worker forwards.
+    pub pass_through_headers: HeaderAllowlist,
+    /// What the services are built from.
+    pub services: ServiceSettings,
+}
+
+/// Request limits of the HTTP adapters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestLimits {
+    /// Deadline for producing the response head of a non-upload request.
+    pub request_timeout: Duration,
+    /// Largest JSON request body in bytes.
+    pub max_json_body_bytes: u64,
+    /// Largest upload request body in bytes: the largest file plus the
+    /// form overhead.
+    pub upload_body_limit: u64,
+}
+
+/// Everything [`crate::services::ServiceSet`] is built from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceSettings {
+    /// The metadata database.
+    pub postgres: PostgresSettings,
+    /// The byte store.
+    pub store: StoreConfig,
+    /// Files table.
+    pub files_table: TableName,
+    /// Batches table.
+    pub batches_table: TableName,
+    /// Bytes every tenant may store; fits an `i64`.
+    pub tenant_quota_bytes: u64,
+    /// Files service limits.
+    pub file_service: FileServiceConfig,
+    /// Batch service limits.
+    pub batch_service: BatchServiceConfig,
+    /// HTTP semantics settings of [`batch_gateway_core::api::service::Api`].
+    pub api: ApiSettings,
+    /// Pass-through header sealing.
+    pub sealing: SealingSettings,
+}
+
+/// A shared setting is invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum SharedConfigError {
+    /// A duration that must be positive is zero.
+    #[error("{0} must be greater than zero")]
+    ZeroDuration(&'static str),
+    /// A size that must be positive is zero.
+    #[error("{0} must be greater than zero")]
+    ZeroSize(&'static str),
+    /// Invalid tenancy settings.
+    #[error("invalid tenancy")]
+    Tenancy(#[source] TenancyError),
+    /// Invalid files table name.
+    #[error("invalid files.table")]
+    FilesTable(#[source] SchemaError),
+    /// Invalid batches table name.
+    #[error("invalid batches.table")]
+    BatchesTable(#[source] SchemaError),
+    /// Invalid file limits.
+    #[error("invalid files settings")]
+    Files(#[source] FileServiceConfigError),
+    /// The tenant quota does not fit the catalog's usage column.
+    #[error("files.tenant_quota_bytes {0} exceeds {max}", max = i64::MAX)]
+    TenantQuotaTooLarge(u64),
+    /// The default expiration is out of range.
+    #[error("invalid files.default_expires_after")]
+    DefaultExpiration(#[source] InvalidField),
+    /// An extra endpoint is malformed.
+    #[error("invalid batches.extra_endpoints")]
+    ExtraEndpoint(#[source] EndpointError),
+    /// The completion window bounds are inconsistent.
+    #[error("invalid batches completion window bounds")]
+    CompletionWindow(#[source] CompletionWindowBoundsError),
+    /// The API settings are invalid.
+    #[error("invalid API settings")]
+    Api(#[source] ApiSettingsError),
+    /// The cloud store settings are invalid.
+    #[error("invalid store settings")]
+    Store(#[source] CloudStoreError),
+}
+
+impl SharedConfig {
+    /// Check the shared sections and the `api` request limits, and derive
+    /// the typed settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first invalid setting as a [`SharedConfigError`].
+    pub fn validate(&self, api: &ApiLimits) -> Result<SharedSettings, SharedConfigError> {
+        if api.request_timeout.is_zero() {
+            return Err(SharedConfigError::ZeroDuration("api.request_timeout"));
+        }
+        if api.max_json_body_bytes == 0 {
+            return Err(SharedConfigError::ZeroSize("api.max_json_body_bytes"));
+        }
+        match &self.store {
+            StoreConfig::Filesystem(_) => {}
+            StoreConfig::S3(settings) => settings.validate().map_err(SharedConfigError::Store)?,
+            StoreConfig::Gcs(settings) => settings.validate().map_err(SharedConfigError::Store)?,
+        }
+        let tenancy = Tenancy::new(&self.tenancy.header, self.tenancy.default_tenant.as_deref())
+            .map_err(SharedConfigError::Tenancy)?;
+        let files_table = files_table(&self.files.table).map_err(SharedConfigError::FilesTable)?;
+        let batches_table =
+            batches_table(&self.batches.table).map_err(SharedConfigError::BatchesTable)?;
+        let file_service = self.files.service_config();
+        file_service.validate().map_err(SharedConfigError::Files)?;
+        if i64::try_from(self.files.tenant_quota_bytes).is_err() {
+            return Err(SharedConfigError::TenantQuotaTooLarge(
+                self.files.tenant_quota_bytes,
+            ));
+        }
+        let default_file_expiration = self
+            .files
+            .default_expires_after
+            .map(FileExpiration::try_from)
+            .transpose()
+            .map_err(SharedConfigError::DefaultExpiration)?;
+        let batch_service = BatchServiceConfig {
+            endpoints: EndpointAllowlist::new(&self.batches.extra_endpoints)
+                .map_err(SharedConfigError::ExtraEndpoint)?,
+            completion_window: CompletionWindowBounds::new(
+                self.batches.min_completion_window,
+                self.batches.max_completion_window,
+            )
+            .map_err(SharedConfigError::CompletionWindow)?,
+        };
+        let api_settings = ApiSettings {
+            pass_through_headers: self.batches.pass_through_headers.clone(),
+            default_file_expiration,
+            upload_timeout: self.files.upload_timeout,
+        };
+        let pass_through_headers = validate_api_settings(&api_settings)?;
+        Ok(SharedSettings {
+            tenancy,
+            limits: RequestLimits {
+                request_timeout: api.request_timeout,
+                max_json_body_bytes: api.max_json_body_bytes,
+                upload_body_limit: self
+                    .files
+                    .max_file_bytes
+                    .saturating_add(self.files.max_form_overhead_bytes),
+            },
+            pass_through_headers,
+            services: ServiceSettings {
+                postgres: self.postgres.clone(),
+                store: self.store.clone(),
+                files_table,
+                batches_table,
+                tenant_quota_bytes: self.files.tenant_quota_bytes,
+                file_service,
+                batch_service,
+                api: api_settings,
+                sealing: self.sealing.clone(),
+            },
+        })
+    }
+}
+
+impl FilesConfig {
+    /// The Files service limits.
+    fn service_config(&self) -> FileServiceConfig {
+        FileServiceConfig {
+            max_file_bytes: self.max_file_bytes,
+            upload_timeout: self.upload_timeout,
+            reconciliation_timeout: self.reconciliation_timeout,
+            abandon_after: self.abandon_after,
+            abandon_margin: self.abandon_margin,
+            system_write_timeout: self.system_write_timeout,
+            cleanup_lease: self.cleanup_lease,
+            reap_batch_size: self.reap_batch_size,
+        }
+    }
+}
+
+/// Check the API settings the way [`batch_gateway_core::api::service::Api`]
+/// does when it is built, and return the pass-through allowlist.
+fn validate_api_settings(settings: &ApiSettings) -> Result<HeaderAllowlist, SharedConfigError> {
+    if settings.upload_timeout.is_zero() {
+        return Err(SharedConfigError::Api(ApiSettingsError::ZeroUploadTimeout));
+    }
+    HeaderAllowlist::new(&settings.pass_through_headers)
+        .map_err(|invalid| SharedConfigError::Api(ApiSettingsError::PassThroughHeader(invalid.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use batch_gateway_core::{
+        api::service::ApiSettingsError,
+        files::{service::default::FileServiceConfig, store::cloud::CloudStoreError},
+        sealing::SealingSettings,
+    };
+    use batch_gateway_postgres::pool::SslMode;
+    use serde::Deserialize;
+    use serde_yaml::{Mapping, Value};
+
+    use crate::sections::{
+        ApiLimits, BatchesConfig, FilesConfig, SharedConfig, SharedConfigError, SharedSettings,
+        StoreConfig, TenancyConfig, from_str,
+    };
+
+    const EXAMPLE: &str = include_str!("../../batch-gateway/config.example.yaml");
+
+    const MINIMAL: &str = "
+postgres: {url: 'postgres://u:p@db/batch'}
+store: {filesystem: {root: /var/lib/bg}}
+";
+
+    /// An adapter document: its own `api` section holding the limits, and
+    /// the shared sections flattened beside it.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Document {
+        #[serde(default)]
+        api: ApiLimits,
+        #[serde(flatten)]
+        shared: SharedConfig,
+    }
+
+    /// The `api` section of an adapter with listener keys of its own.
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(deny_unknown_fields, default)]
+    struct ListenerApi {
+        listen: Option<String>,
+        connections: Option<Value>,
+        #[serde(flatten)]
+        limits: ApiLimits,
+    }
+
+    /// An adapter document with top-level sections of its own.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ListenerDocument {
+        roles: Vec<String>,
+        #[serde(default)]
+        api: ListenerApi,
+        #[serde(default)]
+        logging: Option<Value>,
+        #[serde(flatten)]
+        shared: SharedConfig,
+    }
+
+    fn parse(yaml: &str) -> Result<Document, serde_yaml::Error> {
+        from_str(yaml)
+    }
+
+    fn validate(yaml: &str) -> Result<SharedSettings, SharedConfigError> {
+        let document = parse(yaml).unwrap();
+        document.shared.validate(&document.api)
+    }
+
+    #[test]
+    fn a_minimal_document_gets_defaults() {
+        let document = parse(MINIMAL).unwrap();
+        assert_eq!(document.api, ApiLimits::default());
+        assert_eq!(document.api.request_timeout, Duration::from_secs(60));
+        assert_eq!(document.api.max_json_body_bytes, 1024 * 1024);
+        let shared = &document.shared;
+        assert_eq!(shared.tenancy, TenancyConfig::default());
+        assert_eq!(shared.tenancy.header, "x-tenant-id");
+        assert!(shared.tenancy.default_tenant.is_none());
+        assert_eq!(shared.files, FilesConfig::default());
+        assert_eq!(shared.files.table, "batch_gateway_files");
+        assert_eq!(shared.files.max_file_bytes, 200 * 1024 * 1024);
+        assert_eq!(shared.files.tenant_quota_bytes, 10 * 1024 * 1024 * 1024);
+        assert_eq!(shared.files.max_form_overhead_bytes, 64 * 1024);
+        assert_eq!(shared.files.abandon_margin, Duration::from_secs(5));
+        assert!(shared.files.default_expires_after.is_none());
+        assert_eq!(shared.batches, BatchesConfig::default());
+        assert_eq!(shared.batches.table, "batch_gateway_batches");
+        assert!(shared.batches.extra_endpoints.is_empty());
+        assert!(shared.batches.pass_through_headers.is_empty());
+        assert_eq!(shared.batches.min_completion_window, Duration::from_secs(1));
+        assert_eq!(
+            shared.batches.max_completion_window,
+            Duration::from_secs(30 * 24 * 3600)
+        );
+        assert_eq!(shared.sealing, SealingSettings::default());
+        assert!(shared.sealing.enabled);
+        assert_eq!(shared.postgres.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(shared.postgres.max_connections, 10);
+
+        let settings = shared.validate(&document.api).unwrap();
+        assert_eq!(settings.limits.request_timeout, Duration::from_secs(60));
+        assert_eq!(settings.limits.max_json_body_bytes, 1024 * 1024);
+        assert_eq!(
+            settings.limits.upload_body_limit,
+            200 * 1024 * 1024 + 64 * 1024
+        );
+        assert_eq!(settings.tenancy.header(), "x-tenant-id");
+        assert!(settings.tenancy.resolve(&[]).is_err());
+        assert!(
+            settings
+                .tenancy
+                .resolve(&[("x-tenant-id", b"acme".as_slice())])
+                .is_ok()
+        );
+        assert!(!settings.pass_through_headers.allows("authorization"));
+        let services = &settings.services;
+        assert_eq!(services.file_service, FileServiceConfig::default());
+        assert_eq!(services.files_table.as_str(), "batch_gateway_files");
+        assert_eq!(services.batches_table.as_str(), "batch_gateway_batches");
+        assert_eq!(services.tenant_quota_bytes, 10 * 1024 * 1024 * 1024);
+        assert!(services.api.pass_through_headers.is_empty());
+        assert!(services.api.default_file_expiration.is_none());
+        assert_eq!(
+            services.api.upload_timeout,
+            services.file_service.upload_timeout
+        );
+        assert_eq!(services.postgres, shared.postgres);
+        assert_eq!(services.store, shared.store);
+        assert_eq!(services.sealing, shared.sealing);
+    }
+
+    #[test]
+    fn every_key_is_read() {
+        let settings = validate(
+            "
+api: {request_timeout: 5, max_json_body_bytes: 2048}
+tenancy: {header: X-MaaS-Username, default_tenant: anonymous}
+postgres:
+  url: postgres://u:p@db/batch
+  ssl_mode: disable
+  ssl_root_cert: /etc/ca.pem
+  max_connections: 3
+  acquire_timeout: 4
+store:
+  s3:
+    bucket: b
+    endpoint: http://s3:8333
+    allow_http: true
+    access_key_id: id
+    secret_access_key: key
+files:
+  table: f_table
+  max_file_bytes: 1048576
+  tenant_quota_bytes: 2097152
+  max_form_overhead_bytes: 1024
+  upload_timeout: 10
+  reconciliation_timeout: 0
+  abandon_after: 60
+  abandon_margin: 6
+  system_write_timeout: 30
+  cleanup_lease: 40
+  reap_batch_size: 50
+  default_expires_after: 86400
+batches:
+  table: b_table
+  extra_endpoints: [/v1/rerank]
+  min_completion_window: 60
+  max_completion_window: 86400
+  pass_through_headers: [Authorization]
+sealing: {enabled: false, accept_plaintext: true}
+",
+        )
+        .unwrap();
+        assert_eq!(settings.limits.request_timeout, Duration::from_secs(5));
+        assert_eq!(settings.limits.max_json_body_bytes, 2048);
+        assert_eq!(settings.limits.upload_body_limit, 1_048_576 + 1_024);
+        assert_eq!(settings.tenancy.header(), "x-maas-username");
+        assert_eq!(
+            settings.tenancy.resolve(&[]).unwrap().tenant_id(),
+            "anonymous"
+        );
+        assert!(settings.pass_through_headers.allows("authorization"));
+        let services = &settings.services;
+        assert_eq!(services.postgres.ssl_mode, SslMode::Disable);
+        assert_eq!(services.postgres.max_connections, 3);
+        assert_eq!(services.postgres.acquire_timeout, Duration::from_secs(4));
+        assert_eq!(
+            services.postgres.ssl_root_cert.as_deref(),
+            Some(std::path::Path::new("/etc/ca.pem"))
+        );
+        let StoreConfig::S3(s3) = &services.store else {
+            panic!("s3 store expected");
+        };
+        assert_eq!(s3.secret_access_key.as_ref().unwrap().expose(), "key");
+        assert_eq!(services.files_table.as_str(), "f_table");
+        assert_eq!(services.batches_table.as_str(), "b_table");
+        assert_eq!(services.tenant_quota_bytes, 2_097_152);
+        assert_eq!(
+            services.file_service,
+            FileServiceConfig {
+                max_file_bytes: 1_048_576,
+                upload_timeout: Duration::from_secs(10),
+                reconciliation_timeout: Duration::ZERO,
+                abandon_after: Duration::from_secs(60),
+                abandon_margin: Duration::from_secs(6),
+                system_write_timeout: Duration::from_secs(30),
+                cleanup_lease: Duration::from_secs(40),
+                reap_batch_size: 50,
+            }
+        );
+        assert_eq!(
+            services.api.default_file_expiration.map(u32::from),
+            Some(86_400)
+        );
+        assert_eq!(services.api.pass_through_headers, ["Authorization"]);
+        assert_eq!(services.api.upload_timeout, Duration::from_secs(10));
+        assert!(!services.sealing.enabled);
+        assert!(services.sealing.accept_plaintext);
+        assert!(!format!("{settings:?}").contains("key\""));
+        assert!(!format!("{settings:?}").contains("u:p@db"));
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_shapes_are_rejected() {
+        for yaml in [
+            format!("{MINIMAL}typo: 1\n"),
+            format!("{MINIMAL}api: {{bogus: 1}}\n"),
+            format!("{MINIMAL}tenancy: {{bogus: 1}}\n"),
+            format!("{MINIMAL}files: {{bogus: 1}}\n"),
+            format!("{MINIMAL}batches: {{bogus: 1}}\n"),
+            format!("{MINIMAL}sealing: {{bogus: 1}}\n"),
+            format!("{MINIMAL}files: {{max_file_bytes: -1}}\n"),
+            format!("{MINIMAL}api: {{request_timeout: soon}}\n"),
+            MINIMAL.replace("filesystem:", "azure:"),
+            MINIMAL.replace("root:", "path:"),
+            "store: {filesystem: {root: /d}}\n".to_owned(),
+            "postgres: {url: x}\n".to_owned(),
+            "postgres: {url: x, bogus: 1}\nstore: {filesystem: {root: /d}}\n".to_owned(),
+            "not: [valid".to_owned(),
+        ] {
+            assert!(parse(&yaml).is_err(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn each_invalid_setting_has_its_error() {
+        type Check = fn(&SharedConfigError) -> bool;
+        let cases: [(&str, Check); 17] = [
+            ("api: {request_timeout: 0}", |e| {
+                matches!(e, SharedConfigError::ZeroDuration("api.request_timeout"))
+            }),
+            ("api: {max_json_body_bytes: 0}", |e| {
+                matches!(e, SharedConfigError::ZeroSize("api.max_json_body_bytes"))
+            }),
+            ("tenancy: {header: 'bad header'}", |e| {
+                matches!(e, SharedConfigError::Tenancy(_))
+            }),
+            ("tenancy: {default_tenant: ''}", |e| {
+                matches!(e, SharedConfigError::Tenancy(_))
+            }),
+            ("files: {table: Bad-Name}", |e| {
+                matches!(e, SharedConfigError::FilesTable(_))
+            }),
+            ("batches: {table: '1x'}", |e| {
+                matches!(e, SharedConfigError::BatchesTable(_))
+            }),
+            ("files: {max_file_bytes: 0}", |e| {
+                matches!(e, SharedConfigError::Files(_))
+            }),
+            ("files: {abandon_after: 1}", |e| {
+                matches!(e, SharedConfigError::Files(_))
+            }),
+            ("files: {upload_timeout: 0}", |e| {
+                matches!(e, SharedConfigError::Files(_))
+            }),
+            ("files: {tenant_quota_bytes: 18446744073709551615}", |e| {
+                matches!(
+                    e,
+                    SharedConfigError::TenantQuotaTooLarge(18_446_744_073_709_551_615)
+                )
+            }),
+            ("files: {default_expires_after: 60}", |e| {
+                matches!(e, SharedConfigError::DefaultExpiration(_))
+            }),
+            ("batches: {extra_endpoints: ['v1/x']}", |e| {
+                matches!(e, SharedConfigError::ExtraEndpoint(_))
+            }),
+            (
+                "batches: {min_completion_window: 100, max_completion_window: 10}",
+                |e| matches!(e, SharedConfigError::CompletionWindow(_)),
+            ),
+            ("batches: {pass_through_headers: ['x y']}", |e| {
+                matches!(
+                    e,
+                    SharedConfigError::Api(ApiSettingsError::PassThroughHeader(name)) if name == "x y"
+                )
+            }),
+            ("store: {s3: {bucket: ''}}", |e| {
+                matches!(
+                    e,
+                    SharedConfigError::Store(CloudStoreError::InvalidSetting { .. })
+                )
+            }),
+            ("store: {s3: {bucket: b, access_key_id: id}}", |e| {
+                matches!(
+                    e,
+                    SharedConfigError::Store(CloudStoreError::InvalidSetting {
+                        field: "secret_access_key",
+                        ..
+                    })
+                )
+            }),
+            ("store: {gcs: {bucket: ''}}", |e| {
+                matches!(
+                    e,
+                    SharedConfigError::Store(CloudStoreError::InvalidSetting { .. })
+                )
+            }),
+        ];
+        for (extra, expected) in cases {
+            let yaml = if extra.starts_with("store:") {
+                format!("postgres: {{url: x}}\n{extra}\n")
+            } else {
+                format!("{MINIMAL}{extra}\n")
+            };
+            let error = validate(&yaml).unwrap_err();
+            assert!(expected(&error), "{extra}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn errors_name_the_setting() {
+        assert_eq!(
+            validate(&format!("{MINIMAL}api: {{request_timeout: 0}}"))
+                .unwrap_err()
+                .to_string(),
+            "api.request_timeout must be greater than zero"
+        );
+        assert_eq!(
+            validate(&format!("{MINIMAL}files: {{table: Bad-Name}}"))
+                .unwrap_err()
+                .to_string(),
+            "invalid files.table"
+        );
+    }
+
+    #[test]
+    fn the_shared_sections_of_the_example_file_parse_and_validate() {
+        let mut document: Value = serde_yaml::from_str(EXAMPLE).unwrap();
+        let root = document.as_mapping_mut().unwrap();
+        let api = root
+            .get("api")
+            .and_then(Value::as_mapping)
+            .unwrap()
+            .iter()
+            .filter(|(key, _value)| {
+                matches!(
+                    key.as_str(),
+                    Some("request_timeout" | "max_json_body_bytes")
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<Mapping>();
+        root.retain(|key, _value| {
+            matches!(
+                key.as_str(),
+                Some("tenancy" | "postgres" | "store" | "files" | "batches" | "sealing")
+            )
+        });
+        assert_eq!(root.len(), 6, "{root:?}");
+        root.insert("api".into(), Value::Mapping(api));
+        let document: Document = serde_yaml::from_value(document).unwrap();
+        assert_eq!(document.api, ApiLimits::default());
+        let shared = &document.shared;
+        assert_eq!(shared.tenancy, TenancyConfig::default());
+        assert_eq!(shared.files, FilesConfig::default());
+        assert_eq!(shared.batches, BatchesConfig::default());
+        assert_eq!(shared.postgres.ssl_mode, SslMode::VerifyFull);
+        assert!(matches!(shared.store, StoreConfig::Filesystem(_)));
+        assert!(shared.sealing.enabled);
+        let settings = shared.validate(&document.api).unwrap();
+        assert_eq!(settings.services.file_service, FileServiceConfig::default());
+    }
+
+    #[test]
+    fn the_commented_store_examples_parse() {
+        let block = |start: &str, end: &str| -> String {
+            EXAMPLE
+                .lines()
+                .skip_while(|line| *line != start)
+                .take_while(|line| *line != end)
+                .map(|line| format!("{}\n", line.replacen("  # ", "  ", 1)))
+                .collect()
+        };
+        let s3 = block("  # s3:", "  # A Google Cloud Storage bucket:");
+        assert!(s3.contains("retry_timeout"), "{s3}");
+        let document = parse(&format!("postgres: {{url: x}}\nstore:\n{s3}")).unwrap();
+        let StoreConfig::S3(settings) = &document.shared.store else {
+            panic!("s3 store expected");
+        };
+        assert_eq!(settings.bucket, "batch-files");
+        document.shared.validate(&document.api).unwrap();
+
+        let gcs = block("  # gcs:", "");
+        assert!(gcs.contains("skip_signature"), "{gcs}");
+        let document = parse(&format!("postgres: {{url: x}}\nstore:\n{gcs}")).unwrap();
+        assert!(matches!(document.shared.store, StoreConfig::Gcs(_)));
+    }
+
+    #[test]
+    fn an_adapter_with_its_own_sections_flattens_the_shared_ones() {
+        let yaml = format!(
+            "roles: [api]\napi:\n  listen: 0.0.0.0:8000\n  connections: {{max_connections: 1}}\n  request_timeout: 7\nlogging: {{level: info}}\n{MINIMAL}files: {{table: f}}\n"
+        );
+        let document: ListenerDocument = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(document.roles, ["api"]);
+        assert_eq!(document.api.listen.as_deref(), Some("0.0.0.0:8000"));
+        assert!(document.api.connections.is_some());
+        assert!(document.logging.is_some());
+        assert_eq!(document.api.limits.request_timeout, Duration::from_secs(7));
+        assert_eq!(document.api.limits.max_json_body_bytes, 1024 * 1024);
+        assert_eq!(document.shared.files.table, "f");
+        let settings = document.shared.validate(&document.api.limits).unwrap();
+        assert_eq!(settings.limits.request_timeout, Duration::from_secs(7));
+
+        let defaults: ListenerDocument =
+            serde_yaml::from_str(&format!("roles: [gc]\n{MINIMAL}")).unwrap();
+        assert_eq!(defaults.api.limits, ApiLimits::default());
+        assert!(defaults.api.listen.is_none());
+
+        for bad in [
+            format!("{yaml}typo: 1\n"),
+            yaml.replace("  request_timeout: 7", "  request_timeout: 7\n  bogus: 1"),
+            yaml.replace("files: {table: f}", "files: {table: f, bogus: 1}"),
+            yaml.replace("files: {table: f}", "files: {max_file_bytes: -1}"),
+            yaml.replace("request_timeout: 7", "request_timeout: soon"),
+            yaml.replace("filesystem:", "azure:"),
+            yaml.replace("roles: [api]\n", ""),
+            yaml.replace("postgres:", "pg:"),
+        ] {
+            assert!(
+                serde_yaml::from_str::<ListenerDocument>(&bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_section_errors_keep_their_path_and_location() {
+        let yaml = format!(
+            "roles: [api]\napi:\n  listen: 0.0.0.0:8000\n{MINIMAL}files:\n  table: f\n  max_file_bytes: -1\n"
+        );
+        let flattened = serde_yaml::from_str::<ListenerDocument>(&yaml)
+            .unwrap_err()
+            .to_string();
+        assert!(!flattened.contains("line"), "{flattened}");
+        let located = from_str::<ListenerDocument>(&yaml).unwrap_err().to_string();
+        assert!(
+            located.starts_with("files.max_file_bytes: ") && located.contains("at line 9 column"),
+            "{located}"
+        );
+
+        let unknown =
+            from_str::<ListenerDocument>(&yaml.replace("  max_file_bytes: -1\n", "  bogus: 1\n"))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            unknown.starts_with("files: unknown field `bogus`") && unknown.contains("line 9"),
+            "{unknown}"
+        );
+        let store = from_str::<ListenerDocument>(&yaml.replace("root:", "path:"))
+            .unwrap_err()
+            .to_string();
+        assert!(store.starts_with("store.filesystem: "), "{store}");
+        let valid = yaml.replace("max_file_bytes: -1", "max_file_bytes: 1");
+        let limits = from_str::<ListenerDocument>(&valid.replace(
+            "  listen: 0.0.0.0:8000\n",
+            "  listen: 0.0.0.0:8000\n  request_timeout: soon\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            limits.starts_with("api: ") && limits.contains("line 3"),
+            "{limits}"
+        );
+        assert!(
+            from_str::<ListenerDocument>(&format!("{valid}typo: 1\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `typo`")
+        );
+    }
+
+    #[test]
+    fn the_shared_sections_alone_ignore_other_sections() {
+        let shared: SharedConfig =
+            serde_yaml::from_str(&format!("roles: [api]\nworker: {{x: 1}}\n{MINIMAL}")).unwrap();
+        assert!(matches!(shared.store, StoreConfig::Filesystem(_)));
+    }
+}

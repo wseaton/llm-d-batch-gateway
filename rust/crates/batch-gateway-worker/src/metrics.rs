@@ -42,6 +42,8 @@ pub struct WorkerMetrics {
     bodies_spilled: AtomicU64,
     /// See [`WorkerMetricsSnapshot::output_files_created`].
     output_files_created: AtomicU64,
+    /// See [`WorkerMetricsSnapshot::pass_through_headers_dropped`].
+    pass_through_headers_dropped: AtomicU64,
 }
 
 /// A point-in-time copy of [`WorkerMetrics`].
@@ -84,6 +86,9 @@ pub struct WorkerMetricsSnapshot {
     pub bodies_spilled: u64,
     /// Output and error files created.
     pub output_files_created: u64,
+    /// Opened pass-through headers dropped because they are not on the
+    /// allowlist or are hop-by-hop or framing headers.
+    pub pass_through_headers_dropped: u64,
 }
 
 /// A counter of [`WorkerMetrics`].
@@ -123,6 +128,8 @@ pub(crate) enum Counter {
     BodiesSpilled,
     /// [`WorkerMetricsSnapshot::output_files_created`].
     OutputFilesCreated,
+    /// [`WorkerMetricsSnapshot::pass_through_headers_dropped`].
+    PassThroughHeadersDropped,
 }
 
 impl WorkerMetrics {
@@ -146,6 +153,7 @@ impl WorkerMetrics {
             Counter::ResultsUnparsable => &self.results_unparsable,
             Counter::BodiesSpilled => &self.bodies_spilled,
             Counter::OutputFilesCreated => &self.output_files_created,
+            Counter::PassThroughHeadersDropped => &self.pass_through_headers_dropped,
         }
     }
 
@@ -183,6 +191,7 @@ impl WorkerMetrics {
             results_unparsable: read(Counter::ResultsUnparsable),
             bodies_spilled: read(Counter::BodiesSpilled),
             output_files_created: read(Counter::OutputFilesCreated),
+            pass_through_headers_dropped: read(Counter::PassThroughHeadersDropped),
         }
     }
 }

@@ -11,19 +11,35 @@ use std::{
 use batch_gateway_core::files::catalog::{BackendFailure, CatalogBackendError};
 
 /// Classify a Postgres SQLSTATE code.
+///
+/// ```text
+/// 08 connection exception, 53 insufficient resources,
+/// 57P03 cannot connect now                              Unavailable
+/// 40 transaction rollback, 55P03 lock not available,
+/// 57014 query canceled (statement timeout),
+/// 57P01/57P02 shutdown, 25006 read-only transaction
+/// (failover), 58 system error                           Retryable
+/// anything else, such as 22 data exception or 23
+/// integrity violation                                   NonRetryable
+/// ```
 pub(crate) fn classify_code(code: &str) -> BackendFailure {
-    match code {
-        "40001" | "40P01" | "55P03" | "57P01" => BackendFailure::Retryable,
+    match (code.get(..2), code) {
+        (Some("08" | "53"), _) | (_, "57P03") => BackendFailure::Unavailable,
+        (Some("40" | "58"), _) | (_, "55P03" | "57014" | "57P01" | "57P02" | "25006") => {
+            BackendFailure::Retryable
+        }
         _ => BackendFailure::NonRetryable,
     }
 }
 
-/// Classify a `sqlx` error. Pool exhaustion is unavailable; IO failures and
-/// rolled-back transactions are retryable.
+/// Classify a `sqlx` error. Pool exhaustion is unavailable; IO, TLS and
+/// protocol failures and rolled-back transactions are retryable.
 pub(crate) fn classify(err: &sqlx::Error) -> BackendFailure {
     match err {
         sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => BackendFailure::Unavailable,
-        sqlx::Error::Io(_) => BackendFailure::Retryable,
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+            BackendFailure::Retryable
+        }
         sqlx::Error::Database(db) => db
             .code()
             .as_deref()
@@ -96,12 +112,23 @@ mod tests {
 
     #[test]
     fn sqlstate_codes_classify() {
-        for code in ["40001", "40P01", "55P03", "57P01"] {
+        for code in [
+            "40001", "40P01", "55P03", "57P01", "57P02", "57014", "25006", "58030",
+        ] {
             assert_eq!(classify_code(code), BackendFailure::Retryable, "{code}");
         }
-        for code in ["23505", "42601", "42P01"] {
+        for code in ["08006", "08001", "53300", "53200", "57P03"] {
+            assert_eq!(classify_code(code), BackendFailure::Unavailable, "{code}");
+        }
+        for code in [
+            "23505", "23514", "22021", "22P05", "42601", "42P01", "25001", "",
+        ] {
             assert_eq!(classify_code(code), BackendFailure::NonRetryable, "{code}");
         }
+        assert_eq!(
+            classify(&sqlx::Error::Protocol("unexpected message".to_owned())),
+            BackendFailure::Retryable
+        );
         assert_eq!(
             classify(&sqlx::Error::PoolTimedOut),
             BackendFailure::Unavailable

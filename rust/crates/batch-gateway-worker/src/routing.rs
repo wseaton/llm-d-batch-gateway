@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::config::{RouteConfig, RoutingConfig};
+use crate::{
+    codes::excerpt,
+    config::{RouteConfig, RoutingConfig},
+};
 
 /// Header carrying the inference objective of a request.
 pub const OBJECTIVE_HEADER: &str = "x-gateway-inference-objective";
@@ -96,7 +99,10 @@ impl Router {
 /// The error message of a line whose model has no route.
 pub(crate) fn no_route_message(model: Option<&str>) -> String {
     match model {
-        Some(model) => format!("model `{model}` is not configured for batch dispatch"),
+        Some(model) => format!(
+            "model `{}` is not configured for batch dispatch",
+            excerpt(model)
+        ),
         None => "the request body names no model and no default route is configured".to_owned(),
     }
 }
@@ -161,6 +167,9 @@ mod tests {
             "model `A` is not configured for batch dispatch"
         );
         assert!(no_route_message(None).contains("no model"));
+        let long = no_route_message(Some(&"m".repeat(1 << 20)));
+        assert!(long.len() < 400, "{}", long.len());
+        assert!(long.contains("m..."), "{long}");
     }
 
     #[test]

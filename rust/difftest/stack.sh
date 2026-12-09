@@ -41,15 +41,22 @@ make_sealing_key() {
 
 up() {
     local profiles=()
-    if [[ "${1:-}" == "rust" ]]; then
-        profiles=(--profile rust)
-        make_sealing_key
-    fi
+    case "${1:-}" in
+        rust)
+            profiles=(--profile rust)
+            make_sealing_key
+            ;;
+        rust-sql)
+            profiles=(--profile rust --profile sql)
+            export DIFFTEST_RUST_CONFIG=rust-gateway-sql.yaml
+            make_sealing_key
+            ;;
+    esac
     compose ${profiles[@]+"${profiles[@]}"} build
     compose ${profiles[@]+"${profiles[@]}"} up -d --wait --wait-timeout "$health_timeout_secs"
     wait_for_http "go apiserver" "http://127.0.0.1:${go_obs_port}/ready"
     wait_for_http "go processor" "http://127.0.0.1:${go_processor_port}/ready"
-    if [[ "${1:-}" == "rust" ]]; then
+    if [[ "${1:-}" == rust* ]]; then
         wait_for_http "rust gateway" "http://127.0.0.1:${rust_port}${rust_health_path}"
         wait_for_http "rust gateway readiness" "http://127.0.0.1:${rust_obs_port}/ready"
     fi
@@ -57,10 +64,10 @@ up() {
 
 case "${1:-}" in
     up) up "${2:-}" ;;
-    down) compose --profile rust down --volumes --remove-orphans ;;
-    logs) compose --profile rust logs --follow --tail 200 "${2:?service name required}" ;;
+    down) compose --profile rust --profile sql down --volumes --remove-orphans ;;
+    logs) compose --profile rust --profile sql logs --follow --tail 200 "${2:?service name required}" ;;
     *)
-        echo "usage: stack.sh up [rust] | down | logs <service>" >&2
+        echo "usage: stack.sh up [rust | rust-sql] | down | logs <service>" >&2
         exit 2
         ;;
 esac

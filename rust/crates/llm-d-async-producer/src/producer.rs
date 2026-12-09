@@ -97,14 +97,29 @@ pub trait Producer: Send + Sync {
 }
 
 /// What became of one request passed to [`Producer::submit_many`].
+///
+/// ```text
+/// outcome   meaning                                       next submission
+/// Enqueued  queued, by this call or an earlier one        none
+/// Unknown   transport-wide or transient failure; may or   same token, after a backoff
+///           may not be queued
+/// Rejected  the server refused this request for a reason  new token; repeating the same
+///           of its own that repeating would not change     request may fail again
+/// ```
+///
+/// [`SubmitOutcome::Rejected`] is reserved for deterministic per-request refusals, so a caller
+/// may count it against a per-request attempt budget. Anything that would fail every request
+/// alike (the server loading, read-only, out of memory, unreachable, timing out) is
+/// [`SubmitOutcome::Unknown`].
 #[derive(Debug, Clone)]
 pub enum SubmitOutcome {
     /// The request is enqueued, by this call or an earlier one with the same token.
     Enqueued,
-    /// The transport failed before the server answered, or the request was never sent. It may or
-    /// may not be enqueued. Resubmitting it with the SAME token is safe.
+    /// The transport failed, the server refused the call for a reason that is not about this
+    /// request, or the request was never sent. It may or may not be enqueued. Resubmitting it
+    /// with the SAME token is safe.
     Unknown(Arc<ProducerError>),
-    /// The server answered with an error. On Redis the submit script may have stopped part way,
+    /// The server refused this request. On Redis the submit script may have stopped part way,
     /// leaving the token's enqueue guard set without queueing the request, so a resubmission with
     /// the same token would report [`SubmitOutcome::Enqueued`] falsely. Resubmit with a NEW
     /// token.

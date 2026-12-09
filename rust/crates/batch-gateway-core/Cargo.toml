@@ -27,3 +27,4 @@ utoipa = { workspace = true }
 [dev-dependencies]
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing-subscriber = { workspace = true }

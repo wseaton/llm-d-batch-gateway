@@ -112,6 +112,29 @@ services:
       vcr:
         condition: service_healthy
 
+  llm-d-async-sql:
+    profiles: [sql]
+    image: ghcr.io/llm-d/llm-d-async:v1.1.0
+    restart: unless-stopped
+    command:
+      - --transport=sql
+      - --transport-config-file=/etc/llm-d-async/transport-sql.json
+      - --concurrency=4
+      - --metrics-endpoint-auth=false
+    environment:
+      KUBECONFIG: /etc/llm-d-async/kubeconfig
+    volumes:
+      - ./config/llm-d-async/transport-sql.json:/etc/llm-d-async/transport-sql.json:ro
+    configs:
+      - source: llm-d-async-kubeconfig
+        target: /etc/llm-d-async/kubeconfig
+        mode: 0444
+    depends_on:
+      postgres:
+        condition: service_healthy
+      vcr:
+        condition: service_healthy
+
   go-apiserver:
     <<: *go-gateway
     build:
@@ -168,7 +191,7 @@ services:
     environment:
       RUST_LOG: info
     volumes:
-      - ./config/rust-gateway.yaml:/etc/batch-gateway/config.yaml:ro
+      - ./config/${DIFFTEST_RUST_CONFIG:-rust-gateway.yaml}:/etc/batch-gateway/config.yaml:ro
       - ../target/difftest/sealing.key:/etc/batch-gateway/sealing.key:ro
     ports:
       - "127.0.0.1:${DIFFTEST_RUST_PORT:-18180}:8000"

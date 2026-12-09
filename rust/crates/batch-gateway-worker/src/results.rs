@@ -15,6 +15,9 @@ pub(crate) const INVALID_RESPONSE: &str = "invalid_response";
 /// Response header naming the upstream request ID.
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
+/// HTTP status codes a response may carry.
+const HTTP_STATUS: std::ops::RangeInclusive<u16> = 100..=599;
+
 /// A JSON text on one line: surrounding whitespace removed and line breaks
 /// between tokens replaced by spaces. `None` unless `bytes` is one JSON
 /// value.
@@ -47,6 +50,9 @@ pub(crate) fn outcome(result: &ResultMessage, request_id: &BatchRequestId) -> Li
             None => invalid("the inference result carried neither a status nor an error"),
         };
     };
+    if !HTTP_STATUS.contains(&status_code) {
+        return invalid("the inference response status code is not an HTTP status");
+    }
     let Ok(body) = result.body() else {
         return invalid("the inference response body could not be decoded");
     };
@@ -149,6 +155,33 @@ mod tests {
             response(429, id.as_str(), "{\"error\":{\"message\":\"slow down\"}}")
         );
         assert!(!mapped.is_completed());
+    }
+
+    #[test]
+    fn statuses_outside_http_are_invalid() {
+        let id = request_id();
+        for status_code in [1, 99, 600, 999, 65_535] {
+            let result = message(serde_json::json!({
+                "id": id.as_str(), "status_code": status_code, "payload": "{}",
+            }));
+            assert_eq!(
+                outcome(&result, &id),
+                error(
+                    "invalid_response",
+                    "the inference response status code is not an HTTP status"
+                ),
+                "{status_code}"
+            );
+        }
+        for status_code in [100, 599] {
+            let result = message(serde_json::json!({
+                "id": id.as_str(), "status_code": status_code, "payload": "{}",
+            }));
+            assert!(
+                matches!(outcome(&result, &id), LineOutcome::Response { .. }),
+                "{status_code}"
+            );
+        }
     }
 
     #[test]

@@ -3,7 +3,12 @@
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use batch_gateway::{app, config::Config, shutdown, telemetry::Telemetry};
+use batch_gateway::{
+    app,
+    config::Config,
+    shutdown,
+    telemetry::{self, Telemetry},
+};
 use clap::Parser;
 
 /// Command line arguments.
@@ -22,11 +27,13 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = Config::load(&args.config, |name| std::env::var(name).ok())
         .with_context(|| format!("load {}", args.config.display()))?;
-    let validated = config
-        .validate()
-        .with_context(|| format!("validate {}", args.config.display()))?;
-    app::preflight(&config).context("check roles")?;
+    let rust_log = std::env::var("RUST_LOG").ok();
     if args.check {
+        telemetry::init_stderr(&config.logging, rust_log.as_deref()).context("set up logging")?;
+        config
+            .validate()
+            .with_context(|| format!("validate {}", args.config.display()))?;
+        app::preflight(&config).context("check the configuration")?;
         return Ok(());
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -34,17 +41,20 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("start the Tokio runtime")?
         .block_on(async move {
-            let rust_log = std::env::var("RUST_LOG").ok();
             let telemetry = Telemetry::init(&config.logging, &config.tracing, rust_log.as_deref())
                 .context("set up logging")?;
-            let result = run(&config, validated).await;
+            let result = run(&args, &config).await;
             telemetry.shutdown();
             result
         })
 }
 
-/// Start every role and run until SIGTERM or SIGINT.
-async fn run(config: &Config, validated: batch_gateway::config::Validated) -> anyhow::Result<()> {
+/// Validate the configuration, start every role and run until SIGTERM or
+/// SIGINT.
+async fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
+    let validated = config
+        .validate()
+        .with_context(|| format!("validate {}", args.config.display()))?;
     let running = app::start(config, validated)
         .await
         .context("start batch-gateway")?;

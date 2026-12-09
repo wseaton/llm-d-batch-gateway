@@ -20,7 +20,7 @@ use crate::{
     batches::{
         request::{RECORD_COLUMNS, StoredError, record_from_row, status},
         schema::{ACTIVE_STATUSES, CLOCK, TERMINAL_STATUSES, claim_statement, stamp},
-        worker::PostgresWorkerCatalog,
+        worker::{PostgresWorkerCatalog, storable},
     },
     files::{to_i64, to_u64},
     retry::invalid,
@@ -70,7 +70,16 @@ fn owned_from_row(row: &PgRow, worker: &WorkerId) -> Result<OwnedBatch, CatalogB
     })
 }
 
-/// Claim batches for `worker`, earliest deadline first.
+/// Error code recorded on a claimed batch whose stored record cannot be
+/// read.
+const UNREADABLE_CODE: &str = "batch_unreadable";
+
+/// Error message recorded with [`UNREADABLE_CODE`].
+const UNREADABLE_MESSAGE: &str = "the stored batch record could not be read";
+
+/// Claim batches for `worker`, earliest deadline first. Rows are decoded
+/// before the claim commits; a row that does not decode is failed in the
+/// same transaction instead of being returned.
 pub(crate) async fn claim(
     c: &PostgresWorkerCatalog,
     worker: &WorkerId,
@@ -85,11 +94,39 @@ pub(crate) async fn claim(
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| c.backend_error(&e))?;
+    let mut batches = Vec::with_capacity(rows.len());
+    let mut unreadable = Vec::new();
+    for row in &rows {
+        match owned_from_row(row, worker) {
+            Ok(owned) => batches.push(owned),
+            Err(error) => {
+                let id: String = row.try_get("id").map_err(|e| invalid(e.to_string()))?;
+                tracing::error!(batch_id = %id, error = %error, "claimed batch record is unreadable, failing it");
+                unreadable.push(id);
+            }
+        }
+    }
+    if !unreadable.is_empty() {
+        let errors = vec![StoredError {
+            code: UNREADABLE_CODE.to_owned(),
+            message: UNREADABLE_MESSAGE.to_owned(),
+            param: None,
+            line: None,
+        }];
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {} SET status = 'failed', failed_at = {}, errors = $3, {RELEASE} \
+             WHERE id = ANY($1) AND worker_id = $2",
+            c.batches,
+            stamp()
+        )))
+        .bind(unreadable)
+        .bind(worker.as_str())
+        .bind(Json(errors))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| c.backend_error(&e))?;
+    }
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
-    let mut batches = rows
-        .iter()
-        .map(|row| owned_from_row(row, worker))
-        .collect::<Result<Vec<_>, _>>()?;
     batches.sort_by(|a, b| {
         (a.info.timestamps.expires_at, &a.info.id).cmp(&(b.info.timestamps.expires_at, &b.info.id))
     });
@@ -180,19 +217,17 @@ pub(crate) async fn release(
     }
 }
 
-/// Text stored in `errors` JSONB: NUL is not representable there.
-fn storable(text: &str) -> String {
-    text.replace('\0', "\u{fffd}")
-}
-
 /// The `errors` array of a failed batch.
 fn stored_errors(errors: &[BatchErrorEntry]) -> Vec<StoredError> {
     errors
         .iter()
         .map(|error| StoredError {
-            code: storable(&error.code),
-            message: storable(&error.message),
-            param: error.param.as_deref().map(storable),
+            code: storable(&error.code).into_owned(),
+            message: storable(&error.message).into_owned(),
+            param: error
+                .param
+                .as_deref()
+                .map(|param| storable(param).into_owned()),
             line: error.line,
         })
         .collect()
@@ -209,14 +244,17 @@ enum Bound {
     /// `$5` output file, `$6` error file, `$7` total, `$8` completed, `$9`
     /// failed.
     Results([Option<String>; 2], [i64; 3]),
+    /// `$5` errors JSON, then files and counts as [`Bound::Results`] from
+    /// `$6`.
+    ErrorsAndResults(Vec<StoredError>, [Option<String>; 2], [i64; 3]),
 }
 
 /// The SET clause and bound values of a transition. `$1..$4` are the batch,
 /// worker, epoch and source status.
 fn assignments(transition: &Transition) -> Result<(String, Bound), CatalogBackendError> {
     let stamp = stamp();
-    let results = |results: &BatchResults| -> Result<Bound, CatalogBackendError> {
-        Ok(Bound::Results(
+    let values = |results: &BatchResults| -> Result<_, CatalogBackendError> {
+        Ok((
             [
                 results.output_file_id.as_ref().map(|id| id.to_string()),
                 results.error_file_id.as_ref().map(|id| id.to_string()),
@@ -227,6 +265,10 @@ fn assignments(transition: &Transition) -> Result<(String, Bound), CatalogBacken
                 to_i64(results.counts.failed, "failed")?,
             ],
         ))
+    };
+    let results = |results: &BatchResults| -> Result<Bound, CatalogBackendError> {
+        let (files, counts) = values(results)?;
+        Ok(Bound::Results(files, counts))
     };
     let files_and_counts = "output_file_id = $5, error_file_id = $6, total_requests = $7, \
                             completed_requests = $8, failed_requests = $9";
@@ -262,6 +304,29 @@ fn assignments(transition: &Transition) -> Result<(String, Bound), CatalogBacken
             format!("status = 'cancelled', cancelled_at = {stamp}, {files_and_counts}, {RELEASE}"),
             results(values)?,
         ),
+        Transition::Abort {
+            errors,
+            results: None,
+            ..
+        } => (
+            format!("status = 'failed', failed_at = {stamp}, errors = $5, {RELEASE}"),
+            Bound::Errors(stored_errors(errors)),
+        ),
+        Transition::Abort {
+            errors,
+            results: Some(written),
+            ..
+        } => {
+            let (files, counts) = values(written)?;
+            (
+                format!(
+                    "status = 'failed', failed_at = {stamp}, errors = $5, output_file_id = $6, \
+                     error_file_id = $7, total_requests = $8, completed_requests = $9, \
+                     failed_requests = $10, {RELEASE}"
+                ),
+                Bound::ErrorsAndResults(stored_errors(errors), files, counts),
+            )
+        }
     })
 }
 
@@ -293,6 +358,13 @@ pub(crate) async fn transition(
         Bound::Total(total) => statement.bind(total),
         Bound::Errors(errors) => statement.bind(Json(errors)),
         Bound::Results([output, error], [total, completed, failed]) => statement
+            .bind(output)
+            .bind(error)
+            .bind(total)
+            .bind(completed)
+            .bind(failed),
+        Bound::ErrorsAndResults(errors, [output, error], [total, completed, failed]) => statement
+            .bind(Json(errors))
             .bind(output)
             .bind(error)
             .bind(total)
@@ -420,7 +492,7 @@ mod tests {
     use std::time::Duration;
 
     use batch_gateway_core::batches::{
-        model::BatchErrorEntry,
+        model::{BatchErrorEntry, BatchStatus},
         ownership::{BatchResults, TerminalStatus, Transition},
     };
 
@@ -450,6 +522,16 @@ mod tests {
             },
             Transition::Cancel {
                 results: BatchResults::default(),
+            },
+            Transition::Abort {
+                from: BatchStatus::Finalizing,
+                errors: Vec::new(),
+                results: None,
+            },
+            Transition::Abort {
+                from: BatchStatus::Cancelling,
+                errors: Vec::new(),
+                results: Some(BatchResults::default()),
             },
         ] {
             let (set, _) = assignments(&transition).unwrap();

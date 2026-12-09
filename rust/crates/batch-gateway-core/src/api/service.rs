@@ -4,6 +4,7 @@
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use futures::{StreamExt as _, TryStreamExt as _};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
         body::parse_json_body,
         query::{decode_path_segment, parse_list_query},
         response::{ApiBody, ApiResponse, BINARY_CONTENT_TYPE, ResponseHeader, invalid_request},
+        routes::Operation,
         upload::{
             FormError, FormPart, FormSource, MAX_TEXT_FIELD_BYTES, UploadField, UploadForm,
             invalid_text,
@@ -18,14 +20,14 @@ use crate::{
     },
     batches::{
         contracts::{Batch, CreateBatchRequest, ListBatchesQuery, ListBatchesResponse},
-        headers::PassThroughHeaders,
+        headers::{HeaderAllowlist, PassThroughHeaders},
         model::{BatchId, BatchListQuery},
         service::{BatchService, BatchServiceError},
     },
     error::HttpError,
     files::{
         contracts::{DeleteFileResponse, ListFilesQuery, ListFilesResponse, OpenAiFile},
-        model::{FileExpiration, FileId, FileInfo, FileListQuery},
+        model::{FileExpiration, FileId, FileInfo, FileListQuery, FileStream},
         service::{FileDownload, FileService, FileServiceError, FileUploadSession},
     },
     owner::StateOwner,
@@ -68,8 +70,8 @@ pub struct Api {
     files: Arc<dyn FileService>,
     /// Batch service.
     batches: Arc<dyn BatchService>,
-    /// Lowercase pass-through header names.
-    pass_through_headers: Vec<String>,
+    /// Headers captured at batch creation.
+    pass_through_headers: HeaderAllowlist,
     /// Expiration of uploads without `expires_after`.
     default_file_expiration: Option<FileExpiration>,
     /// Deadline for reading a whole upload form.
@@ -91,13 +93,8 @@ impl Api {
         if settings.upload_timeout.is_zero() {
             return Err(ApiSettingsError::ZeroUploadTimeout);
         }
-        let mut pass_through_headers = Vec::with_capacity(settings.pass_through_headers.len());
-        for name in settings.pass_through_headers {
-            if name.is_empty() || !name.chars().all(is_token_char) {
-                return Err(ApiSettingsError::PassThroughHeader(name));
-            }
-            pass_through_headers.push(name.to_ascii_lowercase());
-        }
+        let pass_through_headers = HeaderAllowlist::new(&settings.pass_through_headers)
+            .map_err(|invalid| ApiSettingsError::PassThroughHeader(invalid.0))?;
         Ok(Self {
             files,
             batches,
@@ -112,11 +109,11 @@ impl Api {
         let result = async {
             let query: ListFilesQuery = parse_list_query(query, LIST_FILES_PARAMETERS)?;
             let query =
-                FileListQuery::try_from(query).map_err(|error| error.to_http_error(None))?;
+                FileListQuery::try_from(query).map_err(file_failure(Operation::ListFiles, None))?;
             self.files
                 .list(owner, &query)
                 .await
-                .map_err(|error| error.to_http_error(None))
+                .map_err(file_failure(Operation::ListFiles, None))
         }
         .await;
         respond(result.map(ListFilesResponse::from))
@@ -160,7 +157,7 @@ impl Api {
             self.files
                 .retrieve(owner, &id)
                 .await
-                .map_err(|error| error.to_http_error(Some(&decoded)))
+                .map_err(file_failure(Operation::RetrieveFile, Some(&decoded)))
         }
         .await;
         respond(result.map(OpenAiFile::from))
@@ -173,7 +170,7 @@ impl Api {
             self.files
                 .delete(owner, &id)
                 .await
-                .map_err(|error| error.to_http_error(Some(&decoded)))?;
+                .map_err(file_failure(Operation::DeleteFile, Some(&decoded)))?;
             Ok(DeleteFileResponse::deleted(id))
         }
         .await;
@@ -188,7 +185,7 @@ impl Api {
             self.files
                 .content(owner, &id)
                 .await
-                .map_err(|error| error.to_http_error(Some(&decoded)))
+                .map_err(file_failure(Operation::DownloadFile, Some(&decoded)))
         }
         .await;
         match result {
@@ -202,7 +199,7 @@ impl Api {
                         content_disposition(&info.filename),
                     ),
                 ],
-                body: ApiBody::File(content),
+                body: ApiBody::File(logged_download(info.id, content)),
             },
             Err(error) => ApiResponse::error(error),
         }
@@ -223,7 +220,7 @@ impl Api {
             self.batches
                 .create(owner, request, pass_through)
                 .await
-                .map_err(|error| error.to_http_error(None))
+                .map_err(batch_failure(Operation::CreateBatch, None))
         }
         .await;
         respond(result.map(Batch::from))
@@ -233,12 +230,12 @@ impl Api {
     pub async fn list_batches(&self, owner: &StateOwner, query: Option<&str>) -> ApiResponse {
         let result = async {
             let query: ListBatchesQuery = parse_list_query(query, LIST_BATCHES_PARAMETERS)?;
-            let query =
-                BatchListQuery::try_from(query).map_err(|error| error.to_http_error(None))?;
+            let query = BatchListQuery::try_from(query)
+                .map_err(batch_failure(Operation::ListBatches, None))?;
             self.batches
                 .list(owner, &query)
                 .await
-                .map_err(|error| error.to_http_error(None))
+                .map_err(batch_failure(Operation::ListBatches, None))
         }
         .await;
         respond(result.map(ListBatchesResponse::from))
@@ -251,7 +248,7 @@ impl Api {
             self.batches
                 .retrieve(owner, &id)
                 .await
-                .map_err(|error| error.to_http_error(Some(&decoded)))
+                .map_err(batch_failure(Operation::RetrieveBatch, Some(&decoded)))
         }
         .await;
         respond(result.map(Batch::from))
@@ -264,7 +261,7 @@ impl Api {
             self.batches
                 .cancel(owner, &id)
                 .await
-                .map_err(|error| error.to_http_error(Some(&decoded)))
+                .map_err(batch_failure(Operation::CancelBatch, Some(&decoded)))
         }
         .await;
         respond(result.map(Batch::from))
@@ -275,11 +272,7 @@ impl Api {
     fn pass_through(&self, headers: &[(&str, &[u8])]) -> Result<PassThroughHeaders, HttpError> {
         let mut captured = PassThroughHeaders::default();
         for (name, value) in headers {
-            if !self
-                .pass_through_headers
-                .iter()
-                .any(|wanted| wanted.eq_ignore_ascii_case(name))
-            {
+            if !self.pass_through_headers.allows(name) {
                 continue;
             }
             let invalid =
@@ -325,14 +318,14 @@ impl Upload<'_> {
                         .files
                         .begin_upload(self.owner, filename, self.size_hint)
                         .await
-                        .map_err(|error| error.to_http_error(None))?;
+                        .map_err(file_failure(Operation::CreateFile, None))?;
                     let session = self.session.insert(session);
                     while let Some(chunk) =
                         file_chunk(timeout_at(self.deadline, part.chunk()).await)?
                     {
                         if let Err(error) = session.write_chunk(chunk).await {
                             self.session = None;
-                            return Err(error.to_http_error(None));
+                            return Err(file_failure(Operation::CreateFile, None)(error));
                         }
                     }
                 }
@@ -359,11 +352,12 @@ impl Upload<'_> {
         let session = self
             .session
             .take()
-            .ok_or_else(|| FileServiceError::SessionClosed.to_http_error(None))?;
+            .ok_or(FileServiceError::SessionClosed)
+            .map_err(file_failure(Operation::CreateFile, None))?;
         session
             .finish(metadata)
             .await
-            .map_err(|error| error.to_http_error(None))
+            .map_err(file_failure(Operation::CreateFile, None))
     }
 
     /// Abandon the session, if one is open.
@@ -417,6 +411,72 @@ fn within_deadline<T>(
         }
         Err(_elapsed) => Err(FileServiceError::UploadTimedOut.to_http_error(None)),
     }
+}
+
+/// Render a Files service failure of `operation` on `file_id`, logging
+/// server errors.
+fn file_failure(
+    operation: Operation,
+    file_id: Option<&str>,
+) -> impl FnOnce(FileServiceError) -> HttpError {
+    move |error| logged(operation, &error, error.to_http_error(file_id))
+}
+
+/// Render a Batch service failure of `operation` on `batch_id`, logging
+/// server errors.
+fn batch_failure(
+    operation: Operation,
+    batch_id: Option<&str>,
+) -> impl FnOnce(BatchServiceError) -> HttpError {
+    move |error| logged(operation, &error, error.to_http_error(batch_id))
+}
+
+/// Log the cause of `rendered` once when it is a server error: 503 as a
+/// warning, any other 5xx as an error. The envelope itself stays generic.
+fn logged(operation: Operation, error: &dyn std::error::Error, rendered: HttpError) -> HttpError {
+    let operation = operation.operation_id();
+    let status = rendered.status;
+    match status {
+        503 => tracing::warn!(
+            operation,
+            status,
+            error = %chain(error),
+            "operation failed: service unavailable"
+        ),
+        500..=599 => tracing::error!(operation, status, error = %chain(error), "operation failed"),
+        _ => {}
+    }
+    rendered
+}
+
+/// `content` of `file_id` with a failure after the response head logged as
+/// an error.
+fn logged_download(
+    file_id: FileId,
+    content: FileStream<FileServiceError>,
+) -> FileStream<FileServiceError> {
+    content
+        .inspect_err(move |error| {
+            tracing::error!(
+                operation = Operation::DownloadFile.operation_id(),
+                file_id = %file_id,
+                error = %chain(error),
+                "file download failed after the response started"
+            );
+        })
+        .boxed()
+}
+
+/// `error` and its sources, joined by `: `.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// A 200 JSON response for `result`, or its error envelope.
@@ -486,14 +546,122 @@ pub fn content_disposition(filename: &str) -> String {
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
-/// Whether `c` is an RFC 9110 `tchar`.
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::api::service::{batch_id, content_disposition, file_id};
+    use bytes::Bytes;
+    use futures::StreamExt as _;
+
+    use crate::{
+        api::{
+            routes::Operation,
+            service::{
+                batch_failure, batch_id, content_disposition, file_failure, file_id,
+                logged_download,
+            },
+        },
+        batches::{catalog::BatchCatalogError, service::BatchServiceError},
+        error::ErrorType,
+        files::{
+            catalog::{BackendFailure, CatalogBackendError, CatalogError},
+            service::FileServiceError,
+        },
+        test_logs::Logs,
+    };
+
+    #[test]
+    fn server_errors_are_logged_once_with_their_cause_and_operation() {
+        let (logs, _guard) = Logs::capture();
+        let corrupt = BatchServiceError::Catalog(BatchCatalogError::Backend(
+            CatalogBackendError::new(BackendFailure::NonRetryable, "corrupt row in batches"),
+        ));
+        let rendered = batch_failure(Operation::RetrieveBatch, Some("batch_x"))(corrupt);
+        assert_eq!(rendered.status, 500);
+        assert_eq!(rendered.body.error.message, "Internal server error.");
+        let errors = logs.lines_with("operation failed");
+        assert_eq!(errors.len(), 1, "{}", logs.text());
+        for expected in [
+            "ERROR",
+            "retrieveBatch",
+            "status=500",
+            "batch catalog error: batch catalog backend failed: NonRetryable catalog backend failure: corrupt row in batches",
+        ] {
+            assert!(errors[0].contains(expected), "{expected}: {errors:?}");
+        }
+
+        let (logs, _guard) = Logs::capture();
+        let unavailable = FileServiceError::Catalog(CatalogError::Backend(
+            CatalogBackendError::new(BackendFailure::Unavailable, "pool timed out"),
+        ));
+        let rendered = file_failure(Operation::ListFiles, None)(unavailable);
+        assert_eq!(rendered.status, 503);
+        assert_eq!(rendered.body.error.error_type, ErrorType::ServerError);
+        assert!(!rendered.body.error.message.contains("pool"));
+        let warnings = logs.lines_with("service unavailable");
+        assert_eq!(warnings.len(), 1, "{}", logs.text());
+        for expected in ["WARN", "listFiles", "status=503", "pool timed out"] {
+            assert!(warnings[0].contains(expected), "{expected}: {warnings:?}");
+        }
+
+        let (logs, _guard) = Logs::capture();
+        let upload = file_failure(Operation::CreateFile, None)(FileServiceError::Content(
+            std::io::Error::other("disk full"),
+        ));
+        assert_eq!(upload.status, 500);
+        let errors = logs.lines_with("operation failed");
+        assert_eq!(errors.len(), 1, "{}", logs.text());
+        assert!(errors[0].contains("createFile") && errors[0].contains("disk full"));
+
+        let (logs, _guard) = Logs::capture();
+        for rendered in [
+            file_failure(Operation::RetrieveFile, Some("file-x"))(FileServiceError::NotFound),
+            file_failure(Operation::CreateFile, None)(FileServiceError::UploadTooLarge),
+            batch_failure(Operation::CancelBatch, Some("batch_x"))(BatchServiceError::NotFound),
+            batch_failure(Operation::ListBatches, None)(BatchServiceError::CursorNotFound),
+        ] {
+            assert!(rendered.status < 500, "{}", rendered.status);
+        }
+        assert!(logs.text().is_empty(), "{}", logs.text());
+    }
+
+    #[tokio::test]
+    async fn a_download_failing_midway_is_logged() {
+        let (logs, _guard) = Logs::capture();
+        let id: crate::files::model::FileId =
+            "file-0123456789abcdef0123456789abcdef".parse().unwrap();
+        let content = futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"first")),
+            Err(FileServiceError::Content(std::io::Error::other(
+                "object store reset",
+            ))),
+        ])
+        .boxed();
+        let items: Vec<_> = logged_download(id, content).collect().await;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_ref().unwrap().as_ref(), b"first");
+        assert!(matches!(items[1], Err(FileServiceError::Content(_))));
+        let errors = logs.lines_with("download failed");
+        assert_eq!(errors.len(), 1, "{}", logs.text());
+        for expected in [
+            "ERROR",
+            "downloadFile",
+            "file-0123456789abcdef0123456789abcdef",
+            "object store reset",
+        ] {
+            assert!(errors[0].contains(expected), "{expected}: {errors:?}");
+        }
+
+        let (logs, _guard) = Logs::capture();
+        let id: crate::files::model::FileId =
+            "file-0123456789abcdef0123456789abcdef".parse().unwrap();
+        let clean =
+            futures::stream::iter(vec![Ok::<_, FileServiceError>(Bytes::from_static(b"all"))])
+                .boxed();
+        assert_eq!(
+            logged_download(id, clean).collect::<Vec<_>>().await.len(),
+            1
+        );
+        assert!(logs.text().is_empty(), "{}", logs.text());
+    }
 
     #[test]
     fn content_disposition_is_safe_ascii_with_the_exact_name() {

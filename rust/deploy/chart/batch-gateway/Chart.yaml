@@ -1,0 +1,14 @@
+apiVersion: v2
+name: batch-gateway
+description: OpenAI-compatible Files and Batch API gateway (Rust), with api, worker and gc roles
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - batch-gateway
+  - openai
+  - batch
+  - llm-d
+maintainers:
+  - name: llm-d
+    url: https://github.com/llm-d/llm-d-batch-gateway

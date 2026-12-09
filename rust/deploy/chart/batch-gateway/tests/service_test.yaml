@@ -1,0 +1,94 @@
+suite: services
+templates:
+  - templates/service-api.yaml
+  - templates/service-observability.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: routes the API Service to pods running the api role
+    template: templates/service-api.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-api
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: batch-gateway
+            app.kubernetes.io/instance: rel
+            batch-gateway.llm-d.ai/api: "true"
+      - equal:
+          path: spec.ports
+          value:
+            - name: api
+              port: 8000
+              targetPort: api
+              protocol: TCP
+      - equal:
+          path: spec.type
+          value: ClusterIP
+
+  - it: applies API Service type, port and annotations
+    template: templates/service-api.yaml
+    set:
+      service.api.type: LoadBalancer
+      service.api.port: 443
+      service.api.annotations:
+        example.com/lb: internal
+    asserts:
+      - equal:
+          path: spec.type
+          value: LoadBalancer
+      - equal:
+          path: spec.ports[0].port
+          value: 443
+      - equal:
+          path: metadata.annotations
+          value:
+            example.com/lb: internal
+
+  - it: serves the API from a combined Deployment
+    template: templates/service-api.yaml
+    set:
+      deployments.api.enabled: false
+      deployments.worker.enabled: false
+      deployments.gc.enabled: false
+      deployments.combined.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: renders no API Service without an api role
+    template: templates/service-api.yaml
+    set:
+      deployments.api.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: exposes observability for every pod of the release
+    template: templates/service-observability.yaml
+    set:
+      service.observability.port: 9191
+    asserts:
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-observability
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: observability
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: batch-gateway
+            app.kubernetes.io/instance: rel
+      - equal:
+          path: spec.ports
+          value:
+            - name: observability
+              port: 9191
+              targetPort: observability
+              protocol: TCP

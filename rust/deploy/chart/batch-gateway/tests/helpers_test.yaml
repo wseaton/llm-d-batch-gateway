@@ -1,0 +1,54 @@
+suite: names
+templates:
+  - templates/service-observability.yaml
+tests:
+  - it: prefixes the chart name with the release name
+    release:
+      name: prod
+    asserts:
+      - equal:
+          path: metadata.name
+          value: prod-batch-gateway-observability
+
+  - it: uses the release name alone when it contains the chart name
+    release:
+      name: batch-gateway-prod
+    asserts:
+      - equal:
+          path: metadata.name
+          value: batch-gateway-prod-observability
+
+  - it: applies nameOverride to names and labels
+    release:
+      name: prod
+    set:
+      nameOverride: gateway
+    asserts:
+      - equal:
+          path: metadata.name
+          value: prod-gateway-observability
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: gateway
+
+  - it: applies fullnameOverride
+    set:
+      fullnameOverride: bg
+    asserts:
+      - equal:
+          path: metadata.name
+          value: bg-observability
+
+  - it: labels resources with the chart and app versions
+    release:
+      name: prod
+    asserts:
+      - equal:
+          path: metadata.labels
+          value:
+            helm.sh/chart: batch-gateway-0.1.0
+            app.kubernetes.io/name: batch-gateway
+            app.kubernetes.io/instance: prod
+            app.kubernetes.io/version: "0.1.0"
+            app.kubernetes.io/managed-by: Helm
+            app.kubernetes.io/component: observability

@@ -3,13 +3,16 @@
 //!
 //! ```text
 //!  pending ──assign token──▶ assigned ──submit confirmed──▶ enqueued
-//!     │                        │  ▲ new token after a rejection   │
-//!     │                        └──┘                               │
-//!     └──────────── fail_lines / fail_unfinished ─────▶ done ◀────┘ checkpoint
+//!     │                        │  ▲ new token before a resubmission │
+//!     │                        └──┘                                 │
+//!     └──────────── fail_lines / fail_unfinished ─────▶ done ◀──────┘ checkpoint
 //! ```
 //!
 //! A line becomes `done` once, the first time a result or an owner decision
 //! lands: later results for it are ignored.
+//!
+//! Text the ledger stores (identifiers, models, codes, messages) is stored
+//! with NUL replaced by U+FFFD, so no text value can fail a write.
 
 use std::{fmt, str::FromStr};
 
@@ -17,7 +20,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
-    batches::model::BatchId,
+    batches::model::{BatchId, BatchStatus},
     files::catalog::CatalogBackendError,
     ids::{RandomError, RandomSource, is_token, random_token},
 };
@@ -30,6 +33,9 @@ pub const BATCH_EXPIRED: &str = "batch_expired";
 
 /// Error code of a line not run because its batch was cancelled.
 pub const BATCH_CANCELLED: &str = "batch_cancelled";
+
+/// Error code of a line not run because processing of its batch failed.
+pub const BATCH_FAILED: &str = "batch_failed";
 
 /// Identifier of one line of a batch: `batch_req_` followed by 32 lowercase
 /// hex characters, derived from the batch ID and the line's `custom_id`, so
@@ -161,7 +167,7 @@ pub struct DispatchLine {
 }
 
 /// A token to give a `pending` line, or a replacement for an `assigned`
-/// line's token after the transport rejected it.
+/// line's token, persisted before the line is submitted under it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenAssignment {
     /// Line position.
@@ -253,7 +259,8 @@ pub enum FinishedKind {
     Errors,
 }
 
-/// Lines per state that is not `done`.
+/// Lines per state that is not `done`, and the batch status they were
+/// counted under.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LedgerProgress {
     /// Not yet given a token.
@@ -262,6 +269,9 @@ pub struct LedgerProgress {
     pub assigned: u64,
     /// Submission confirmed, no result yet.
     pub enqueued: u64,
+    /// The batch status read with the counts; `None` when the batch does
+    /// not exist.
+    pub status: Option<BatchStatus>,
 }
 
 impl LedgerProgress {
@@ -317,11 +327,13 @@ pub enum LedgerError {
 /// owner cannot undo a newer owner's progress. Lines change only while
 /// their batch is `in_progress` or `cancelling`, except at ingest and
 /// cleanup. A line moves to `done` once; the counters of its batch move
-/// with it, aggregated per transaction.
+/// with it, aggregated per transaction. Statements that write several lines
+/// lock them in ordinal order.
 #[async_trait]
 pub trait BatchLedger: Send + Sync {
-    /// Record ingested lines as `pending`. Lines already recorded at the
-    /// same ordinal are left as they are.
+    /// Record ingested lines as `pending` while the batch is `validating`.
+    /// Lines already recorded at the same ordinal are left as they are; on a
+    /// batch in another status nothing is recorded.
     ///
     /// # Errors
     ///
@@ -329,7 +341,9 @@ pub trait BatchLedger: Send + Sync {
     async fn insert_lines(&self, batch: &BatchId, lines: &[NewLine]) -> Result<(), LedgerError>;
 
     /// Up to `limit` `pending` and `assigned` lines after ordinal `after`, in
-    /// ordinal order.
+    /// ordinal order; none unless the batch is `in_progress`, so dispatch
+    /// stops at the first chunk read after a cancellation or another status
+    /// change.
     ///
     /// # Errors
     ///
@@ -389,20 +403,25 @@ pub trait BatchLedger: Send + Sync {
         message: &str,
     ) -> Result<u64, LedgerError>;
 
-    /// Up to `limit` request identifiers of `assigned` and `enqueued` lines
-    /// after ordinal `after`, in ordinal order, with their ordinals.
+    /// Up to `limit` request identifiers of `done` lines that hold a token
+    /// and were finished with [`BATCH_CANCELLED`], [`BATCH_EXPIRED`] or
+    /// [`BATCH_FAILED`], after
+    /// ordinal `after`, in ordinal order, with their ordinals: the lines
+    /// whose requests may still be queued at the transport.
     ///
     /// # Errors
     ///
     /// Returns [`LedgerError::Backend`] on persistence failure.
-    async fn submitted(
+    async fn stopped(
         &self,
         batch: &BatchId,
         after: Option<u64>,
         limit: u32,
     ) -> Result<Vec<(u64, BatchRequestId)>, LedgerError>;
 
-    /// Lines per state that is not `done`.
+    /// Lines per state that is not `done`, with the batch status read in
+    /// the same statement, so an owner polling progress sees a status change
+    /// such as an API cancellation without a query of its own.
     ///
     /// # Errors
     ///
@@ -417,7 +436,8 @@ pub trait BatchLedger: Send + Sync {
     async fn summary(&self, batch: &BatchId) -> Result<LedgerSummary, LedgerError>;
 
     /// Up to `limit` `done` lines of `kind` after ordinal `after`, in ordinal
-    /// order.
+    /// order, stopping after the line whose inline body brings the page past
+    /// `max_bytes`. A page is empty only when no such line is left.
     ///
     /// # Errors
     ///
@@ -428,6 +448,7 @@ pub trait BatchLedger: Send + Sync {
         kind: FinishedKind,
         after: Option<u64>,
         limit: u32,
+        max_bytes: u64,
     ) -> Result<Vec<FinishedLine>, LedgerError>;
 
     /// The batch of each `(request id, token)` whose line is not `done` and
@@ -566,6 +587,7 @@ mod tests {
             pending: 1,
             assigned: 2,
             enqueued: 3,
+            status: None,
         };
         assert_eq!(progress.undispatched(), 3);
         assert_eq!(progress.unfinished(), 6);

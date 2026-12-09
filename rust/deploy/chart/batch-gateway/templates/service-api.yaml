@@ -1,0 +1,24 @@
+{{- if include "batch-gateway.hasApi" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "batch-gateway.fullname" . }}-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "batch-gateway.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  {{- with .Values.service.api.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.api.type }}
+  selector:
+    {{- include "batch-gateway.selectorLabels" . | nindent 4 }}
+    batch-gateway.llm-d.ai/api: "true"
+  ports:
+    - name: api
+      port: {{ .Values.service.api.port }}
+      targetPort: api
+      protocol: TCP
+{{- end }}

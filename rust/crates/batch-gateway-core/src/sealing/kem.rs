@@ -28,6 +28,10 @@ const ECDH_P384_INFO: &[u8] = b"batch-gateway sealing v1 kem ecdh-p384";
 
 const UNCOMPRESSED_POINT_TAG: u8 = 0x04;
 
+const PKCS8_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+
+const PKCS8_END: &str = "-----END PRIVATE KEY-----";
+
 /// A configured KEM key: always usable to seal, usable to open when the private key is present.
 pub(crate) struct LoadedKemKey {
     /// The public half, used to seal.
@@ -308,14 +312,39 @@ fn read_private_pem(
     env: EnvLookup<'_>,
 ) -> Result<PKey<Private>, SealingConfigError> {
     let pem = read_secret(&settings.id, source, env)?;
-    let key = PKey::private_key_from_pem(pem.as_slice()).map_err(|source| {
+    let der = pkcs8_der(pem.as_slice()).ok_or_else(|| SealingConfigError::KemKeyFormat {
+        key_id: settings.id.clone(),
+    })?;
+    let key = PKey::private_key_from_pkcs8(der.as_slice()).map_err(|source| {
         SealingConfigError::KemKeyParse {
             key_id: settings.id.clone(),
             source,
         }
     })?;
     check_type(settings, &key)?;
+    if settings.algorithm == KemAlgorithm::EcdhP384 {
+        key.ec_key()
+            .and_then(|ec| ec.check_key())
+            .map_err(|source| SealingConfigError::KemKeyInvalid {
+                key_id: settings.id.clone(),
+                source,
+            })?;
+    }
     Ok(key)
+}
+
+/// The DER bytes of `pem` when it is exactly one unencrypted PKCS#8 `PRIVATE KEY` block.
+fn pkcs8_der(pem: &[u8]) -> Option<SecretBuf> {
+    let text = std::str::from_utf8(pem).ok()?.trim();
+    let body = text.strip_prefix(PKCS8_BEGIN)?.strip_suffix(PKCS8_END)?;
+    if body.contains("-----") {
+        return None;
+    }
+    let base64 = SecretBuf::new(body.bytes().filter(|b| !b.is_ascii_whitespace()).collect());
+    let base64 = std::str::from_utf8(base64.as_slice()).ok()?;
+    openssl::base64::decode_block(base64)
+        .ok()
+        .map(SecretBuf::new)
 }
 
 fn check_type<T: HasParams>(

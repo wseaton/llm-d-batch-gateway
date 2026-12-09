@@ -1,0 +1,164 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: quay.io/wseaton/batch-gateway-rs
+  # Defaults to the chart appVersion.
+  tag: ""
+  # sha256:... ; when set the image is pulled by digest and tag is ignored.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Secrets holding registry credentials, for example [{name: quay-pull}].
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  # Defaults to the release fullname when create is true, "default" otherwise.
+  name: ""
+  annotations: {}
+
+# One Deployment per enabled entry, running the listed roles. Every role
+# (api, worker, gc) may appear in at most one enabled entry. To run all
+# roles in one process, disable api, worker and gc and enable combined.
+deployments:
+  api:
+    enabled: true
+    roles: [api]
+    replicas: 2
+    resources:
+      requests: {cpu: 250m, memory: 256Mi}
+      limits: {memory: 1Gi}
+  worker:
+    enabled: true
+    roles: [worker]
+    replicas: 1
+    resources:
+      requests: {cpu: 500m, memory: 512Mi}
+      limits: {memory: 2Gi}
+  gc:
+    enabled: true
+    roles: [gc]
+    replicas: 1
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {memory: 256Mi}
+  combined:
+    enabled: false
+    roles: [api, worker, gc]
+    replicas: 1
+    resources:
+      requests: {cpu: 500m, memory: 512Mi}
+      limits: {memory: 2Gi}
+# Each entry also accepts nodeSelector, tolerations, affinity,
+# topologySpreadConstraints, podAnnotations, extraEnv,
+# terminationGracePeriodSeconds and preStopSleepSeconds, overriding the
+# top-level value of the same name.
+
+# The batch-gateway configuration file, rendered verbatim into a ConfigMap
+# per Deployment with `roles` set from the Deployment entry. Schema:
+# crates/batch-gateway/config.example.yaml. Keep secrets out of it: use
+# secretFiles for credentials and the sealing section for keys. postgres and
+# store are required by the binary and have no chart default.
+config:
+  api:
+    listen: 0.0.0.0:8000
+    shutdown_timeout: 30
+  observability:
+    listen: 0.0.0.0:9090
+  sealing:
+    enabled: true
+    scheme: symmetric
+    symmetric:
+      active_key: k1
+      keys:
+        - id: k1
+          file: /etc/batch-gateway/sealing/k1.key
+
+# Secret overrides delivered as files: for each VARIABLE the key of the named
+# Secret is mounted under secretMountPath and VARIABLE_FILE points to it.
+# Example:
+#   BATCH_GATEWAY_POSTGRES_URL: {secretName: batch-gateway-postgres, key: url}
+secretFiles: {}
+
+# Development only: the chart creates a Secret from these VARIABLE: value
+# pairs and delivers them like secretFiles.
+devSecrets: {}
+
+secretMountPath: /etc/batch-gateway/secrets
+
+sealing:
+  # Existing Secret whose keys are the key files named in config.sealing.
+  secretName: ""
+  # Development only: file name to key material, put in a chart-created
+  # Secret when secretName is empty. Generate with `openssl rand -hex 32`.
+  devKeys: {}
+  mountPath: /etc/batch-gateway/sealing
+
+# Plain environment variables for every container, for example RUST_LOG.
+extraEnv: []
+
+extraVolumes: []
+extraVolumeMounts: []
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# Seconds a pod waits after SIGTERM is due before the process receives it,
+# so endpoints drop it first. Applies to Deployments running the api role.
+preStopSleepSeconds: 5
+
+# Unset: preStopSleepSeconds + config.api.shutdown_timeout + 15.
+terminationGracePeriodSeconds: null
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+probes:
+  startup:
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 60
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+service:
+  api:
+    type: ClusterIP
+    port: 8000
+    annotations: {}
+  observability:
+    port: 9090
+
+podDisruptionBudget:
+  enabled: true
+  # Exactly one of maxUnavailable and minAvailable.
+  maxUnavailable: 1
+  minAvailable: null
+
+serviceMonitor:
+  enabled: false
+  labels: {}
+  interval: 30s
+  scrapeTimeout: 10s

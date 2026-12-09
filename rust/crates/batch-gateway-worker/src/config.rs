@@ -9,6 +9,8 @@ use batch_gateway_core::{
 };
 use serde::Deserialize;
 
+use crate::spill::parse_prefix;
+
 /// Worker configuration. Durations are in milliseconds.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,9 +30,18 @@ pub struct WorkerConfig {
     /// Pause between progress checks of a batch waiting for results.
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: u64,
-    /// Pause before retrying a step that failed on a transient error.
+    /// Pause before the first retry of a step that failed on a transient
+    /// error; it doubles on every further failure.
     #[serde(default = "default_retry_backoff_ms")]
     pub retry_backoff_ms: u64,
+    /// Longest pause between retries of a failing step, and between
+    /// dispatch passes while the transport fails.
+    #[serde(default = "default_max_retry_backoff_ms")]
+    pub max_retry_backoff_ms: u64,
+    /// How long a batch's steps may keep failing transiently before the
+    /// batch is failed.
+    #[serde(default = "default_step_retry_budget_ms")]
+    pub step_retry_budget_ms: u64,
     /// Input file limits.
     #[serde(default)]
     pub ingest: IngestConfig,
@@ -82,6 +93,12 @@ pub struct DispatchConfig {
     pub chunk_size: u32,
     /// Tokens a line may be given before it fails with `dispatch_failed`.
     pub max_submit_attempts: u32,
+    /// Request body bytes submitted per round; a round stops after the line
+    /// that reaches it.
+    pub max_chunk_bytes: usize,
+    /// Request body bytes kept per batch between rounds for lines whose
+    /// submission is to be repeated, so the input file is not read again.
+    pub body_cache_bytes: usize,
 }
 
 impl Default for DispatchConfig {
@@ -89,6 +106,8 @@ impl Default for DispatchConfig {
         Self {
             chunk_size: 500,
             max_submit_attempts: 5,
+            max_chunk_bytes: 16 << 20,
+            body_cache_bytes: 32 << 20,
         }
     }
 }
@@ -130,6 +149,9 @@ pub struct OutputConfig {
     pub default_expires_after_seconds: u32,
     /// Ledger lines read per output page.
     pub page_size: u32,
+    /// Inline response bytes read per output page; a page stops after the
+    /// line that reaches it.
+    pub page_bytes: u64,
 }
 
 impl Default for OutputConfig {
@@ -137,6 +159,7 @@ impl Default for OutputConfig {
         Self {
             default_expires_after_seconds: 2_592_000,
             page_size: 1_000,
+            page_bytes: 16 << 20,
         }
     }
 }
@@ -239,6 +262,14 @@ const fn default_retry_backoff_ms() -> u64 {
     1_000
 }
 
+const fn default_max_retry_backoff_ms() -> u64 {
+    60_000
+}
+
+const fn default_step_retry_budget_ms() -> u64 {
+    1_800_000
+}
+
 const fn default_result_lease_ms() -> u64 {
     300_000
 }
@@ -268,6 +299,9 @@ pub enum ConfigError {
     /// Leases would lapse between renewals.
     #[error("lease_renew_interval_ms must be less than half of lease_ttl_ms")]
     RenewInterval,
+    /// The backoff cap is below the first backoff.
+    #[error("max_retry_backoff_ms must not be less than retry_backoff_ms")]
+    RetryBackoff,
     /// No model and no default route is configured.
     #[error("routing must configure at least one route")]
     NoRoutes,
@@ -297,12 +331,20 @@ pub(crate) struct Settings {
     pub(crate) poll_interval: Duration,
     /// Pause before retrying a failed step.
     pub(crate) retry_backoff: Duration,
+    /// Longest pause between retries.
+    pub(crate) max_retry_backoff: Duration,
+    /// How long steps may keep failing before the batch fails.
+    pub(crate) step_retry_budget: Duration,
     /// Input limits.
     pub(crate) ingest: IngestConfig,
     /// Lines per dispatch round.
     pub(crate) chunk_size: u32,
     /// Tokens per line.
     pub(crate) max_submit_attempts: u32,
+    /// Body bytes per dispatch round.
+    pub(crate) max_chunk_bytes: usize,
+    /// Body bytes cached per batch between rounds.
+    pub(crate) body_cache_bytes: usize,
     /// Receive loops.
     pub(crate) collectors: u32,
     /// Results per receive.
@@ -315,6 +357,10 @@ pub(crate) struct Settings {
     pub(crate) output_expiration: FileExpiration,
     /// Ledger lines per output page.
     pub(crate) page_size: u32,
+    /// Inline bytes per output page.
+    pub(crate) page_bytes: u64,
+    /// Lease of a received result.
+    pub(crate) result_lease: Duration,
 }
 
 /// `value` if it is positive.
@@ -327,6 +373,15 @@ fn positive<T: Default + PartialEq>(value: T, name: &'static str) -> Result<T, C
 }
 
 impl WorkerConfig {
+    /// Check every setting without opening anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first unusable setting as a [`ConfigError`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.settings().map(drop)
+    }
+
     /// Validate the timing and limits.
     pub(crate) fn settings(&self) -> Result<Settings, ConfigError> {
         let lease_ttl = Duration::from_millis(positive(self.lease_ttl_ms, "lease_ttl_ms")?);
@@ -336,6 +391,12 @@ impl WorkerConfig {
         )?);
         if renew_interval.saturating_mul(2) >= lease_ttl {
             return Err(ConfigError::RenewInterval);
+        }
+        let retry_backoff =
+            Duration::from_millis(positive(self.retry_backoff_ms, "retry_backoff_ms")?);
+        let max_retry_backoff = Duration::from_millis(self.max_retry_backoff_ms);
+        if max_retry_backoff < retry_backoff {
+            return Err(ConfigError::RetryBackoff);
         }
         positive(self.ingest.max_lines, "ingest.max_lines")?;
         positive(self.ingest.max_line_bytes, "ingest.max_line_bytes")?;
@@ -360,6 +421,14 @@ impl WorkerConfig {
         {
             return Err(ConfigError::EmptyQueue);
         }
+        let (result_queue, result_lease_ms) = match &self.transport {
+            TransportConfig::Redis(redis) => (&redis.result_queue, redis.result_lease_ms),
+            TransportConfig::Sql(sql) => (&sql.result_queue, sql.result_lease_ms),
+        };
+        if result_queue.is_empty() {
+            return Err(ConfigError::EmptyQueue);
+        }
+        parse_prefix(&self.results.spill_prefix)?;
         let non_zero = |value: u32, name: &'static str| {
             usize::try_from(positive(value, name)?)
                 .ok()
@@ -381,9 +450,11 @@ impl WorkerConfig {
                 self.poll_interval_ms,
                 "poll_interval_ms",
             )?),
-            retry_backoff: Duration::from_millis(positive(
-                self.retry_backoff_ms,
-                "retry_backoff_ms",
+            retry_backoff,
+            max_retry_backoff,
+            step_retry_budget: Duration::from_millis(positive(
+                self.step_retry_budget_ms,
+                "step_retry_budget_ms",
             )?),
             ingest: self.ingest.clone(),
             chunk_size: positive(self.dispatch.chunk_size, "dispatch.chunk_size")?,
@@ -391,6 +462,8 @@ impl WorkerConfig {
                 self.dispatch.max_submit_attempts,
                 "dispatch.max_submit_attempts",
             )?,
+            max_chunk_bytes: positive(self.dispatch.max_chunk_bytes, "dispatch.max_chunk_bytes")?,
+            body_cache_bytes: self.dispatch.body_cache_bytes,
             collectors: positive(self.results.collectors, "results.collectors")?,
             receive_batch: non_zero(self.results.receive_batch, "results.receive_batch")?,
             receive_wait: Duration::from_millis(positive(
@@ -401,6 +474,11 @@ impl WorkerConfig {
             output_expiration: FileExpiration::try_from(self.output.default_expires_after_seconds)
                 .map_err(ConfigError::OutputExpiration)?,
             page_size: positive(self.output.page_size, "output.page_size")?,
+            page_bytes: positive(self.output.page_bytes, "output.page_bytes")?,
+            result_lease: Duration::from_millis(positive(
+                result_lease_ms,
+                "transport.result_lease_ms",
+            )?),
         })
     }
 }
@@ -432,6 +510,11 @@ mod tests {
         assert_eq!(settings.claim_interval, Duration::from_secs(1));
         assert_eq!(settings.poll_interval, Duration::from_secs(1));
         assert_eq!(settings.retry_backoff, Duration::from_secs(1));
+        assert_eq!(settings.max_retry_backoff, Duration::from_secs(60));
+        assert_eq!(settings.step_retry_budget, Duration::from_secs(1_800));
+        assert_eq!(settings.max_chunk_bytes, 16 << 20);
+        assert_eq!(settings.body_cache_bytes, 32 << 20);
+        assert_eq!(settings.page_bytes, 16 << 20);
         assert_eq!(settings.ingest.max_lines, 50_000);
         assert_eq!(settings.ingest.max_line_bytes, 8 << 20);
         assert_eq!(settings.ingest.max_recorded_errors, 100);
@@ -471,8 +554,16 @@ mod tests {
 
     #[test]
     fn invalid_values_are_rejected() {
-        let cases: [(&str, serde_json::Value, &str); 8] = [
+        let cases: [(&str, serde_json::Value, &str); 12] = [
             ("lease_ttl_ms", 0.into(), "lease_ttl_ms must be positive"),
+            ("max_retry_backoff_ms", 10.into(), "max_retry_backoff_ms"),
+            ("step_retry_budget_ms", 0.into(), "step_retry_budget_ms"),
+            (
+                "dispatch",
+                serde_json::json!({"max_chunk_bytes": 0}),
+                "max_chunk_bytes",
+            ),
+            ("output", serde_json::json!({"page_bytes": 0}), "page_bytes"),
             ("lease_renew_interval_ms", 30_000.into(), "less than half"),
             ("max_concurrent_batches", 0.into(), "max_concurrent_batches"),
             ("poll_interval_ms", 0.into(), "poll_interval_ms"),
@@ -498,6 +589,44 @@ mod tests {
             config[field] = value;
             let error: ConfigError = parse(config).unwrap().settings().unwrap_err();
             assert!(error.to_string().contains(message), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn validate_checks_the_transport_and_spill_settings() {
+        parse(minimal()).unwrap().validate().unwrap();
+        let cases = [
+            (
+                serde_json::json!({"result_queue": ""}),
+                serde_json::Value::Null,
+                "queue names",
+            ),
+            (
+                serde_json::json!({"result_lease_ms": 0}),
+                serde_json::Value::Null,
+                "transport.result_lease_ms must be positive",
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"spill_prefix": ""}),
+                "spill_prefix",
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"spill_prefix": "a//b"}),
+                "spill_prefix",
+            ),
+        ];
+        for (transport, results, message) in cases {
+            let mut config = minimal();
+            for (key, value) in transport.as_object().unwrap() {
+                config["transport"][key] = value.clone();
+            }
+            if !results.is_null() {
+                config["results"] = results;
+            }
+            let error = parse(config).unwrap().validate().unwrap_err();
+            assert!(error.to_string().contains(message), "{message}: {error}");
         }
     }
 

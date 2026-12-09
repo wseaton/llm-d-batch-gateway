@@ -60,6 +60,13 @@ impl ObjectStoreFileStore {
         Self { store, identity }
     }
 
+    /// The object store behind this byte store, for other objects that
+    /// share it under their own prefix.
+    #[must_use]
+    pub fn object_store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Store files under `root` on the local filesystem, creating the
     /// directory if needed. Writes are fsynced before they are reported
     /// durable. The identity is the canonical root path.

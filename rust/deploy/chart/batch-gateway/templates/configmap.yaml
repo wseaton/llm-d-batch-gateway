@@ -1,0 +1,14 @@
+{{- range $name, $deployment := include "batch-gateway.deployments" . | fromJson }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "batch-gateway.componentName" (dict "root" $ "name" $name) }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "batch-gateway.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+data:
+  config.yaml: |
+    {{- include "batch-gateway.configDocument" (dict "root" $ "deployment" $deployment) | nindent 4 }}
+{{- end }}

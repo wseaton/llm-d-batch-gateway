@@ -14,7 +14,7 @@ use axum::{
 };
 use batch_gateway_core::{
     api::{
-        owner::Tenancy,
+        owner::{OwnerSource, Tenancy},
         response::{ApiBody, ApiResponse, ResponseHeader},
         routes::{HttpMethod, MatchedRoute, Operation, RouteMatch, match_route, route_label},
         service::Api,
@@ -24,7 +24,7 @@ use batch_gateway_core::{
     owner::StateOwner,
 };
 use futures::{StreamExt as _, TryStreamExt as _};
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 use tower_http::request_id::{
     MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
 };
@@ -40,6 +40,9 @@ pub const HEALTH_PATH: &str = "/health";
 
 /// Request id header.
 const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Longest request id accepted from a client.
+const MAX_REQUEST_ID_LEN: usize = 128;
 
 /// Everything the API handlers share.
 #[derive(Clone)]
@@ -58,6 +61,50 @@ pub struct ApiState {
     pub upload_body_limit: u64,
     /// Source of generated request ids.
     pub random: Arc<dyn RandomSource>,
+    /// Upload tasks in progress.
+    pub uploads: UploadTasks,
+}
+
+/// Counts upload tasks in progress, so shutdown can wait for those whose
+/// client went away. Cheap to clone; every clone counts the same tasks.
+#[derive(Clone, Debug)]
+pub struct UploadTasks(Arc<watch::Sender<usize>>);
+
+impl Default for UploadTasks {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
+
+/// One counted upload task; uncounts it when dropped.
+#[derive(Debug)]
+struct UploadGuard(Arc<watch::Sender<usize>>);
+
+impl UploadTasks {
+    /// Count a task until the returned guard is dropped.
+    fn start(&self) -> UploadGuard {
+        self.0.send_modify(|count| *count = count.saturating_add(1));
+        UploadGuard(Arc::clone(&self.0))
+    }
+
+    /// Resolve once no upload task is in progress.
+    pub async fn idle(&self) {
+        if self
+            .0
+            .subscribe()
+            .wait_for(|count| *count == 0)
+            .await
+            .is_err()
+        {
+            tracing::debug!("upload task counter dropped");
+        }
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
+    }
 }
 
 /// The API router: every request is matched against the core route table.
@@ -72,6 +119,32 @@ pub fn router(state: ApiState) -> Router {
         .layer(middleware::from_fn_with_state(metrics, observe))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(request_ids))
+        .layer(middleware::from_fn(drop_unusable_request_id))
+}
+
+/// Whether a client's request id is kept: 1 to 128 characters of
+/// `[A-Za-z0-9._-]`.
+fn usable_request_id(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REQUEST_ID_LEN
+        && value
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Remove a client request id that is not usable, so one is generated.
+async fn drop_unusable_request_id(mut request: Request, next: Next) -> Response {
+    let headers = request.headers_mut();
+    let values = headers.get_all(REQUEST_ID_HEADER);
+    let mut values = values.iter();
+    let keep = matches!(
+        (values.next(), values.next()),
+        (Some(value), None) if usable_request_id(value.as_bytes())
+    );
+    if !keep {
+        headers.remove(REQUEST_ID_HEADER);
+    }
+    next.run(request).await
 }
 
 /// Generates 32 hex character request ids for requests without one.
@@ -163,8 +236,15 @@ async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
             );
         }
     };
-    let owner = match state.tenancy.resolve(&header_pairs(request.headers())) {
-        Ok(owner) => owner,
+    let owner = match state
+        .tenancy
+        .resolve_with_source(&header_pairs(request.headers()))
+    {
+        Ok((owner, OwnerSource::TrustedHeader)) => owner,
+        Ok((owner, OwnerSource::DefaultTenant)) => {
+            state.metrics.default_tenant_request();
+            owner
+        }
         Err(error) => return to_response(ApiResponse::error(error), &state.metrics),
     };
     let operation = route.operation;
@@ -238,13 +318,18 @@ async fn create_file(state: &ApiState, owner: StateOwner, request: Request) -> A
         }
     };
     let api = Arc::clone(&state.api);
+    let counted = state.uploads.start();
     let form = AxumForm {
         multipart,
         metrics: state.metrics.clone(),
         limit,
     };
     let upload = tokio::spawn(
-        async move { api.create_file(&owner, size_hint, form).await }.in_current_span(),
+        async move {
+            let _counted = counted;
+            api.create_file(&owner, size_hint, form).await
+        }
+        .in_current_span(),
     );
     upload.await.unwrap_or_else(|error| {
         tracing::error!(error = %error, "upload task failed");
@@ -389,5 +474,50 @@ const fn header_name(name: ResponseHeader) -> HeaderName {
         ResponseHeader::ContentLength => header::CONTENT_LENGTH,
         ResponseHeader::ContentDisposition => header::CONTENT_DISPOSITION,
         ResponseHeader::Allow => header::ALLOW,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::http::{UploadTasks, usable_request_id};
+
+    #[tokio::test]
+    async fn idle_waits_for_every_upload_task() {
+        let tasks = UploadTasks::default();
+        tasks.idle().await;
+        let first = tasks.start();
+        let second = tasks.clone().start();
+        let waiting = tokio::spawn({
+            let tasks = tasks.clone();
+            async move { tasks.idle().await }
+        });
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn client_request_ids_are_restricted() {
+        for id in ["a", "req-123", "A.b_c-9", &"x".repeat(128)] {
+            assert!(usable_request_id(id.as_bytes()), "{id}");
+        }
+        for id in [
+            "",
+            "a b",
+            "a/b",
+            "a\u{e9}",
+            "a:b",
+            "<script>",
+            &"x".repeat(129),
+        ] {
+            assert!(!usable_request_id(id.as_bytes()), "{id}");
+        }
     }
 }

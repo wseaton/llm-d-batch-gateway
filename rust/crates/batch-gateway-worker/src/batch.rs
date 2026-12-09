@@ -9,34 +9,53 @@
 //! ```
 //!
 //! Every step is restartable: a new owner resumes from the recorded status
-//! and ledger.
+//! and ledger. A step that fails on a transient error is retried with
+//! exponential backoff; a permanent error, or transient errors that last
+//! longer than the retry budget, fail the batch:
+//!
+//! ```text
+//!  validating ─────────────────────────────────────────────────────▶ failed
+//!  in_progress ──stop lines (batch_failed)──▶ finalizing ──files?──▶ failed
+//!  finalizing, cancelling ──stop lines, files if they can be written──▶ failed
+//! ```
 
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use batch_gateway_core::{
     batches::{
-        headers::{PassThroughHeaders, sealing_aad},
-        ledger::{BATCH_CANCELLED, BATCH_EXPIRED, LedgerError},
+        headers::{HeaderAllowlist, OpenHeadersError, PassThroughHeaders},
+        ledger::{BATCH_CANCELLED, BATCH_EXPIRED, BATCH_FAILED, LedgerError},
         model::{BatchErrorEntry, BatchInfo, BatchStatus},
         ownership::{
             BatchLease, BatchResults, LeaseStatus, OwnedBatch, OwnershipError, TerminalStatus,
             Transition,
         },
     },
-    files::{model::FileId, service::FileServiceError},
+    files::{catalog::BackendFailure, model::FileId, service::FileServiceError},
     ids::RandomError,
     owner::StateOwner,
-    sealing::SealedBytes,
+    sealing::{SealError, SealedBytes},
 };
 use llm_d_async_producer::{
     producer::ProducerError,
     wire::{InvalidRequest, InvalidRequestToken, RequestId},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use crate::{
-    codes, dispatch, finalize, ingest, metrics::Counter, output::OutputLineError,
-    spill::SpillError, worker::Context,
+    codes,
+    dispatch::{self, DispatchState},
+    finalize, ingest,
+    metrics::{Counter, WorkerMetrics},
+    output::OutputLineError,
+    spill::SpillError,
+    worker::Context,
 };
 
 /// A step failed.
@@ -69,6 +88,36 @@ pub(crate) enum StepError {
     /// A ledger token is not a wire token.
     #[error("request token")]
     Token(#[source] InvalidRequestToken),
+    /// Opening the pass-through headers failed transiently.
+    #[error("pass-through headers")]
+    Sealing(#[source] SealError),
+}
+
+impl StepError {
+    /// Whether repeating the step would fail the same way.
+    pub(crate) fn permanent(&self) -> bool {
+        let backend = |failure: BackendFailure| failure == BackendFailure::NonRetryable;
+        match self {
+            Self::Ownership(OwnershipError::Backend(error))
+            | Self::Ledger(LedgerError::Backend(error)) => backend(error.failure),
+            Self::Ownership(_) | Self::Random(_) | Self::Sealing(_) => false,
+            Self::Files(error) => matches!(
+                error,
+                FileServiceError::InvalidField(_)
+                    | FileServiceError::UploadTooLarge
+                    | FileServiceError::QuotaExceeded
+            ),
+            Self::Spill(error) => matches!(error, SpillError::ForeignKey),
+            Self::Producer(error) => matches!(
+                error,
+                ProducerError::InvalidRequest { .. }
+                    | ProducerError::Encode(_)
+                    | ProducerError::MissingSequencePlaceholder
+                    | ProducerError::ForeignLease
+            ),
+            Self::Output(_) | Self::RequestId(_) | Self::Token(_) => true,
+        }
+    }
 }
 
 /// `error` and its sources, for logs.
@@ -125,6 +174,44 @@ pub(crate) struct BatchRun {
     pub(crate) created_files: Vec<FileId>,
     /// This owner moved the batch to its terminal status.
     terminated: bool,
+    /// A terminal status write is in flight: losing the lease now is the
+    /// write's own release, so the lease keeper waits for it.
+    finishing: Arc<AtomicBool>,
+    /// Dispatch state kept between passes.
+    pub(crate) dispatch: DispatchState,
+    /// Processing failed for good: the errors the batch fails with.
+    aborting: Option<Vec<BatchErrorEntry>>,
+}
+
+/// Retry timing of a failing step.
+#[derive(Debug, Default)]
+struct Retry {
+    /// When the current run of failures started.
+    since: Option<Instant>,
+    /// Pause before the next attempt.
+    backoff: Duration,
+}
+
+impl Retry {
+    /// Record a failure; returns the pause before the next attempt, or
+    /// `None` once failures have lasted `budget`.
+    fn failed(&mut self, first: Duration, max: Duration, budget: Duration) -> Option<Duration> {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= budget {
+            return None;
+        }
+        self.backoff = if self.backoff.is_zero() {
+            first
+        } else {
+            self.backoff.saturating_mul(2).min(max)
+        };
+        Some(self.backoff)
+    }
+
+    /// Record a success.
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Process `owned` until it is terminal, ownership is lost, or `stopped`
@@ -148,7 +235,11 @@ pub(crate) async fn run(
         observed,
         created_files: Vec::new(),
         terminated: false,
+        finishing: Arc::new(AtomicBool::new(false)),
+        dispatch: DispatchState::default(),
+        aborting: None,
     };
+    let finishing = Arc::clone(&batch.finishing);
     tracing::info!(status = %batch.info.status, "batch claimed");
     let ended = tokio::select! {
         biased;
@@ -158,7 +249,7 @@ pub(crate) async fn run(
             }
         } => Ended::Stopped,
         ended = batch.drive() => ended,
-        () = keep_lease(&context, &lease, renewed) => Ended::Lost,
+        () = keep_lease(&context, &lease, renewed, &finishing) => Ended::Lost,
     };
     match ended {
         Ended::Terminal => {
@@ -176,8 +267,23 @@ pub(crate) async fn run(
     }
 }
 
+/// Renew `lease` until ownership is lost, publishing every renewal. While
+/// `finishing` is set the loss is not reported, since the terminal write in
+/// flight releases the lease itself and must complete for clean-up to run.
+async fn keep_lease(
+    context: &Context,
+    lease: &BatchLease,
+    renewed: watch::Sender<LeaseStatus>,
+    finishing: &AtomicBool,
+) {
+    lose_lease(context, lease, renewed).await;
+    while finishing.load(Ordering::Acquire) {
+        tokio::time::sleep(context.settings.renew_interval).await;
+    }
+}
+
 /// Renew `lease` until ownership is lost, publishing every renewal.
-async fn keep_lease(context: &Context, lease: &BatchLease, renewed: watch::Sender<LeaseStatus>) {
+async fn lose_lease(context: &Context, lease: &BatchLease, renewed: watch::Sender<LeaseStatus>) {
     let mut last_renewal = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(context.settings.renew_interval).await;
@@ -202,21 +308,29 @@ async fn keep_lease(context: &Context, lease: &BatchLease, renewed: watch::Sende
 }
 
 impl BatchRun {
-    /// Run steps until the batch is terminal or cannot continue.
+    /// Run steps until the batch is terminal or cannot continue. Transient
+    /// failures are retried with backoff for up to the retry budget; a
+    /// permanent failure, or the budget running out, fails the batch.
     async fn drive(&mut self) -> Ended {
+        let settings = self.context.settings.clone();
+        let mut retry = Retry::default();
         loop {
-            let step = match self.info.status {
-                BatchStatus::Validating => self.validate().await,
-                BatchStatus::InProgress => self.progress().await,
-                BatchStatus::Finalizing => self.finalize().await,
-                BatchStatus::Cancelling => self.cancel().await,
-                BatchStatus::Completed
-                | BatchStatus::Failed
-                | BatchStatus::Expired
-                | BatchStatus::Cancelled => return Ended::Terminal,
+            let step = match (self.info.status, self.aborting.is_some()) {
+                (
+                    BatchStatus::Completed
+                    | BatchStatus::Failed
+                    | BatchStatus::Expired
+                    | BatchStatus::Cancelled,
+                    _,
+                ) => return Ended::Terminal,
+                (_, true) => self.abort().await,
+                (BatchStatus::Validating, false) => self.validate().await,
+                (BatchStatus::InProgress, false) => self.progress().await,
+                (BatchStatus::Finalizing, false) => self.finalize().await,
+                (BatchStatus::Cancelling, false) => self.cancel().await,
             };
             match step {
-                Ok(()) => {}
+                Ok(()) => retry.succeeded(),
                 Err(StepError::Ownership(OwnershipError::StatusChanged { status })) => {
                     tracing::info!(status = %status, "batch status changed");
                     self.info.status = status;
@@ -226,11 +340,89 @@ impl BatchRun {
                     tracing::error!(error = %error, "batch cannot be processed");
                     return Ended::Abandoned;
                 }
+                Err(error) if self.aborting.is_some() => {
+                    let pause = retry
+                        .failed(
+                            settings.retry_backoff,
+                            settings.max_retry_backoff,
+                            Duration::MAX,
+                        )
+                        .unwrap_or(settings.max_retry_backoff);
+                    tracing::warn!(error = %chain(&error), "failing the batch failed, retrying");
+                    tokio::time::sleep(pause).await;
+                }
                 Err(error) => {
-                    tracing::warn!(error = %chain(&error), "batch step failed, retrying");
-                    tokio::time::sleep(self.context.settings.retry_backoff).await;
+                    let pause = if error.permanent() {
+                        None
+                    } else {
+                        retry.failed(
+                            settings.retry_backoff,
+                            settings.max_retry_backoff,
+                            settings.step_retry_budget,
+                        )
+                    };
+                    match pause {
+                        Some(pause) => {
+                            tracing::warn!(error = %chain(&error), backoff_ms = pause.as_millis(), "batch step failed, retrying");
+                            tokio::time::sleep(pause).await;
+                        }
+                        None => {
+                            tracing::error!(error = %chain(&error), permanent = error.permanent(), "batch step failed for good, failing the batch");
+                            retry.succeeded();
+                            self.aborting = Some(vec![BatchErrorEntry {
+                                code: codes::PROCESSING_FAILED.to_owned(),
+                                message: codes::PROCESSING_FAILED_MESSAGE.to_owned(),
+                                param: None,
+                                line: None,
+                            }]);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /// Fail the batch after processing failed for good: stop its lines,
+    /// write the files when they can be written, and move it to `failed`.
+    async fn abort(&mut self) -> Result<(), StepError> {
+        let errors = self.aborting.clone().unwrap_or_default();
+        let from = self.info.status;
+        match from {
+            BatchStatus::Validating => self.transition(Transition::Fail { errors }).await,
+            BatchStatus::InProgress => {
+                self.stop_unfinished(BATCH_FAILED, codes::BATCH_FAILED_MESSAGE)
+                    .await?;
+                self.transition(Transition::Finalize).await
+            }
+            BatchStatus::Finalizing | BatchStatus::Cancelling => {
+                let started = self.info.timestamps.in_progress_at.is_some();
+                if started && from == BatchStatus::Cancelling {
+                    self.stop_unfinished(BATCH_FAILED, codes::BATCH_FAILED_MESSAGE)
+                        .await?;
+                }
+                let results = if started {
+                    match finalize::write(self).await {
+                        Ok((results, _)) => Some(results),
+                        Err(error @ StepError::Ownership(_)) => return Err(error),
+                        Err(error) => {
+                            tracing::warn!(error = %chain(&error), "output files could not be written");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.transition(Transition::Abort {
+                    from,
+                    errors,
+                    results,
+                })
+                .await
+            }
+            BatchStatus::Completed
+            | BatchStatus::Failed
+            | BatchStatus::Expired
+            | BatchStatus::Cancelled => Ok(()),
         }
     }
 
@@ -255,44 +447,56 @@ impl BatchRun {
         self.cancel_requested() || self.expired()
     }
 
-    /// The pass-through headers, opening them on first use.
-    pub(crate) fn headers(&mut self) -> Option<&PassThroughHeaders> {
+    /// The allowed pass-through headers, opening them on first use; `None`
+    /// when they cannot be opened.
+    ///
+    /// A transient crypto backend failure is returned for the step to be
+    /// retried, and the headers stay sealed until then.
+    pub(crate) fn headers(&mut self) -> Result<Option<&PassThroughHeaders>, StepError> {
         if let Headers::Sealed(sealed) = &self.headers {
-            let aad = sealing_aad(self.owner.tenant_id(), &self.lease.batch);
-            self.headers = match sealed
-                .as_ref()
-                .map(|sealed| self.context.sealer.open(&aad, sealed))
-            {
-                Some(Ok(plain)) => match PassThroughHeaders::decode(&plain) {
-                    Ok(headers) => Headers::Open(headers),
-                    Err(error) => {
-                        tracing::error!(error = %error, "pass-through headers are malformed");
-                        Headers::Unavailable
-                    }
-                },
-                Some(Err(error)) => {
-                    tracing::error!(error = %error, "pass-through headers could not be opened");
-                    Headers::Unavailable
-                }
+            let context = &self.context;
+            self.headers = match sealed {
+                Some(sealed) => opened(
+                    PassThroughHeaders::open(
+                        context.sealer.as_ref(),
+                        self.owner.tenant_id(),
+                        &self.lease.batch,
+                        sealed,
+                    ),
+                    &context.pass_through_headers,
+                    &context.metrics,
+                )?,
                 None => {
                     tracing::error!("pass-through headers are missing");
                     Headers::Unavailable
                 }
             };
         }
-        match &self.headers {
+        Ok(match &self.headers {
             Headers::Open(headers) => Some(headers),
             Headers::Sealed(_) | Headers::Unavailable => None,
-        }
+        })
     }
 
     /// Apply `transition`, recording the batch it leaves.
     async fn transition(&mut self, transition: Transition) -> Result<(), StepError> {
-        self.info = self
+        let terminal = matches!(
+            transition.to(),
+            BatchStatus::Completed
+                | BatchStatus::Failed
+                | BatchStatus::Expired
+                | BatchStatus::Cancelled
+        );
+        self.finishing.store(terminal, Ordering::Release);
+        let written = self
             .context
             .ownership
             .transition(&self.lease, &transition)
-            .await?;
+            .await;
+        if written.is_err() {
+            self.finishing.store(false, Ordering::Release);
+        }
+        self.info = written?;
         let counter = match self.info.status {
             BatchStatus::Completed => Some(Counter::BatchesCompleted),
             BatchStatus::Failed => Some(Counter::BatchesFailed),
@@ -320,7 +524,7 @@ impl BatchRun {
         if self.expired() {
             return self.transition(Transition::ExpireUnstarted).await;
         }
-        if self.headers().is_none() {
+        if self.headers()?.is_none() {
             let errors = vec![BatchErrorEntry {
                 code: codes::HEADERS_UNAVAILABLE.to_owned(),
                 message: codes::HEADERS_UNAVAILABLE_MESSAGE.to_owned(),
@@ -350,9 +554,13 @@ impl BatchRun {
             return self.transition(Transition::Finalize).await;
         }
         let mut progress = ledger.progress(self.id()).await?;
-        if progress.undispatched() > 0 {
+        if progress.undispatched() > 0 && progress.status == Some(BatchStatus::InProgress) {
             dispatch::pass(self).await?;
             progress = ledger.progress(self.id()).await?;
+        }
+        if progress.status == Some(BatchStatus::Cancelling) {
+            self.info.status = BatchStatus::Cancelling;
+            return Ok(());
         }
         if progress.unfinished() == 0 {
             return self.transition(Transition::Finalize).await;
@@ -394,36 +602,33 @@ impl BatchRun {
         self.transition(Transition::Cancel { results }).await
     }
 
-    /// Finish every unfinished line with `code`, then cancel the submitted
-    /// ones at the transport, so their late results find the lines done.
-    async fn stop_unfinished(&self, code: &str, message: &str) -> Result<(), StepError> {
-        let ledger = &self.context.ledger;
-        let mut submitted = Vec::new();
+    /// Finish every unfinished line with `code`, then cancel at the
+    /// transport every stopped line that holds a token, so their late
+    /// results find the lines done. The cancellations are derived from the
+    /// ledger after the lines are marked, so a step repeated after a crash
+    /// between the two repeats them.
+    async fn stop_unfinished(&mut self, code: &str, message: &str) -> Result<(), StepError> {
+        let ledger = Arc::clone(&self.context.ledger);
+        let failed = ledger.fail_unfinished(self.id(), code, message).await?;
+        self.dispatch = DispatchState::default();
+        let mut cancelled = 0_usize;
         let mut after = None;
         loop {
             let page = ledger
-                .submitted(self.id(), after, self.context.settings.chunk_size)
+                .stopped(self.id(), after, self.context.settings.chunk_size)
                 .await?;
             let Some((last, _)) = page.last() else {
                 break;
             };
             after = Some(*last);
-            submitted.extend(
-                page.iter()
-                    .filter_map(|(_, id)| RequestId::new(id.as_str()).ok()),
-            );
+            let ids: Vec<RequestId> = page
+                .iter()
+                .filter_map(|(_, id)| RequestId::new(id.as_str()).ok())
+                .collect();
+            self.context.transports.results().cancel(&ids).await?;
+            cancelled = cancelled.saturating_add(ids.len());
         }
-        let failed = ledger.fail_unfinished(self.id(), code, message).await?;
-        tracing::info!(
-            failed,
-            submitted = submitted.len(),
-            code,
-            "unfinished lines stopped"
-        );
-        let chunk = usize::try_from(self.context.settings.chunk_size).unwrap_or(usize::MAX);
-        for ids in submitted.chunks(chunk.max(1)) {
-            self.context.transports.results().cancel(ids).await?;
-        }
+        tracing::info!(failed, cancelled, code, "unfinished lines stopped");
         Ok(())
     }
 
@@ -467,9 +672,239 @@ impl BatchRun {
     }
 }
 
+/// The headers of an opening `result`: those on `allowlist`, counting and
+/// logging by name the ones dropped. A transient failure is an error to
+/// retry; any other failure leaves the headers unavailable.
+fn opened(
+    result: Result<PassThroughHeaders, OpenHeadersError>,
+    allowlist: &HeaderAllowlist,
+    metrics: &WorkerMetrics,
+) -> Result<Headers, StepError> {
+    match result {
+        Ok(mut headers) => {
+            let dropped = allowlist.retain_allowed(&mut headers);
+            if !dropped.is_empty() {
+                metrics.add(
+                    Counter::PassThroughHeadersDropped,
+                    u64::try_from(dropped.len()).unwrap_or(u64::MAX),
+                );
+                tracing::warn!(
+                    dropped = ?dropped,
+                    "dropped opened pass-through headers that are not allowed"
+                );
+            }
+            Ok(Headers::Open(headers))
+        }
+        Err(OpenHeadersError::Sealing(error)) if error.is_transient() => {
+            Err(StepError::Sealing(error))
+        }
+        Err(error) => {
+            tracing::error!(error = %chain(&error), "pass-through headers could not be opened");
+            Ok(Headers::Unavailable)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::batch::{StepError, chain};
+    use std::{
+        io,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
+    use batch_gateway_core::{
+        batches::{
+            headers::{HeaderAllowlist, InvalidHeader, OpenHeadersError, PassThroughHeaders},
+            model::BatchId,
+        },
+        sealing::{SealError, Sealer, SealingSettings},
+    };
+    use openssl::{
+        ec::{EcGroup, EcKey},
+        nid::Nid,
+        pkey::PKey,
+    };
+
+    use crate::{
+        batch::{Headers, StepError, chain, opened},
+        metrics::WorkerMetrics,
+    };
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Logs {
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logs = Self::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (logs, tracing::subscriber::set_default(subscriber))
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct KeyFiles(Vec<PathBuf>);
+
+    impl Drop for KeyFiles {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn kem_sealer(id: &str, key_field: &str, path: &PathBuf) -> Arc<dyn Sealer> {
+        let settings: SealingSettings = serde_json::from_value(serde_json::json!({
+            "scheme": "kem",
+            "kem": {"active_key": id, "keys": [{"id": id, "algorithm": "ecdh-p384", key_field: path}]},
+        }))
+        .unwrap();
+        settings.build().unwrap()
+    }
+
+    /// An API sealer holding only the public key and a worker sealer
+    /// holding the private key.
+    fn kem_pair() -> (Arc<dyn Sealer>, Arc<dyn Sealer>, KeyFiles) {
+        let key = PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut name = [0u8; 8];
+        openssl::rand::rand_bytes(&mut name).unwrap();
+        let stem = std::env::temp_dir().join(format!(
+            "worker-kem-{}",
+            name.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let public = stem.with_extension("pub.pem");
+        let private = stem.with_extension("key.pem");
+        std::fs::write(&public, key.public_key_to_pem().unwrap()).unwrap();
+        std::fs::write(&private, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let files = KeyFiles(vec![public.clone(), private.clone()]);
+        (
+            kem_sealer("w1", "public_key_file", &public),
+            kem_sealer("w1", "private_key_file", &private),
+            files,
+        )
+    }
+
+    #[test]
+    fn forged_kem_envelopes_forward_only_allowed_headers() {
+        let (public_only, worker, _files) = kem_pair();
+        let batch: BatchId = "batch_0123456789abcdef0123456789abcdef".parse().unwrap();
+        let mut forged = PassThroughHeaders::default();
+        for (name, value) in [
+            ("Authorization", "Bearer kept-VALUE"),
+            ("X-Forged", "forged-VALUE"),
+            ("Host", "attacker-VALUE"),
+            ("Transfer-Encoding", "chunked-VALUE"),
+            ("Proxy-Authorization", "proxy-VALUE"),
+            ("Content-Length", "0"),
+        ] {
+            forged.insert(name, value).unwrap();
+        }
+        let sealed = forged.seal(public_only.as_ref(), "t1", &batch).unwrap();
+        let allowlist =
+            HeaderAllowlist::new(["Authorization", "Host", "Proxy-Authorization"]).unwrap();
+        let metrics = WorkerMetrics::default();
+
+        let (logs, _guard) = Logs::capture();
+        let headers = opened(
+            PassThroughHeaders::open(worker.as_ref(), "t1", &batch, &sealed),
+            &allowlist,
+            &metrics,
+        )
+        .unwrap();
+        let Headers::Open(headers) = headers else {
+            panic!("{headers:?}");
+        };
+        let forwarded: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name, value.expose()))
+            .collect();
+        assert_eq!(forwarded, [("authorization", "Bearer kept-VALUE")]);
+        assert_eq!(metrics.snapshot().pass_through_headers_dropped, 5);
+        let text = logs.text();
+        let warning = text
+            .lines()
+            .find(|line| line.contains("not allowed"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(warning.contains("WARN"), "{warning}");
+        for name in [
+            "content-length",
+            "host",
+            "proxy-authorization",
+            "transfer-encoding",
+            "x-forged",
+        ] {
+            assert!(warning.contains(name), "{name}: {warning}");
+        }
+        assert!(!text.contains("VALUE"), "{text}");
+
+        let (logs, _guard) = Logs::capture();
+        let mut clean = PassThroughHeaders::default();
+        clean.insert("authorization", "Bearer x").unwrap();
+        let sealed = clean.seal(public_only.as_ref(), "t1", &batch).unwrap();
+        let headers = opened(
+            PassThroughHeaders::open(worker.as_ref(), "t1", &batch, &sealed),
+            &allowlist,
+            &metrics,
+        )
+        .unwrap();
+        assert!(matches!(headers, Headers::Open(open) if open == clean));
+        assert_eq!(metrics.snapshot().pass_through_headers_dropped, 5);
+        assert!(logs.text().is_empty(), "{}", logs.text());
+    }
+
+    #[test]
+    fn backend_failures_retry_and_other_failures_fail_closed() {
+        let metrics = WorkerMetrics::default();
+        let allowlist = HeaderAllowlist::default();
+        let transient = opened(
+            Err(OpenHeadersError::Sealing(SealError::Backend(
+                openssl::error::ErrorStack::get(),
+            ))),
+            &allowlist,
+            &metrics,
+        );
+        assert!(
+            matches!(transient, Err(StepError::Sealing(SealError::Backend(_)))),
+            "{transient:?}"
+        );
+        for error in [
+            OpenHeadersError::Sealing(SealError::UnknownKeyId {
+                key_id: "k-next".to_owned(),
+            }),
+            OpenHeadersError::Sealing(SealError::AuthenticationFailed),
+            OpenHeadersError::Sealing(SealError::PlaintextNotPermitted),
+            OpenHeadersError::Decoding(InvalidHeader::Encoding),
+        ] {
+            let outcome = opened(Err(error), &allowlist, &metrics);
+            assert!(matches!(outcome, Ok(Headers::Unavailable)), "{outcome:?}");
+        }
+        assert_eq!(metrics.snapshot().pass_through_headers_dropped, 0);
+    }
 
     #[test]
     fn chains_include_every_source() {

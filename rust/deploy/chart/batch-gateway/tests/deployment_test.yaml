@@ -1,0 +1,725 @@
+suite: deployments
+templates:
+  - templates/deployment.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: renders one Deployment per enabled entry in name order
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-api
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-gc
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-worker
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: ns
+
+  - it: sets independent replica counts, including zero
+    set:
+      deployments.api.replicas: 4
+      deployments.worker.replicas: 0
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 4
+        documentIndex: 0
+      - equal:
+          path: spec.replicas
+          value: 1
+        documentIndex: 1
+      - equal:
+          path: spec.replicas
+          value: 0
+        documentIndex: 2
+
+  - it: selects pods by component
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: batch-gateway
+            app.kubernetes.io/instance: rel
+            app.kubernetes.io/component: worker
+        documentIndex: 2
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: worker
+        documentIndex: 2
+
+  - it: collapses every role into one Deployment
+    set:
+      deployments.api.enabled: false
+      deployments.worker.enabled: false
+      deployments.gc.enabled: false
+      deployments.combined.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-combined
+      - equal:
+          path: spec.template.metadata.labels["batch-gateway.llm-d.ai/api"]
+          value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: api
+            containerPort: 8000
+            protocol: TCP
+
+  - it: accepts a null entry as removed
+    set:
+      deployments.gc: null
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: rejects a role in two enabled Deployments
+    set:
+      deployments.combined.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "role api is in both deployments.api and deployments.combined"
+
+  - it: rejects values with no enabled Deployment
+    set:
+      deployments.api.enabled: false
+      deployments.worker.enabled: false
+      deployments.gc.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "no entry of deployments is enabled"
+
+  - it: rejects an enabled entry without roles
+    set:
+      deployments.extra:
+        enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "deployments.extra.roles must list at least one of api, worker, gc"
+
+  - it: rejects an unknown role
+    set:
+      deployments.extra:
+        enabled: true
+        roles: [scheduler]
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects roles inside config
+    set:
+      config.roles: [api]
+    asserts:
+      - failedTemplate:
+          errorPattern: "config.roles is set from deployments.<name>.roles"
+
+  - it: exposes the api port only on Deployments running the api role
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: api
+              containerPort: 8000
+              protocol: TCP
+            - name: observability
+              containerPort: 9090
+              protocol: TCP
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: observability
+              containerPort: 9090
+              protocol: TCP
+        documentIndex: 2
+      - notExists:
+          path: spec.template.metadata.labels["batch-gateway.llm-d.ai/api"]
+        documentIndex: 2
+
+  - it: derives container ports from the configured listen addresses
+    set:
+      config.api.listen: "[::]:18000"
+      config.observability.listen: 127.0.0.1:19090
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: api
+              containerPort: 18000
+              protocol: TCP
+            - name: observability
+              containerPort: 19090
+              protocol: TCP
+        documentIndex: 0
+
+  - it: falls back to the binary's default listen ports
+    set:
+      config.api: null
+      config.observability: null
+      config.sealing: null
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].ports[1].containerPort
+          value: 9090
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8000
+        documentIndex: 0
+
+  - it: rejects a listen address with port 0
+    set:
+      config.observability.listen: 0.0.0.0:0
+    asserts:
+      - failedTemplate:
+          errorPattern: "config.observability.listen must be host:port with a fixed port"
+
+  - it: rejects a listen address without a port
+    set:
+      config.api.listen: localhost
+    asserts:
+      - failedTemplate:
+          errorPattern: "config.api.listen must be host:port with a fixed port"
+
+  - it: probes health and readiness on the observability port
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet
+          value: {path: /health, port: observability}
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value: {path: /health, port: observability}
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value: {path: /ready, port: observability}
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.periodSeconds
+          value: 5
+
+  - it: applies probe timing from values
+    set:
+      probes.readiness.periodSeconds: 7
+      probes.liveness.failureThreshold: 9
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.periodSeconds
+          value: 7
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.failureThreshold
+          value: 9
+
+  - it: sleeps before SIGTERM only on api Deployments
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.sleep.seconds
+          value: 5
+        documentIndex: 0
+      - notExists:
+          path: spec.template.spec.containers[0].lifecycle
+        documentIndex: 1
+      - notExists:
+          path: spec.template.spec.containers[0].lifecycle
+        documentIndex: 2
+
+  - it: drops the preStop hook when its sleep is zero
+    set:
+      preStopSleepSeconds: 0
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].lifecycle
+        documentIndex: 0
+
+  - it: takes a per-Deployment preStop sleep
+    set:
+      deployments.api.preStopSleepSeconds: 12
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].lifecycle.preStop.sleep.seconds
+          value: 12
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 57
+        documentIndex: 0
+
+  - it: derives the grace period from the shutdown timeout and preStop sleep
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 50
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 45
+        documentIndex: 2
+
+  - it: follows config.api.shutdown_timeout
+    set:
+      config.api.shutdown_timeout: 120
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 140
+        documentIndex: 0
+
+  - it: uses the binary's shutdown timeout default when config omits it
+    set:
+      config.api: null
+      config.observability: null
+      config.sealing: null
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 45
+        documentIndex: 1
+
+  - it: takes a global grace period
+    set:
+      terminationGracePeriodSeconds: 300
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 300
+
+  - it: prefers a per-Deployment grace period
+    set:
+      terminationGracePeriodSeconds: 300
+      deployments.worker.terminationGracePeriodSeconds: 600
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 600
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 300
+        documentIndex: 1
+
+  - it: uses the appVersion tag by default
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: quay.io/wseaton/batch-gateway-rs:0.1.0
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: uses an explicit tag
+    set:
+      image.tag: dev-1
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: quay.io/wseaton/batch-gateway-rs:dev-1
+
+  - it: pins the image by digest over the tag
+    set:
+      image.tag: dev-1
+      image.digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: quay.io/wseaton/batch-gateway-rs@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  - it: rejects a malformed digest
+    set:
+      image.digest: latest
+    asserts:
+      - failedTemplate: {}
+
+  - it: passes the config file path
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [--config, /etc/batch-gateway/config/config.yaml]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            configMap:
+              name: rel-batch-gateway-worker
+        documentIndex: 2
+
+  - it: sets image pull secrets
+    set:
+      imagePullSecrets:
+        - name: quay-pull
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: quay-pull
+
+  - it: omits image pull secrets by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
+  - it: runs as a non-root user with a read-only root filesystem
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: tmp
+            mountPath: /tmp
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tmp
+            emptyDir:
+              sizeLimit: 64Mi
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: rel-batch-gateway
+
+  - it: uses the default service account when none is created
+    set:
+      serviceAccount.create: false
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: default
+
+  - it: sets per-Deployment resources
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+          value: 500m
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 256Mi
+        documentIndex: 1
+
+  - it: delivers secretFiles as VARIABLE_FILE from a projected volume
+    set:
+      secretFiles:
+        BATCH_GATEWAY_POSTGRES_URL: {secretName: pg, key: url}
+        BATCH_GATEWAY_S3_SECRET_ACCESS_KEY: {secretName: s3, key: secret}
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: /etc/batch-gateway/secrets/BATCH_GATEWAY_POSTGRES_URL
+            - name: BATCH_GATEWAY_S3_SECRET_ACCESS_KEY_FILE
+              value: /etc/batch-gateway/secrets/BATCH_GATEWAY_S3_SECRET_ACCESS_KEY
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: secret-files
+            mountPath: /etc/batch-gateway/secrets
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: secret-files
+            projected:
+              defaultMode: 0440
+              sources:
+                - secret:
+                    name: pg
+                    items:
+                      - key: url
+                        path: BATCH_GATEWAY_POSTGRES_URL
+                - secret:
+                    name: s3
+                    items:
+                      - key: secret
+                        path: BATCH_GATEWAY_S3_SECRET_ACCESS_KEY
+
+  - it: delivers devSecrets from the chart-created Secret
+    set:
+      secretMountPath: /run/secrets/gateway
+      devSecrets:
+        BATCH_GATEWAY_POSTGRES_URL: postgres://u:p@h/db
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: /run/secrets/gateway/BATCH_GATEWAY_POSTGRES_URL
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: secret-files
+            projected:
+              defaultMode: 0440
+              sources:
+                - secret:
+                    name: rel-batch-gateway-dev
+                    items:
+                      - key: BATCH_GATEWAY_POSTGRES_URL
+                        path: BATCH_GATEWAY_POSTGRES_URL
+
+  - it: has no env or secret volume without secrets or extra env
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: secret-files
+          any: true
+
+  - it: rejects a variable in both secretFiles and devSecrets
+    set:
+      secretFiles:
+        BATCH_GATEWAY_POSTGRES_URL: {secretName: pg, key: url}
+      devSecrets:
+        BATCH_GATEWAY_POSTGRES_URL: postgres://u:p@h/db
+    asserts:
+      - failedTemplate:
+          errorPattern: "BATCH_GATEWAY_POSTGRES_URL is in both secretFiles and devSecrets"
+
+  - it: rejects a secretFiles entry that is not a variable name
+    set:
+      secretFiles:
+        postgres-url: {secretName: pg, key: url}
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects a secretFiles entry without a key
+    set:
+      secretFiles:
+        BATCH_GATEWAY_POSTGRES_URL: {secretName: pg}
+    asserts:
+      - failedTemplate: {}
+
+  - it: mounts an existing sealing secret group-readable only
+    set:
+      sealing.secretName: sealing-keys
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sealing
+            secret:
+              secretName: sealing-keys
+              defaultMode: 0440
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sealing
+            mountPath: /etc/batch-gateway/sealing
+            readOnly: true
+
+  - it: mounts the chart-created sealing secret for devKeys
+    set:
+      sealing.mountPath: /keys
+      sealing.devKeys:
+        k1.key: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sealing
+            secret:
+              secretName: rel-batch-gateway-sealing
+              defaultMode: 0440
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sealing
+            mountPath: /keys
+            readOnly: true
+
+  - it: rejects both sealing sources
+    set:
+      sealing.secretName: sealing-keys
+      sealing.devKeys:
+        k1.key: "00"
+    asserts:
+      - failedTemplate:
+          errorPattern: "set one of sealing.secretName and sealing.devKeys"
+
+  - it: has no sealing volume without a sealing source
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: sealing
+          any: true
+
+  - it: appends global then per-Deployment extra env after secret files
+    set:
+      secretFiles:
+        BATCH_GATEWAY_POSTGRES_URL: {secretName: pg, key: url}
+      extraEnv:
+        - name: RUST_LOG
+          value: info
+      deployments.worker.extraEnv:
+        - name: RUST_LOG
+          value: debug
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: /etc/batch-gateway/secrets/BATCH_GATEWAY_POSTGRES_URL
+            - name: RUST_LOG
+              value: info
+            - name: RUST_LOG
+              value: debug
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: /etc/batch-gateway/secrets/BATCH_GATEWAY_POSTGRES_URL
+            - name: RUST_LOG
+              value: info
+        documentIndex: 0
+
+  - it: adds extra volumes and mounts
+    set:
+      extraVolumes:
+        - name: files
+          persistentVolumeClaim:
+            claimName: files
+      extraVolumeMounts:
+        - name: files
+          mountPath: /var/lib/batch-gateway/files
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: files
+            persistentVolumeClaim:
+              claimName: files
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: files
+            mountPath: /var/lib/batch-gateway/files
+
+  - it: applies global scheduling and per-Deployment overrides
+    set:
+      nodeSelector:
+        node.coreweave.cloud/class: cpu
+      tolerations:
+        - key: is_gpu
+          operator: Exists
+      affinity:
+        podAntiAffinity: {}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+      deployments.worker.nodeSelector:
+        pool: workers
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            node.coreweave.cloud/class: cpu
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            pool: workers
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - key: is_gpu
+              operator: Exists
+      - equal:
+          path: spec.template.spec.affinity
+          value:
+            podAntiAffinity: {}
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: kubernetes.io/hostname
+
+  - it: omits scheduling fields by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.nodeSelector
+      - notExists:
+          path: spec.template.spec.tolerations
+      - notExists:
+          path: spec.template.spec.affinity
+      - notExists:
+          path: spec.template.spec.topologySpreadConstraints
+
+  - it: merges pod annotations and labels with per-Deployment annotations winning
+    set:
+      podAnnotations:
+        team: batch
+        tier: shared
+      podLabels:
+        env: e2e
+      deployments.api.podAnnotations:
+        tier: edge
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations.team
+          value: batch
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.annotations.tier
+          value: edge
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.annotations.tier
+          value: shared
+        documentIndex: 1
+      - equal:
+          path: spec.template.metadata.labels.env
+          value: e2e
+
+  - it: rolls pods when the config changes
+    set:
+      config.gc.interval: 10
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 5fdebb9f869a24326667ca7256a7b9834ffbcd8f635aa7ef78dc9b5ce2f917e1
+        documentIndex: 1
+
+  - it: keeps the config checksum stable for identical config
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 5fdebb9f869a24326667ca7256a7b9834ffbcd8f635aa7ef78dc9b5ce2f917e1
+        documentIndex: 1
+
+  - it: rolls pods when secret references change
+    set:
+      sealing.secretName: rotated
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/secrets"]
+          value: fd6c79d46ad9828fbaeaf54f90facf96e6c7f0eadeacd4a7d2f8b637d5029af2

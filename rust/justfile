@@ -49,3 +49,49 @@ difftest-sdk *args:
 # Follow the logs of one difftest compose service.
 diff-logs service:
     difftest/stack.sh logs {{service}}
+
+# Lint, render and unit-test the Helm chart, shellcheck the e2e scripts and type-check the acceptance test.
+deploy-check:
+    helm lint deploy/chart/batch-gateway
+    helm lint deploy/chart/batch-gateway -f deploy/e2e/gateway/values-common.yaml -f deploy/e2e/gateway/values-redis.yaml
+    helm lint deploy/chart/batch-gateway -f deploy/e2e/gateway/values-common.yaml -f deploy/e2e/gateway/values-sql.yaml
+    helm unittest deploy/chart/batch-gateway
+    shellcheck deploy/e2e/run.sh deploy/e2e/secrets.sh
+    cd deploy/e2e/acceptance && uv run mypy
+
+# Client-side dry run of every e2e manifest and the rendered chart for one transport (redis or sql) against a kube context; changes nothing.
+deploy-dry-run context namespace transport:
+    kubectl --context {{context}} --namespace {{namespace}} apply --dry-run=client -f deploy/e2e/manifests
+    helm template batch-gateway deploy/chart/batch-gateway --namespace {{namespace}} -f deploy/e2e/gateway/values-common.yaml -f deploy/e2e/gateway/values-{{transport}}.yaml | kubectl --context {{context}} --namespace {{namespace}} apply --dry-run=client -f -
+
+# Build and push the gateway image on a cluster with buildit; the last stdout line is the digest-pinned ref.
+e2e-build context build_namespace tag:
+    deploy/e2e/run.sh build --context {{context}} --build-namespace {{build_namespace}} --tag {{tag}}
+
+# Deploy the e2e stack with the redis or sql transport and a gateway image ref; args go to run.sh (for example --pull-secret-from weaton-dev/quay-wseaton-pull).
+e2e-deploy context namespace transport image *args:
+    deploy/e2e/run.sh deploy --context {{context}} --namespace {{namespace}} --transport {{transport}} --image {{image}} {{args}}
+
+# Show the e2e workloads and the gateway release.
+e2e-status context namespace:
+    deploy/e2e/run.sh status --context {{context}} --namespace {{namespace}}
+
+# Port-forward the gateway API, run the acceptance test and the difftest SDK suite; args go to run.sh (--lines, --report, --skip-sdk).
+e2e-test context namespace *args:
+    deploy/e2e/run.sh test --context {{context}} --namespace {{namespace}} {{args}}
+
+# Delete vLLM first to release the GPU, then every other e2e resource; the namespace stays.
+e2e-teardown context namespace:
+    deploy/e2e/run.sh teardown --context {{context}} --namespace {{namespace}}
+
+# Delete an e2e namespace created by e2e-deploy.
+e2e-delete-namespace context namespace:
+    deploy/e2e/run.sh delete-namespace --context {{context}} --namespace {{namespace}}
+
+# Build praxis-ai with praxis-batch-filters in target/praxis-ai and run the embedded e2e test; PRAXIS_AI_SRC copies a local checkout instead of cloning.
+praxis-e2e:
+    crates/praxis-batch-filters/tests/praxis-ai.sh test
+
+# Serve the embedded filters from praxis-ai on 127.0.0.1:18280 over a Postgres container, for `just difftest --right http://127.0.0.1:18280`.
+praxis-serve:
+    crates/praxis-batch-filters/tests/praxis-ai.sh serve

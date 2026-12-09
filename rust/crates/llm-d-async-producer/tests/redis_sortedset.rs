@@ -478,6 +478,81 @@ async fn server_errors_reject_only_their_own_requests_at_absolute_indices() {
 }
 
 #[tokio::test]
+async fn a_read_only_server_is_unknown_and_a_same_token_retry_enqueues_once() {
+    let (_redis, port) = start_redis(&[]).await;
+    let producer = default_producer(port, 17).await;
+    let mut admin = common::redis_client(port).await;
+    let lines: Vec<Request> = (0..20)
+        .map(|i| request(&format!("line-{i:02}"), None))
+        .collect();
+
+    let _: () = redis::cmd("REPLICAOF")
+        .arg("127.0.0.1")
+        .arg(1)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let outcomes = producer.submit_many(&lines).await.unwrap();
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let SubmitOutcome::Unknown(error) = outcome else {
+            panic!("a read-only server refuses every request alike, request {index}: {outcome:?}");
+        };
+        assert!(
+            format!("{error:?}").to_uppercase().contains("READONLY"),
+            "{error:?}"
+        );
+    }
+    let guards: Vec<String> = admin.keys("request-enqueued:*").await.unwrap();
+    assert!(guards.is_empty(), "nothing was written: {guards:?}");
+
+    let _: () = redis::cmd("REPLICAOF")
+        .arg("NO")
+        .arg("ONE")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    submit(&producer, &lines).await;
+    let queued = queued_tokens(&mut admin).await;
+    assert_eq!(queued.len(), 20);
+    for line in &lines {
+        assert_eq!(queued[line.id.as_str()], [line.token.to_string()]);
+    }
+}
+
+#[tokio::test]
+async fn an_out_of_memory_server_is_unknown() {
+    let (_redis, port) = start_redis(&[]).await;
+    let producer = default_producer(port, 18).await;
+    let mut admin = common::redis_client(port).await;
+    let _: () = admin.set("ballast", "x".repeat(4 << 20)).await.unwrap();
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("maxmemory")
+        .arg("1mb")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let lines = [request("line-0", None)];
+    let outcomes = producer.submit_many(&lines).await.unwrap();
+    let [SubmitOutcome::Unknown(error)] = &outcomes[..] else {
+        panic!("{outcomes:?}");
+    };
+    assert!(
+        format!("{error:?}").to_uppercase().contains("OOM"),
+        "{error:?}"
+    );
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("maxmemory")
+        .arg("0")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    submit(&producer, &lines).await;
+    assert_eq!(queued_tokens(&mut admin).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_timed_out_submit_is_unknown_and_a_same_token_retry_enqueues_once() {
     let (_redis, port) = start_redis(&[]).await;
     let producer = producer(port, SequentialTokens::shared(8), |c| {

@@ -1,0 +1,91 @@
+# The Files and Batch APIs embedded in praxis-ai.
+#
+# The filters serve HTTP only. A `batch-gateway` process with the roles
+# `worker` and `gc` must run alongside, against the same Postgres database,
+# tables and byte store, to process batches and remove expired files.
+#
+# Usage:
+#   praxis-ai -c crates/praxis-batch-filters/examples/praxis.yaml
+#
+# Exercise:
+#   curl -H 'x-tenant-id: acme' http://127.0.0.1:8080/v1/files
+#   curl -H 'x-tenant-id: acme' http://127.0.0.1:8080/v1/batches
+#   curl http://127.0.0.1:8080/v1/models    # 404 from static_response
+
+admin:
+  metrics_address: "127.0.0.1:9901"
+
+# Request bodies are buffered whole before the filters run. The listener
+# ceiling and the buffer cap must cover files.max_file_bytes plus
+# files.max_form_overhead_bytes, or praxis rejects larger uploads with its
+# own 413. Downloads stream, but are cut at max_response_bytes.
+body_limits:
+  max_buffer_bytes: 209780736   # 200 MiB file + 64 KiB form overhead
+  max_request_bytes: 209780736
+  max_response_bytes: 209715200
+
+listeners:
+  - name: api
+    address: "127.0.0.1:8080"
+    filter_chains:
+      - api
+
+filter_chains:
+  - name: api
+    filters:
+      # Generates or accepts x-request-id; the filters echo it on their
+      # responses.
+      - filter: request_id
+
+      - filter: batch_gateway_files
+        # Keeps other routes out of the body buffering this filter asks for.
+        conditions:
+          - when:
+              path_prefix: "/v1/files"
+        api:
+          request_timeout: 60
+        tenancy:
+          header: x-tenant-id
+        postgres:
+          url: "postgres://batch:batch@127.0.0.1:5432/batch"
+          ssl_mode: disable
+        store:
+          filesystem:
+            root: /var/lib/batch-gateway/files
+        files:
+          max_file_bytes: 209715200
+          max_form_overhead_bytes: 65536
+          default_expires_after: 2592000
+        sealing:
+          enabled: false
+
+      # Same service sections as batch_gateway_files: the two filters then
+      # share one Postgres pool, byte store and set of services.
+      - filter: batch_gateway_batches
+        conditions:
+          - when:
+              path_prefix: "/v1/batches"
+        api:
+          request_timeout: 60
+          max_json_body_bytes: 1048576
+        tenancy:
+          header: x-tenant-id
+        postgres:
+          url: "postgres://batch:batch@127.0.0.1:5432/batch"
+          ssl_mode: disable
+        store:
+          filesystem:
+            root: /var/lib/batch-gateway/files
+        files:
+          max_file_bytes: 209715200
+          max_form_overhead_bytes: 65536
+          default_expires_after: 2592000
+        sealing:
+          enabled: false
+
+      - filter: static_response
+        status: 404
+        headers:
+          - name: Content-Type
+            value: application/json
+        body: '{"error": "not found"}'

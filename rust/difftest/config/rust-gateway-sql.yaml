@@ -1,0 +1,66 @@
+# The Rust batch-gateway in the difftest stack on the llm-d-async SQL
+# transport (`stack.sh up rust-sql`). Identical to rust-gateway.yaml except
+# for worker.transport.
+
+roles: [api, worker, gc]
+
+api:
+  listen: 0.0.0.0:8000
+  shutdown_delay: 0
+
+observability:
+  listen: 0.0.0.0:9090
+
+tenancy:
+  header: X-MaaS-Username
+  default_tenant: default
+
+postgres:
+  url: postgres://difftest@postgres:5432/rust_gateway
+  ssl_mode: disable
+
+store:
+  s3:
+    bucket: rust-gateway
+    endpoint: http://seaweedfs:8333
+    region: us-east-1
+    allow_http: true
+    access_key_id: difftest
+    secret_access_key: difftest
+
+files:
+  max_file_bytes: 1048576
+  default_expires_after: 86400
+
+gc:
+  interval: 10
+
+# The llm-d-async-sql worker of the `sql` profile serves the Postgres
+# transport and posts to the same vcr backend as the Redis worker.
+worker:
+  claim_interval_ms: 500
+  poll_interval_ms: 500
+  ingest:
+    max_lines: 100
+  output:
+    default_expires_after_seconds: 86400
+  routing:
+    models:
+      difftest-model:
+        queue: difftest:rust:requests
+  transport:
+    kind: sql
+    url: postgres://difftest@postgres:5432/llm_d_async?sslmode=disable
+    result_queue: difftest:rust:results
+    poll_interval_ms: 200
+    max_connections: 4
+
+logging:
+  format: text
+
+sealing:
+  symmetric:
+    active_key: difftest
+    keys:
+      - id: difftest
+        file: /etc/batch-gateway/sealing.key

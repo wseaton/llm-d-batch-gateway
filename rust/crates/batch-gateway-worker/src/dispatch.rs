@@ -1,15 +1,39 @@
 //! Dispatch: submit a batch's undispatched lines through llm-d-async in
 //! ordinal chunks.
 //!
-//! A line's token is persisted (`pending` to `assigned`) before its request
-//! is submitted, so a restart resubmits the same generation. A confirmed
-//! submission moves it to `enqueued`; an unknown outcome is retried with
-//! the same token; a rejection draws a new token until the attempts run
-//! out.
+//! A line's token is persisted (`pending` or `assigned` to `assigned`)
+//! before its request is submitted under it, so the ledger always knows
+//! every generation that may be queued. A token is submitted again only
+//! when this owner knows the last submission under it was not refused:
+//!
+//! ```text
+//! line as read        what this owner knows           before submitting
+//! pending             -                               assign a new token
+//! assigned, token T   T assigned by this owner, and   submit T again
+//!                     no submission under T refused
+//! assigned, token T   anything else: a refusal, a     replace T with a new token,
+//!                     restart, a previous owner       or fail the line with
+//!                                                     dispatch_failed once its
+//!                                                     attempts are used up
+//! ```
+//!
+//! A refused submission may leave the token's enqueue guard set without
+//! queueing the request, so a same-token retry would be reported enqueued
+//! while nothing is queued; an owner that took over cannot tell whether
+//! that happened, so it never reuses a token it did not submit itself. The
+//! only write after a submission moves confirmed lines to `enqueued`,
+//! conditional on their token, so a crash or shutdown at any point leaves
+//! lines `assigned` for the next pass to give new tokens. The cost is a
+//! possible duplicate inference of requests in flight at the crash, whose
+//! results are discarded as stale.
+//!
+//! A chunk with an unknown outcome ends the pass, and passes pause with
+//! exponential backoff while the transport keeps failing that way.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::SystemTime,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use batch_gateway_core::{
@@ -21,20 +45,78 @@ use llm_d_async_producer::{
     wire::{Request, RequestId, RequestToken, UnixSeconds},
 };
 use serde_json::value::RawValue;
+use tokio::time::Instant;
 
 use crate::{
     batch::{BatchRun, StepError, chain},
     codes,
-    input::{InputLines, LineContent, body},
+    input::{InputLine, InputLines, LineContent, body},
     metrics::Counter,
     routing::no_route_message,
 };
 
+/// What one owner remembers about a batch's dispatch between passes.
+#[derive(Debug, Default)]
+pub(crate) struct DispatchState {
+    /// Tokens this owner assigned and may submit again, by ordinal.
+    reusable: HashMap<u64, DispatchToken>,
+    /// Bodies of lines to submit again, by ordinal.
+    bodies: HashMap<u64, Box<RawValue>>,
+    /// Bytes held in `bodies`.
+    body_bytes: usize,
+    /// Pause after the latest pass that ended on an unknown outcome.
+    backoff: Duration,
+    /// No pass starts before this instant.
+    resume_at: Option<Instant>,
+}
+
+impl DispatchState {
+    /// Keep `body` for line `ordinal` if it fits in `capacity` bytes.
+    fn keep_body(&mut self, ordinal: u64, body: Box<RawValue>, capacity: usize) {
+        self.take_body(ordinal);
+        let len = body.get().len();
+        if self.body_bytes.saturating_add(len) <= capacity {
+            self.body_bytes = self.body_bytes.saturating_add(len);
+            self.bodies.insert(ordinal, body);
+        }
+    }
+
+    /// Take the kept body of line `ordinal`.
+    fn take_body(&mut self, ordinal: u64) -> Option<Box<RawValue>> {
+        let body = self.bodies.remove(&ordinal)?;
+        self.body_bytes = self.body_bytes.saturating_sub(body.get().len());
+        Some(body)
+    }
+
+    /// Forget line `ordinal`.
+    fn forget(&mut self, ordinal: u64) {
+        self.reusable.remove(&ordinal);
+        self.take_body(ordinal);
+    }
+
+    /// A pass ended on an unknown outcome: pause, doubling the pause each
+    /// time, from `first` up to `max`.
+    fn pause(&mut self, first: Duration, max: Duration) {
+        self.backoff = if self.backoff.is_zero() {
+            first
+        } else {
+            self.backoff.saturating_mul(2).min(max)
+        };
+        self.resume_at = Some(Instant::now() + self.backoff);
+    }
+
+    /// A pass went through.
+    fn resume(&mut self) {
+        self.backoff = Duration::ZERO;
+        self.resume_at = None;
+    }
+}
+
 /// A line ready to submit.
 struct Ready {
-    /// The ledger line.
-    line: DispatchLine,
-    /// Its current token.
+    /// Ledger ordinal.
+    ordinal: u64,
+    /// Its token.
     token: DispatchToken,
     /// Router queue.
     queue: usize,
@@ -53,12 +135,15 @@ impl Failures {
     }
 
     /// Record every failure.
-    async fn record(self, run: &BatchRun) -> Result<(), StepError> {
+    async fn record(self, run: &mut BatchRun) -> Result<(), StepError> {
         for ((code, message), ordinals) in self.0 {
             run.context
                 .ledger
                 .fail_lines(run.id(), &ordinals, code, &message)
                 .await?;
+            for ordinal in ordinals {
+                run.dispatch.forget(ordinal);
+            }
         }
         Ok(())
     }
@@ -66,8 +151,10 @@ impl Failures {
 
 /// Request bodies read from the input file in ordinal order.
 struct Bodies {
-    /// Request lines of the input file.
+    /// Request lines of the input file; `None` when the file is gone.
     lines: Option<InputLines>,
+    /// A line read past the one asked for.
+    ahead: Option<InputLine>,
 }
 
 impl Bodies {
@@ -77,11 +164,19 @@ impl Bodies {
         let Some(lines) = &mut self.lines else {
             return Ok(None);
         };
-        while let Some(line) = lines.next().await? {
+        loop {
+            let line = match self.ahead.take() {
+                Some(line) => line,
+                None => match lines.next().await? {
+                    Some(line) => line,
+                    None => return Ok(None),
+                },
+            };
             if line.ordinal < ordinal {
                 continue;
             }
             if line.ordinal > ordinal {
+                self.ahead = Some(line);
                 return Ok(None);
             }
             return Ok(match line.content {
@@ -89,13 +184,26 @@ impl Bodies {
                 LineContent::TooLarge => None,
             });
         }
-        Ok(None)
     }
 }
 
+/// How a chunk ended.
+enum Next {
+    /// Continue after this ordinal.
+    After(u64),
+    /// An outcome was unknown: pause before the next pass.
+    Pause,
+    /// Stop the pass.
+    Stop,
+}
+
 /// Submit every undispatched line once, in ordinal chunks. Returns early
-/// when the batch is cancelled or past its deadline.
+/// when the batch is cancelled or past its deadline, or after a chunk with
+/// an unknown outcome; does nothing while paused after one.
 pub(crate) async fn pass(run: &mut BatchRun) -> Result<(), StepError> {
+    if run.dispatch.resume_at.is_some_and(|at| Instant::now() < at) {
+        return Ok(());
+    }
     let mut bodies = None;
     let mut after = None;
     loop {
@@ -107,16 +215,19 @@ pub(crate) async fn pass(run: &mut BatchRun) -> Result<(), StepError> {
             .ledger
             .dispatchable(run.id(), after, run.context.settings.chunk_size)
             .await?;
-        let Some(last) = lines.last() else {
+        if lines.is_empty() {
+            run.dispatch.resume();
             return Ok(());
-        };
-        after = Some(last.ordinal);
-        let bodies = match &mut bodies {
-            Some(bodies) => bodies,
-            None => bodies.insert(open(run).await?),
-        };
-        if !chunk(run, bodies, lines).await? {
-            return Ok(());
+        }
+        match chunk(run, &mut bodies, lines).await? {
+            Next::After(last) => after = Some(last),
+            Next::Pause => {
+                let settings = &run.context.settings;
+                let (first, max) = (settings.retry_backoff, settings.max_retry_backoff);
+                run.dispatch.pause(first, max);
+                return Ok(());
+            }
+            Next::Stop => return Ok(()),
         }
     }
 }
@@ -134,21 +245,46 @@ async fn open(run: &BatchRun) -> Result<Bodies, StepError> {
                 download.content,
                 run.context.settings.ingest.max_line_bytes,
             )),
+            ahead: None,
         }),
-        Err(FileServiceError::NotFound) => Ok(Bodies { lines: None }),
+        Err(FileServiceError::NotFound) => Ok(Bodies {
+            lines: None,
+            ahead: None,
+        }),
         Err(error) => Err(error.into()),
     }
 }
 
-/// Submit one chunk. Returns whether the pass may continue.
+/// The body of line `ordinal`: kept from an earlier pass, or read from the
+/// input file, opening it on first use.
+async fn line_body(
+    run: &mut BatchRun,
+    bodies: &mut Option<Bodies>,
+    ordinal: u64,
+) -> Result<Option<Box<RawValue>>, StepError> {
+    if let Some(body) = run.dispatch.take_body(ordinal) {
+        return Ok(Some(body));
+    }
+    let reader = match bodies {
+        Some(reader) => reader,
+        None => bodies.insert(open(run).await?),
+    };
+    Ok(reader.body(ordinal).await?)
+}
+
+/// Submit one chunk of `lines`, up to the chunk byte budget.
 async fn chunk(
     run: &mut BatchRun,
-    bodies: &mut Bodies,
+    bodies: &mut Option<Bodies>,
     lines: Vec<DispatchLine>,
-) -> Result<bool, StepError> {
-    let context = std::sync::Arc::clone(&run.context);
+) -> Result<Next, StepError> {
+    let context = Arc::clone(&run.context);
+    let settings = &context.settings;
     let mut failures = Failures::default();
-    let Some(base_headers) = run.headers().map(|headers| {
+    let Some(mut last) = lines.last().map(|line| line.ordinal) else {
+        return Ok(Next::Stop);
+    };
+    let Some(base_headers) = run.headers()?.map(|headers| {
         headers
             .iter()
             .map(|(name, value)| (name.to_owned(), value.expose().to_owned()))
@@ -162,15 +298,20 @@ async fn chunk(
             );
         }
         failures.record(run).await?;
-        return Ok(true);
+        return Ok(Next::After(last));
     };
-    let now = SystemTime::now();
-    if UnixSeconds::from_system_time(now).0 >= run.info.timestamps.expires_at {
-        return Ok(false);
+    if run.expired() {
+        return Ok(Next::Stop);
     }
+    let created = UnixSeconds::from_system_time(SystemTime::now());
     let mut assignments = Vec::new();
     let mut ready = Vec::new();
+    let mut bytes = 0_usize;
     for line in lines {
+        if bytes >= settings.max_chunk_bytes {
+            break;
+        }
+        last = line.ordinal;
         let Some(route) = context.router.route(line.model.as_deref()) else {
             context.metrics.add(Counter::LinesFailedUnrouted, 1);
             failures.add(
@@ -180,7 +321,7 @@ async fn chunk(
             );
             continue;
         };
-        let Some(payload) = bodies.body(line.ordinal).await? else {
+        let Some(payload) = line_body(run, bodies, line.ordinal).await? else {
             failures.add(
                 codes::INPUT_FILE_UNAVAILABLE,
                 codes::INPUT_FILE_UNAVAILABLE_MESSAGE.to_owned(),
@@ -189,56 +330,68 @@ async fn chunk(
             continue;
         };
         let token = match &line.token {
-            Some(token) => token.clone(),
-            None => {
-                let token = DispatchToken::generate(context.random.as_ref())?;
+            Some(token) if run.dispatch.reusable.get(&line.ordinal) == Some(token) => token.clone(),
+            Some(_) if line.attempts >= settings.max_submit_attempts => {
+                failures.add(
+                    codes::DISPATCH_FAILED,
+                    codes::DISPATCH_FAILED_MESSAGE.to_owned(),
+                    line.ordinal,
+                );
+                continue;
+            }
+            current => {
+                let next = DispatchToken::generate(context.random.as_ref())?;
                 assignments.push(TokenAssignment {
                     ordinal: line.ordinal,
-                    current: None,
-                    next: token.clone(),
+                    current: current.clone(),
+                    next: next.clone(),
                 });
-                token
+                next
             }
         };
+        bytes = bytes.saturating_add(payload.get().len());
         let mut headers = base_headers.clone();
         context
             .router
             .apply_headers(route, run.owner.tenant_id(), &mut headers);
-        let request = Request {
-            id: wire_id(&line)?,
-            token: wire_token(&token)?,
-            created: UnixSeconds::from_system_time(now),
-            deadline: UnixSeconds(run.info.timestamps.expires_at),
-            payload: Some(payload),
-            metadata: BTreeMap::new(),
-            headers,
-            endpoint: Some(run.info.endpoint.as_str().to_owned()),
-            model: line.model.clone(),
-        };
         ready.push(Ready {
+            ordinal: line.ordinal,
             queue: route.queue,
-            line,
+            request: Request {
+                id: RequestId::new(line.request_id.as_str()).map_err(StepError::RequestId)?,
+                token: wire_token(&token)?,
+                created,
+                deadline: UnixSeconds(run.info.timestamps.expires_at),
+                payload: Some(payload),
+                metadata: BTreeMap::new(),
+                headers,
+                endpoint: Some(run.info.endpoint.as_str().to_owned()),
+                model: line.model,
+            },
             token,
-            request,
         });
     }
     failures.record(run).await?;
+    let renewed: HashSet<u64> = assignments.iter().map(|a| a.ordinal).collect();
     let assigned: HashSet<u64> = context
         .ledger
         .assign(run.id(), &assignments)
         .await?
         .into_iter()
         .collect();
-    ready.retain(|ready| ready.line.token.is_some() || assigned.contains(&ready.line.ordinal));
-    if ready.is_empty() {
-        return Ok(true);
+    ready.retain(|line| {
+        let kept = !renewed.contains(&line.ordinal) || assigned.contains(&line.ordinal);
+        if !kept {
+            run.dispatch.forget(line.ordinal);
+        }
+        kept
+    });
+    for line in &ready {
+        run.dispatch
+            .reusable
+            .insert(line.ordinal, line.token.clone());
     }
-    submit(run, ready).await
-}
-
-/// The wire request ID of `line`.
-fn wire_id(line: &DispatchLine) -> Result<RequestId, StepError> {
-    RequestId::new(line.request_id.as_str()).map_err(StepError::RequestId)
+    submit(run, ready, last).await
 }
 
 /// The wire token of `token`.
@@ -246,63 +399,85 @@ fn wire_token(token: &DispatchToken) -> Result<RequestToken, StepError> {
     token.as_str().parse().map_err(StepError::Token)
 }
 
-/// Submit `ready`, one call per queue, and record the outcomes.
-async fn submit(run: &BatchRun, ready: Vec<Ready>) -> Result<bool, StepError> {
-    let context = &run.context;
-    let mut by_queue: HashMap<usize, Vec<Ready>> = HashMap::new();
+/// Requests of one queue and the lines they belong to.
+#[derive(Default)]
+struct QueueChunk {
+    /// The requests.
+    requests: Vec<Request>,
+    /// Ordinal and token of each request.
+    lines: Vec<(u64, DispatchToken)>,
+}
+
+/// Submit `ready`, one call per queue, and record the outcomes. `last` is
+/// the last ordinal the chunk handled.
+async fn submit(run: &mut BatchRun, ready: Vec<Ready>, last: u64) -> Result<Next, StepError> {
+    let context = Arc::clone(&run.context);
+    let mut queues: BTreeMap<usize, QueueChunk> = BTreeMap::new();
     for line in ready {
-        by_queue.entry(line.queue).or_default().push(line);
+        let queue = queues.entry(line.queue).or_default();
+        queue.requests.push(line.request);
+        queue.lines.push((line.ordinal, line.token));
     }
+    let cache = context.settings.body_cache_bytes;
     let mut enqueued = Vec::new();
-    let mut retokened = Vec::new();
-    let mut failures = Failures::default();
-    for (queue, lines) in by_queue {
-        let Some(producer) = context.transports.queue(queue) else {
-            continue;
-        };
-        let requests: Vec<Request> = lines.iter().map(|line| line.request.clone()).collect();
-        let outcomes = match producer.submit_many(&requests).await {
-            Ok(outcomes) => outcomes,
-            Err(error @ ProducerError::InvalidRequest { .. }) => {
-                tracing::warn!(error = %chain(&error), "transport refused the requests");
-                return Ok(false);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        for (line, outcome) in lines.into_iter().zip(outcomes) {
-            match outcome {
-                SubmitOutcome::Enqueued => enqueued.push(Enqueued {
-                    ordinal: line.line.ordinal,
-                    token: line.token,
-                }),
-                SubmitOutcome::Unknown(error) => {
-                    context.metrics.add(Counter::SubmitsUnknown, 1);
-                    tracing::warn!(request_id = %line.line.request_id, error = %chain(error.as_ref()), "submission outcome unknown");
-                }
-                SubmitOutcome::Rejected(error) => {
-                    context.metrics.add(Counter::SubmitsRejected, 1);
-                    tracing::warn!(request_id = %line.line.request_id, error = %chain(error.as_ref()), "submission rejected");
-                    let attempts = line.line.attempts.max(1);
-                    if attempts >= context.settings.max_submit_attempts {
-                        failures.add(
-                            codes::DISPATCH_FAILED,
-                            codes::DISPATCH_FAILED_MESSAGE.to_owned(),
-                            line.line.ordinal,
-                        );
-                    } else {
-                        retokened.push(TokenAssignment {
-                            ordinal: line.line.ordinal,
-                            current: Some(line.token),
-                            next: DispatchToken::generate(context.random.as_ref())?,
-                        });
+    let mut next = Next::After(last);
+    let mut failed = None;
+    for (
+        queue,
+        QueueChunk {
+            mut requests,
+            lines,
+        },
+    ) in queues
+    {
+        let outcomes = match context.transports.queue(queue) {
+            Some(producer) if matches!(next, Next::After(_)) && failed.is_none() => {
+                match producer.submit_many(&requests).await {
+                    Ok(outcomes) => outcomes,
+                    Err(error @ ProducerError::InvalidRequest { .. }) => {
+                        tracing::warn!(error = %chain(&error), "transport refused the requests");
+                        next = Next::Stop;
+                        Vec::new()
+                    }
+                    Err(error) => {
+                        failed = Some(StepError::from(error));
+                        Vec::new()
                     }
                 }
+            }
+            Some(_) | None => Vec::new(),
+        };
+        let mut outcomes = outcomes.into_iter();
+        for (request, (ordinal, token)) in requests.iter_mut().zip(lines) {
+            match outcomes.next() {
+                Some(SubmitOutcome::Enqueued) => {
+                    enqueued.push(Enqueued { ordinal, token });
+                    continue;
+                }
+                Some(SubmitOutcome::Unknown(error)) => {
+                    context.metrics.add(Counter::SubmitsUnknown, 1);
+                    tracing::warn!(request_id = %request.id, error = %chain(error.as_ref()), "submission outcome unknown");
+                    next = Next::Pause;
+                }
+                Some(SubmitOutcome::Rejected(error)) => {
+                    context.metrics.add(Counter::SubmitsRejected, 1);
+                    tracing::warn!(request_id = %request.id, error = %chain(error.as_ref()), "submission rejected");
+                    run.dispatch.reusable.remove(&ordinal);
+                }
+                None => {}
+            }
+            if let Some(payload) = request.payload.take() {
+                run.dispatch.keep_body(ordinal, payload, cache);
             }
         }
     }
     let moved = context.ledger.mark_enqueued(run.id(), &enqueued).await?;
     context.metrics.add(Counter::RequestsEnqueued, moved);
-    context.ledger.assign(run.id(), &retokened).await?;
-    failures.record(run).await?;
-    Ok(true)
+    for line in &enqueued {
+        run.dispatch.forget(line.ordinal);
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(next),
+    }
 }

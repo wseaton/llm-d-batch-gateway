@@ -23,7 +23,7 @@ use batch_gateway_core::{
         completion_window::CompletionWindowBounds,
         contracts::CreateBatchRequest,
         endpoint::EndpointAllowlist,
-        headers::PassThroughHeaders,
+        headers::{HeaderAllowlist, PassThroughHeaders},
         model::{BatchId, BatchInfo, BatchStatus},
         service::{
             BatchService as _,
@@ -274,29 +274,49 @@ pub async fn start_vcr() -> (ContainerAsync<GenericImage>, u16) {
 }
 
 pub async fn start_redis() -> (ContainerAsync<GenericImage>, u16) {
+    start_redis_on(free_port()).await
+}
+
+/// Redis published on host port `port`, so a restarted container keeps it.
+pub async fn start_redis_on(port: u16) -> (ContainerAsync<GenericImage>, u16) {
     let container = GenericImage::new("docker.io/library/redis", "7-alpine")
         .with_exposed_port(ContainerPort::Tcp(6379))
         .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+        .with_mapped_port(port, ContainerPort::Tcp(6379))
         .start()
         .await
         .unwrap();
-    let port = container.get_host_port_ipv4(6379).await.unwrap();
     (container, port)
 }
 
 pub async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
+    start_postgres_on(free_port()).await
+}
+
+/// Postgres published on host port `port`, so a restarted container keeps
+/// it.
+pub async fn start_postgres_on(port: u16) -> (ContainerAsync<GenericImage>, u16) {
     let container = GenericImage::new("docker.io/library/postgres", "17-alpine")
         .with_exposed_port(ContainerPort::Tcp(5432))
         .with_wait_for(WaitFor::message_on_stderr(
             "database system is ready to accept connections",
         ))
         .with_env_var("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
+        .with_mapped_port(port, ContainerPort::Tcp(5432))
         .with_cmd(["postgres", "-c", "fsync=off", "-c", "max_connections=300"])
         .start()
         .await
         .unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
     (container, port)
+}
+
+/// A host port that was free a moment ago.
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 pub fn postgres_url(port: u16) -> String {
@@ -522,6 +542,7 @@ impl Gateway {
             "lease_renew_interval_ms": 500,
             "poll_interval_ms": 200,
             "retry_backoff_ms": 200,
+            "max_retry_backoff_ms": 1000,
             "results": {"receive_wait_ms": 200, "spill_prefix": format!("spill-{name}")},
             "routing": {"models": {MODEL: {"queue": REQUEST_QUEUE, "inference_objective": OBJECTIVE}}},
             "transport": transport.config(&format!("results-{name}-{n}")),
@@ -622,15 +643,39 @@ impl RunningWorker {
 impl Scenario<'_> {
     /// Start a worker with the scenario's configuration.
     pub async fn worker(&self) -> RunningWorker {
+        self.worker_with(|_| {}).await
+    }
+
+    /// Route every model to a queue no inference worker polls, so the test
+    /// answers requests itself; returns the queue name.
+    pub fn park(&mut self) -> String {
+        let queue = format!("parked-{}", self.result_queue());
+        self.config["routing"]["models"][MODEL]["queue"] = queue.clone().into();
+        queue
+    }
+
+    /// The scenario's result route.
+    pub fn result_queue(&self) -> String {
+        self.config["transport"]["result_queue"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Start a worker with the scenario's configuration over dependencies
+    /// adjusted by `adjust`.
+    pub async fn worker_with(&self, adjust: impl FnOnce(&mut WorkerDeps)) -> RunningWorker {
         let config: WorkerConfig = serde_json::from_value(self.config.clone()).unwrap();
-        let deps = WorkerDeps {
+        let mut deps = WorkerDeps {
             ownership: Arc::clone(&self.catalog) as _,
             ledger: Arc::clone(&self.catalog) as _,
             files: Arc::clone(&self.gateway.files) as _,
             sealer: Arc::clone(&self.gateway.sealer),
+            pass_through_headers: HeaderAllowlist::new(["X-Batch-Pass"]).unwrap(),
             spill_store: Arc::clone(&self.gateway.spill),
             random: Arc::new(OpensslRandom),
         };
+        adjust(&mut deps);
         let mut attempts = 0;
         let worker = loop {
             match Worker::start(&config, deps.clone()).await {

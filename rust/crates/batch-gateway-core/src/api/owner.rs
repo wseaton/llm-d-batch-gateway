@@ -21,6 +21,15 @@ pub struct Tenancy {
     default_owner: Option<StateOwner>,
 }
 
+/// Where a resolved owner came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerSource {
+    /// The trusted tenant header.
+    TrustedHeader,
+    /// The configured default tenant, because the header was absent.
+    DefaultTenant,
+}
+
 /// Invalid tenancy settings.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TenancyError {
@@ -34,7 +43,9 @@ pub enum TenancyError {
 
 impl Tenancy {
     /// Read the tenant from `header`; serve requests without it as
-    /// `default_tenant`, or reject them when `None`.
+    /// `default_tenant`, or reject them when `None`. A default tenant is
+    /// logged once as a warning, since every request that lacks the header
+    /// is then served as that tenant.
     ///
     /// # Errors
     ///
@@ -47,6 +58,13 @@ impl Tenancy {
             .map(owner_for)
             .transpose()
             .map_err(TenancyError::DefaultTenant)?;
+        if let Some(owner) = &default_owner {
+            tracing::warn!(
+                header = %header.to_ascii_lowercase(),
+                default_tenant = owner.tenant_id(),
+                "requests without the trusted tenant header are served as the default tenant"
+            );
+        }
         Ok(Self {
             header: header.to_ascii_lowercase(),
             default_owner,
@@ -68,6 +86,20 @@ impl Tenancy {
     /// is configured, when it is repeated, or when its value is not a valid
     /// tenant.
     pub fn resolve(&self, headers: &[(&str, &[u8])]) -> Result<StateOwner, HttpError> {
+        self.resolve_with_source(headers)
+            .map(|(owner, _source)| owner)
+    }
+
+    /// [`Self::resolve`], also reporting whether the owner came from the
+    /// header or is the default tenant.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::resolve`].
+    pub fn resolve_with_source(
+        &self,
+        headers: &[(&str, &[u8])],
+    ) -> Result<(StateOwner, OwnerSource), HttpError> {
         let mut values = headers
             .iter()
             .filter(|(name, _value)| name.eq_ignore_ascii_case(&self.header))
@@ -77,6 +109,7 @@ impl Tenancy {
             return self
                 .default_owner
                 .clone()
+                .map(|owner| (owner, OwnerSource::DefaultTenant))
                 .ok_or_else(|| unauthorized(format!("Missing tenant header '{}'.", self.header)));
         };
         if values.next().is_some() {
@@ -88,6 +121,7 @@ impl Tenancy {
         std::str::from_utf8(value)
             .ok()
             .and_then(|tenant| owner_for(tenant).ok())
+            .map(|owner| (owner, OwnerSource::TrustedHeader))
             .ok_or_else(|| unauthorized(format!("Invalid tenant header '{}'.", self.header)))
     }
 }
@@ -112,9 +146,59 @@ fn is_token_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::{
-        api::owner::{TRUSTED_HEADER_ISSUER, Tenancy, TenancyError},
+        api::owner::{OwnerSource, TRUSTED_HEADER_ISSUER, Tenancy, TenancyError},
         error::ErrorType,
+        test_logs::Logs,
     };
+
+    #[test]
+    fn a_default_tenant_warns_once_at_construction() {
+        let (logs, _guard) = Logs::capture();
+        let tenancy = Tenancy::new("X-Tenant", Some("anonymous")).unwrap();
+        let warnings = logs.lines_with("default tenant");
+        assert_eq!(warnings.len(), 1, "{}", logs.text());
+        assert!(warnings[0].contains("WARN"), "{warnings:?}");
+        assert!(warnings[0].contains("anonymous"), "{warnings:?}");
+        assert!(warnings[0].contains("x-tenant"), "{warnings:?}");
+        tenancy.resolve(&[]).unwrap();
+        tenancy.resolve(&[]).unwrap();
+        assert_eq!(logs.lines_with("default tenant").len(), 1);
+
+        let (logs, _guard) = Logs::capture();
+        Tenancy::new("x-tenant", None).unwrap();
+        assert!(logs.text().is_empty(), "{}", logs.text());
+    }
+
+    #[test]
+    fn resolution_reports_where_the_owner_came_from() {
+        let tenancy = Tenancy::new("x-tenant", Some("anonymous")).unwrap();
+        let (owner, source) = tenancy.resolve_with_source(&[]).unwrap();
+        assert_eq!(
+            (owner.tenant_id(), source),
+            ("anonymous", OwnerSource::DefaultTenant)
+        );
+        let (owner, source) = tenancy.resolve_with_source(&[("x-tenant", b"")]).unwrap();
+        assert_eq!(
+            (owner.tenant_id(), source),
+            ("anonymous", OwnerSource::DefaultTenant)
+        );
+        let (owner, source) = tenancy
+            .resolve_with_source(&[("X-Tenant", b"bob")])
+            .unwrap();
+        assert_eq!(
+            (owner.tenant_id(), source),
+            ("bob", OwnerSource::TrustedHeader)
+        );
+        let strict = Tenancy::new("x-tenant", None).unwrap();
+        assert_eq!(
+            strict
+                .resolve_with_source(&[("x-tenant", b"bob")])
+                .unwrap()
+                .1,
+            OwnerSource::TrustedHeader
+        );
+        assert_eq!(strict.resolve_with_source(&[]).unwrap_err().status, 401);
+    }
 
     #[test]
     fn the_header_names_the_tenant() {

@@ -105,11 +105,21 @@ pub enum OpenError {
 
 /// [`Producer`] on the Postgres transport.
 ///
-/// `submit_many` inserts every request in one transaction, so a call enqueues all or none and
-/// reports the same [`SubmitOutcome`] for every request. Rows that already exist for an
-/// `(id, token)` are left as they are. A server error before the commit is
-/// [`SubmitOutcome::Rejected`] and means nothing was enqueued, so here a same-token resubmission
-/// is safe as well; any failure during the commit is [`SubmitOutcome::Unknown`].
+/// `submit_many` inserts every request in one transaction. Rows that already exist for an
+/// `(id, token)` are left as they are. Outcomes:
+///
+/// ```text
+/// failure                                            outcome
+/// none                                               Enqueued, every request
+/// SQLSTATE class 22 (data exception) or 23           each request is inserted again in its own
+/// (integrity violation) before the commit            transaction: Enqueued, or Rejected for the
+///                                                    requests the server refuses
+/// any other server error, a connection, pool or      Unknown, every request
+/// protocol failure, or any failure of the commit
+/// ```
+///
+/// Before the commit a failure rolls the transaction back, so nothing was enqueued and a
+/// same-token resubmission is safe for both Rejected and Unknown.
 ///
 /// `cancel` flags every stored generation of each id in every queue. Leases run on the database
 /// clock: renewal extends an unexpired lease, a lapsed lease cannot be renewed, but it can still
@@ -196,17 +206,34 @@ impl SqlProducer {
         Ok(rows)
     }
 
-    async fn insert(&self, rows: &Rows) -> SubmitOutcome {
+    /// Inserts `rows` in one transaction, reporting one outcome per row. A deterministic server
+    /// refusal of a multi-row call inserts each row on its own, so one bad row does not fail
+    /// the others.
+    async fn insert(&self, rows: &Rows) -> Vec<SubmitOutcome> {
+        let outcome = self.insert_all(rows.chunks(ENQUEUE_CHUNK)).await;
+        let count = rows.len();
+        if count > 1 && matches!(outcome, SubmitOutcome::Rejected(_)) {
+            let mut outcomes = Vec::with_capacity(count);
+            for row in rows.chunks(1) {
+                outcomes.push(self.insert_all(std::iter::once(row)).await);
+            }
+            return outcomes;
+        }
+        vec![outcome; count]
+    }
+
+    /// Inserts `chunks` in one transaction.
+    async fn insert_all(&self, chunks: impl Iterator<Item = RowsChunk<'_>>) -> SubmitOutcome {
         let written = async {
             let mut tx = self.pool.begin().await?;
-            for chunk in rows.chunks(ENQUEUE_CHUNK) {
+            for chunk in chunks {
                 insert_chunk(&mut tx, chunk).await?;
             }
             Ok::<_, sqlx::Error>(tx)
         };
         let tx = match written.await {
             Ok(tx) => tx,
-            Err(error @ sqlx::Error::Database(_)) => {
+            Err(error) if refuses_the_request(&error) => {
                 return SubmitOutcome::Rejected(Arc::new(error.into()));
             }
             Err(error) => return SubmitOutcome::Unknown(Arc::new(error.into())),
@@ -266,8 +293,7 @@ impl Producer for SqlProducer {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let outcome = self.insert(&rows).await;
-        Ok(vec![outcome; requests.len()])
+        Ok(self.insert(&rows).await)
     }
 
     async fn cancel(&self, ids: &[RequestId]) -> Result<(), ProducerError> {
@@ -494,6 +520,10 @@ impl Rows {
         self.ids.is_empty()
     }
 
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
     fn chunks(&self, size: usize) -> impl Iterator<Item = RowsChunk<'_>> {
         self.ids
             .chunks(size)
@@ -546,6 +576,17 @@ async fn insert_chunk(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Whether `error` is the server refusing the rows themselves: SQLSTATE class 22 (data
+/// exception) or 23 (integrity violation). Inserting the same rows again fails the same way.
+fn refuses_the_request(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(db) => db
+            .code()
+            .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
+        _ => false,
+    }
 }
 
 fn parse_row(

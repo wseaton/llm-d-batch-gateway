@@ -394,7 +394,7 @@ impl Scenario for BatchesCancelInProgress {
         let again = ctx
             .send(Call::post(format!("/v1/batches/{batch_id}/cancel")))
             .await?;
-        ctx.observe("cancel-again", again.to_value(), &[], &COUNT_MASKS)?;
+        ctx.observe("cancel-again", again.to_value(), &[], &masks)?;
         Ok(())
     }
 }

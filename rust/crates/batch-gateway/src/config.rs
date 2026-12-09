@@ -1,18 +1,21 @@
 //! The YAML configuration file: schema and defaults, secret overrides from
 //! the environment, and validation into typed settings.
 //!
-//! Secrets can stay out of the file. Each variable below replaces one
-//! secret setting; the `_FILE` form names a file whose content is the
-//! secret, with one trailing newline removed. Setting both forms of one
-//! variable is an error, and an override of a `store` secret requires the
-//! matching `store` kind in the file.
+//! The `tenancy`, `postgres`, `store`, `files`, `batches` and `sealing`
+//! sections and the `api` request limits are the ones of
+//! [`batch_gateway_config`], shared with the praxis filters.
+//!
+//! Secrets can stay out of the file: the variables of
+//! [`batch_gateway_config::secrets`] replace the shared secret settings, and
+//! these replace the worker transport URL. The `_FILE` form names a file
+//! whose content is the secret, with one trailing newline removed. Setting
+//! both forms of one variable is an error, and an override of a
+//! `worker.transport` secret requires the matching kind in the file.
 //!
 //! | Variable | Setting |
 //! |---|---|
-//! | `BATCH_GATEWAY_POSTGRES_URL` | `postgres.url` |
-//! | `BATCH_GATEWAY_S3_SECRET_ACCESS_KEY` | `store.s3.secret_access_key` |
-//! | `BATCH_GATEWAY_S3_SESSION_TOKEN` | `store.s3.session_token` |
-//! | `BATCH_GATEWAY_GCS_SERVICE_ACCOUNT_KEY` | `store.gcs.service_account_key` |
+//! | `BATCH_GATEWAY_WORKER_REDIS_URL` | `worker.transport.url` of kind `redis` |
+//! | `BATCH_GATEWAY_WORKER_SQL_URL` | `worker.transport.url` of kind `sql` |
 
 use std::{
     collections::BTreeSet,
@@ -21,32 +24,13 @@ use std::{
     time::Duration,
 };
 
-use batch_gateway_core::{
-    api::{
-        owner::{Tenancy, TenancyError},
-        service::{ApiSettings, ApiSettingsError},
-    },
-    batches::{
-        completion_window::{CompletionWindowBounds, CompletionWindowBoundsError},
-        endpoint::{EndpointAllowlist, EndpointError},
-        service::default::BatchServiceConfig,
-    },
-    files::{
-        contracts::InvalidField,
-        model::FileExpiration,
-        service::default::{FileServiceConfig, FileServiceConfigError, MIN_ABANDON_MARGIN},
-        store::cloud::{CloudStoreError, GcsSettings, S3Settings},
-    },
-    sealing::SealingSettings,
+use batch_gateway_config::{
+    secrets::{self, SHARED_SECRET_OVERRIDES, SecretError, SecretOverride},
+    sections::{self, ApiLimits, SharedConfig, SharedConfigError, SharedSettings},
 };
-use batch_gateway_postgres::{
-    batches::schema::{DEFAULT_BATCHES_TABLE, batches_table},
-    files::schema::{DEFAULT_FILES_TABLE, files_table},
-    pool::PostgresSettings,
-    schema::{SchemaError, TableName},
-};
+use batch_gateway_worker::config::{ConfigError as WorkerConfigError, WorkerConfig};
 use serde::Deserialize;
-use serde_yaml::{Mapping, Value};
+use serde_yaml::Value;
 
 /// A process role.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -84,32 +68,23 @@ pub struct Config {
     /// The health, readiness and metrics listener.
     #[serde(default)]
     pub observability: ObservabilityConfig,
-    /// Owner resolution.
-    #[serde(default)]
-    pub tenancy: TenancyConfig,
-    /// The metadata database.
-    pub postgres: PostgresSettings,
-    /// The byte store of file contents.
-    #[serde(with = "serde_yaml::with::singleton_map")]
-    pub store: StoreConfig,
-    /// The Files API and file lifecycle.
-    #[serde(default)]
-    pub files: FilesConfig,
-    /// The Batch API.
-    #[serde(default)]
-    pub batches: BatchesConfig,
     /// The garbage collection role.
     #[serde(default)]
     pub gc: GcConfig,
+    /// The worker role, and the worker sweeps of the gc role. Required by
+    /// the worker role.
+    #[serde(default)]
+    pub worker: Option<WorkerConfig>,
     /// Log output.
     #[serde(default)]
     pub logging: LoggingConfig,
     /// Trace export.
     #[serde(default)]
     pub tracing: TracingConfig,
-    /// Encryption at rest of pass-through headers.
-    #[serde(default)]
-    pub sealing: SealingSettings,
+    /// The `tenancy`, `postgres`, `store`, `files`, `batches` and `sealing`
+    /// sections.
+    #[serde(flatten)]
+    pub shared: SharedConfig,
 }
 
 /// Settings of the API listener.
@@ -118,27 +93,107 @@ pub struct Config {
 pub struct ApiConfig {
     /// Listen address.
     pub listen: SocketAddr,
-    /// Seconds a request other than an upload may take to produce its
-    /// response head.
-    #[serde(with = "seconds")]
-    pub request_timeout: Duration,
+    /// Seconds between a shutdown signal and the listeners closing, while
+    /// `/ready` reports not ready and requests are still accepted.
+    #[serde(with = "batch_gateway_config::seconds")]
+    pub shutdown_delay: Duration,
     /// Seconds in-flight requests may take to finish after a shutdown
     /// signal.
-    #[serde(with = "seconds")]
+    #[serde(with = "batch_gateway_config::seconds")]
     pub shutdown_timeout: Duration,
-    /// Largest accepted JSON request body in bytes.
-    pub max_json_body_bytes: u64,
+    /// Connection handling.
+    pub connections: ConnectionsConfig,
+    /// TLS; plaintext when unset.
+    pub tls: Option<TlsConfig>,
+    /// Request timeout and JSON body limit.
+    #[serde(flatten)]
+    pub limits: ApiLimits,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([0, 0, 0, 0], 8000)),
-            request_timeout: Duration::from_secs(60),
+            shutdown_delay: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(30),
-            max_json_body_bytes: 1024 * 1024,
+            connections: ConnectionsConfig::default(),
+            tls: None,
+            limits: ApiLimits::default(),
         }
     }
+}
+
+/// Connection handling of a listener. Durations are seconds.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConnectionsConfig {
+    /// Time a client has to send a complete request head, counted from the
+    /// connection opening and, on a kept-alive HTTP/1 connection, from the
+    /// end of the previous response; the connection is closed past it.
+    #[serde(with = "batch_gateway_config::seconds")]
+    pub header_read_timeout: Duration,
+    /// Connections served at once; further connections wait in the accept
+    /// backlog.
+    pub max_connections: u32,
+    /// Time between HTTP/2 keep-alive pings on an idle connection; 0
+    /// disables them.
+    #[serde(with = "batch_gateway_config::seconds")]
+    pub http2_keep_alive_interval: Duration,
+    /// Time to wait for the answer to an HTTP/2 keep-alive ping before
+    /// closing the connection.
+    #[serde(with = "batch_gateway_config::seconds")]
+    pub http2_keep_alive_timeout: Duration,
+}
+
+impl Default for ConnectionsConfig {
+    fn default() -> Self {
+        Self {
+            header_read_timeout: Duration::from_secs(30),
+            max_connections: 1024,
+            http2_keep_alive_interval: Duration::from_secs(20),
+            http2_keep_alive_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// TLS of a listener.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// PEM certificate chain, leaf first.
+    pub cert_file: PathBuf,
+    /// PEM private key of the leaf certificate.
+    pub key_file: PathBuf,
+    /// Oldest accepted protocol version.
+    #[serde(default)]
+    pub min_version: TlsVersion,
+    /// PEM CA bundle; when set, clients must present a certificate it
+    /// verifies.
+    #[serde(default)]
+    pub client_ca_file: Option<PathBuf>,
+    /// Seconds a client has to complete the handshake.
+    #[serde(
+        default = "default_handshake_timeout",
+        with = "batch_gateway_config::seconds"
+    )]
+    pub handshake_timeout: Duration,
+}
+
+/// Seconds a TLS handshake may take unless configured.
+const fn default_handshake_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
+/// A TLS protocol version.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+pub enum TlsVersion {
+    /// TLS 1.2.
+    #[default]
+    #[serde(rename = "1.2")]
+    Tls12,
+    /// TLS 1.3.
+    #[serde(rename = "1.3")]
+    Tls13,
 }
 
 /// Settings of the observability listener.
@@ -148,8 +203,12 @@ pub struct ObservabilityConfig {
     /// Listen address of `/health`, `/ready` and `/metrics`.
     pub listen: SocketAddr,
     /// Seconds the readiness probe waits for Postgres.
-    #[serde(with = "seconds")]
+    #[serde(with = "batch_gateway_config::seconds")]
     pub readiness_timeout: Duration,
+    /// Connection handling.
+    pub connections: ConnectionsConfig,
+    /// TLS; plaintext when unset.
+    pub tls: Option<TlsConfig>,
 }
 
 impl Default for ObservabilityConfig {
@@ -157,136 +216,8 @@ impl Default for ObservabilityConfig {
         Self {
             listen: SocketAddr::from(([0, 0, 0, 0], 9090)),
             readiness_timeout: Duration::from_secs(2),
-        }
-    }
-}
-
-/// Owner resolution from a trusted header.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields, default)]
-pub struct TenancyConfig {
-    /// Name of the header carrying the tenant, set by a trusted component
-    /// in front of the gateway.
-    pub header: String,
-    /// Tenant of requests without the header; such requests are rejected
-    /// with 401 when unset.
-    pub default_tenant: Option<String>,
-}
-
-impl Default for TenancyConfig {
-    fn default() -> Self {
-        Self {
-            header: "x-tenant-id".to_owned(),
-            default_tenant: None,
-        }
-    }
-}
-
-/// Where file bytes are stored.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum StoreConfig {
-    /// A local directory, for a single replica.
-    Filesystem(FilesystemStoreConfig),
-    /// An S3 or S3-compatible bucket.
-    S3(S3Settings),
-    /// A Google Cloud Storage bucket.
-    Gcs(GcsSettings),
-}
-
-/// Settings of the local filesystem byte store.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct FilesystemStoreConfig {
-    /// Root directory, created if missing.
-    pub root: PathBuf,
-}
-
-/// Settings of the Files API and file lifecycle. Durations are seconds.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields, default)]
-pub struct FilesConfig {
-    /// Files table name.
-    pub table: String,
-    /// Largest uploaded file in bytes.
-    pub max_file_bytes: u64,
-    /// Bytes every tenant may store.
-    pub tenant_quota_bytes: u64,
-    /// Bytes an upload request may carry beyond the file: multipart
-    /// framing and text fields.
-    pub max_form_overhead_bytes: u64,
-    /// Time allowed for one upload.
-    #[serde(with = "seconds")]
-    pub upload_timeout: Duration,
-    /// Extra time for upload completion recovery and cleanup.
-    #[serde(with = "seconds")]
-    pub reconciliation_timeout: Duration,
-    /// Age after which a pending upload is treated as abandoned.
-    #[serde(with = "seconds")]
-    pub abandon_after: Duration,
-    /// Slack between the longest write and its abandonment; at least 5.
-    #[serde(with = "seconds")]
-    pub abandon_margin: Duration,
-    /// Time allowed for writing a batch output or error file.
-    #[serde(with = "seconds")]
-    pub system_write_timeout: Duration,
-    /// Lease a reaper holds on a cleanup row.
-    #[serde(with = "seconds")]
-    pub cleanup_lease: Duration,
-    /// Rows each reaper step handles per pass.
-    pub reap_batch_size: u32,
-    /// Expiration in seconds of uploads without `expires_after`; when unset,
-    /// `batch` uploads expire after thirty days and others never.
-    pub default_expires_after: Option<u32>,
-}
-
-impl Default for FilesConfig {
-    fn default() -> Self {
-        let service = FileServiceConfig::default();
-        Self {
-            table: DEFAULT_FILES_TABLE.to_owned(),
-            max_file_bytes: service.max_file_bytes,
-            tenant_quota_bytes: 10 * 1024 * 1024 * 1024,
-            max_form_overhead_bytes: 64 * 1024,
-            upload_timeout: service.upload_timeout,
-            reconciliation_timeout: service.reconciliation_timeout,
-            abandon_after: service.abandon_after,
-            abandon_margin: MIN_ABANDON_MARGIN,
-            system_write_timeout: service.system_write_timeout,
-            cleanup_lease: service.cleanup_lease,
-            reap_batch_size: service.reap_batch_size,
-            default_expires_after: None,
-        }
-    }
-}
-
-/// Settings of the Batch API.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields, default)]
-pub struct BatchesConfig {
-    /// Batches table name.
-    pub table: String,
-    /// Endpoints batches may target beyond the OpenAI ones.
-    pub extra_endpoints: Vec<String>,
-    /// Shortest accepted `completion_window`, in seconds.
-    #[serde(with = "seconds")]
-    pub min_completion_window: Duration,
-    /// Longest accepted `completion_window`, in seconds.
-    #[serde(with = "seconds")]
-    pub max_completion_window: Duration,
-    /// Request headers captured at batch creation and forwarded on every
-    /// request dispatched for the batch.
-    pub pass_through_headers: Vec<String>,
-}
-
-impl Default for BatchesConfig {
-    fn default() -> Self {
-        Self {
-            table: DEFAULT_BATCHES_TABLE.to_owned(),
-            extra_endpoints: Vec::new(),
-            min_completion_window: CompletionWindowBounds::DEFAULT_MIN,
-            max_completion_window: CompletionWindowBounds::DEFAULT_MAX,
-            pass_through_headers: Vec::new(),
+            connections: ConnectionsConfig::default(),
+            tls: None,
         }
     }
 }
@@ -296,14 +227,24 @@ impl Default for BatchesConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct GcConfig {
     /// Seconds between sweep passes.
-    #[serde(with = "seconds")]
+    #[serde(with = "batch_gateway_config::seconds")]
     pub interval: Duration,
+    /// Seconds a batch finalization attempt is left alone before the output
+    /// and error files it wrote that the batch does not reference are
+    /// deleted; greater than `files.system_write_timeout`.
+    #[serde(with = "batch_gateway_config::seconds")]
+    pub orphaned_output_grace: Duration,
+    /// Terminal batches and finalization attempts each worker sweep handles
+    /// per pass.
+    pub worker_sweep_limit: u32,
 }
 
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
             interval: Duration::from_secs(60),
+            orphaned_output_grace: Duration::from_secs(7_200),
+            worker_sweep_limit: 100,
         }
     }
 }
@@ -362,20 +303,23 @@ impl Default for TracingConfig {
 /// Values derived from a [`Config`] during validation.
 #[derive(Clone, Debug)]
 pub struct Validated {
-    /// Owner resolution.
-    pub tenancy: Tenancy,
-    /// Files table.
-    pub files_table: TableName,
-    /// Batches table.
-    pub batches_table: TableName,
-    /// Files service limits.
-    pub file_service: FileServiceConfig,
-    /// Batch service limits.
-    pub batch_service: BatchServiceConfig,
-    /// HTTP semantics settings.
-    pub api: ApiSettings,
-    /// Largest accepted upload request body in bytes.
-    pub upload_body_limit: u64,
+    /// The shared settings.
+    pub shared: SharedSettings,
+    /// The worker settings, when the worker role runs.
+    pub worker: Option<WorkerConfig>,
+    /// The worker sweeps, when the gc role runs and a worker is configured.
+    pub worker_gc: Option<WorkerGcSettings>,
+}
+
+/// Settings of the gc role's sweeps of what batch workers leave behind.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerGcSettings {
+    /// Byte-store prefix of spilled response bodies.
+    pub spill_prefix: String,
+    /// Age of a finalization attempt before its files are examined.
+    pub orphaned_output_grace: Duration,
+    /// Items each sweep handles per pass.
+    pub limit: u32,
 }
 
 /// The configuration could not be loaded or is invalid.
@@ -393,29 +337,12 @@ pub enum ConfigError {
     /// The YAML does not match the schema.
     #[error("parse configuration")]
     Parse(#[source] serde_yaml::Error),
-    /// Both forms of a secret override are set.
-    #[error("both {variable} and {variable}_FILE are set")]
-    AmbiguousSecret {
-        /// The variable.
-        variable: &'static str,
-    },
-    /// A secret file could not be read.
-    #[error("read the file named by {variable}_FILE")]
-    SecretFile {
-        /// The variable.
-        variable: &'static str,
-        /// Why it could not be read.
-        #[source]
-        source: std::io::Error,
-    },
-    /// A secret override targets a section the file does not configure.
-    #[error("{variable} is set but the configuration has no `{section}` section")]
-    SecretTargetMissing {
-        /// The variable.
-        variable: &'static str,
-        /// The missing section.
-        section: String,
-    },
+    /// A secret override could not be applied.
+    #[error(transparent)]
+    Secret(SecretError),
+    /// A shared setting is invalid.
+    #[error(transparent)]
+    Shared(SharedConfigError),
     /// No role is configured.
     #[error("roles must name at least one of api, worker, gc")]
     NoRoles,
@@ -425,39 +352,34 @@ pub enum ConfigError {
     /// A duration that must be positive is zero.
     #[error("{0} must be greater than zero")]
     ZeroDuration(&'static str),
+    /// A listener duration or limit that must be positive is zero.
+    #[error("{listener}.{setting} must be greater than zero")]
+    ListenerSetting {
+        /// The listener section.
+        listener: &'static str,
+        /// The setting within it.
+        setting: &'static str,
+    },
     /// A size that must be positive is zero.
     #[error("{0} must be greater than zero")]
     ZeroSize(&'static str),
-    /// Invalid tenancy settings.
-    #[error("invalid tenancy")]
-    Tenancy(#[source] TenancyError),
-    /// Invalid files table name.
-    #[error("invalid files.table")]
-    FilesTable(#[source] SchemaError),
-    /// Invalid batches table name.
-    #[error("invalid batches.table")]
-    BatchesTable(#[source] SchemaError),
-    /// Invalid file limits.
-    #[error("invalid files settings")]
-    Files(#[source] FileServiceConfigError),
-    /// The tenant quota does not fit the catalog's usage column.
-    #[error("files.tenant_quota_bytes {0} exceeds {max}", max = i64::MAX)]
-    TenantQuotaTooLarge(u64),
-    /// The default expiration is out of range.
-    #[error("invalid files.default_expires_after")]
-    DefaultExpiration(#[source] InvalidField),
-    /// An extra endpoint is malformed.
-    #[error("invalid batches.extra_endpoints")]
-    ExtraEndpoint(#[source] EndpointError),
-    /// The completion window bounds are inconsistent.
-    #[error("invalid batches completion window bounds")]
-    CompletionWindow(#[source] CompletionWindowBoundsError),
-    /// The API settings are invalid.
-    #[error("invalid API settings")]
-    Api(#[source] ApiSettingsError),
-    /// The cloud store settings are invalid.
-    #[error("invalid store settings")]
-    Store(#[source] CloudStoreError),
+    /// The worker role is configured without a `worker` section.
+    #[error("roles include worker but the configuration has no `worker` section")]
+    WorkerMissing,
+    /// The worker settings are invalid.
+    #[error("invalid worker settings")]
+    Worker(#[source] WorkerConfigError),
+    /// Orphaned outputs could be deleted while their batch still writes
+    /// them.
+    #[error(
+        "gc.orphaned_output_grace ({grace}s) must exceed files.system_write_timeout ({system_write_timeout}s)"
+    )]
+    OrphanedOutputGrace {
+        /// `gc.orphaned_output_grace` in seconds.
+        grace: u64,
+        /// `files.system_write_timeout` in seconds.
+        system_write_timeout: u64,
+    },
     /// The log filter does not parse.
     #[error("invalid logging.level `{level}`")]
     LogLevel {
@@ -469,31 +391,17 @@ pub enum ConfigError {
     },
 }
 
-/// One secret setting replaceable from the environment.
-struct SecretOverride {
-    /// The environment variable; `<variable>_FILE` names a file instead.
-    variable: &'static str,
-    /// Path of the setting from the document root.
-    path: &'static [&'static str],
-}
-
-/// Every secret override, in the order they are applied.
-const SECRET_OVERRIDES: [SecretOverride; 4] = [
+/// The worker transport secret overrides, applied after the shared ones.
+const WORKER_SECRET_OVERRIDES: [SecretOverride; 2] = [
     SecretOverride {
-        variable: "BATCH_GATEWAY_POSTGRES_URL",
-        path: &["postgres", "url"],
+        variable: "BATCH_GATEWAY_WORKER_REDIS_URL",
+        path: &["worker", "transport", "url"],
+        kind: Some("redis"),
     },
     SecretOverride {
-        variable: "BATCH_GATEWAY_S3_SECRET_ACCESS_KEY",
-        path: &["store", "s3", "secret_access_key"],
-    },
-    SecretOverride {
-        variable: "BATCH_GATEWAY_S3_SESSION_TOKEN",
-        path: &["store", "s3", "session_token"],
-    },
-    SecretOverride {
-        variable: "BATCH_GATEWAY_GCS_SERVICE_ACCOUNT_KEY",
-        path: &["store", "gcs", "service_account_key"],
+        variable: "BATCH_GATEWAY_WORKER_SQL_URL",
+        path: &["worker", "transport", "url"],
+        kind: Some("sql"),
     },
 ];
 
@@ -522,10 +430,13 @@ impl Config {
     /// a secret override is invalid.
     pub fn parse(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let mut document: Value = serde_yaml::from_str(text).map_err(ConfigError::Parse)?;
-        if apply_secret_overrides(&mut document, &env)? {
+        let overrides = SHARED_SECRET_OVERRIDES
+            .iter()
+            .chain(&WORKER_SECRET_OVERRIDES);
+        if secrets::apply(&mut document, overrides, env).map_err(ConfigError::Secret)? {
             serde_yaml::from_value(document).map_err(ConfigError::Parse)
         } else {
-            serde_yaml::from_str(text).map_err(ConfigError::Parse)
+            sections::from_str(text).map_err(ConfigError::Parse)
         }
     }
 
@@ -542,7 +453,6 @@ impl Config {
             return Err(ConfigError::ListenerConflict(self.api.listen));
         }
         for (field, duration) in [
-            ("api.request_timeout", self.api.request_timeout),
             ("api.shutdown_timeout", self.api.shutdown_timeout),
             (
                 "observability.readiness_timeout",
@@ -554,199 +464,97 @@ impl Config {
                 return Err(ConfigError::ZeroDuration(field));
             }
         }
-        if self.api.max_json_body_bytes == 0 {
-            return Err(ConfigError::ZeroSize("api.max_json_body_bytes"));
-        }
+        validate_listener("api", &self.api.connections, self.api.tls.as_ref())?;
+        validate_listener(
+            "observability",
+            &self.observability.connections,
+            self.observability.tls.as_ref(),
+        )?;
         tracing_subscriber::EnvFilter::try_new(&self.logging.level).map_err(|source| {
             ConfigError::LogLevel {
                 level: self.logging.level.clone(),
                 source,
             }
         })?;
-        match &self.store {
-            StoreConfig::Filesystem(_) => {}
-            StoreConfig::S3(settings) => settings.validate().map_err(ConfigError::Store)?,
-            StoreConfig::Gcs(settings) => settings.validate().map_err(ConfigError::Store)?,
-        }
-        let tenancy = Tenancy::new(&self.tenancy.header, self.tenancy.default_tenant.as_deref())
-            .map_err(ConfigError::Tenancy)?;
-        let files_table = files_table(&self.files.table).map_err(ConfigError::FilesTable)?;
-        let batches_table =
-            batches_table(&self.batches.table).map_err(ConfigError::BatchesTable)?;
-        let file_service = self.file_service();
-        file_service.validate().map_err(ConfigError::Files)?;
-        if i64::try_from(self.files.tenant_quota_bytes).is_err() {
-            return Err(ConfigError::TenantQuotaTooLarge(
-                self.files.tenant_quota_bytes,
-            ));
-        }
-        let default_file_expiration = self
-            .files
-            .default_expires_after
-            .map(FileExpiration::try_from)
-            .transpose()
-            .map_err(ConfigError::DefaultExpiration)?;
-        let batch_service = BatchServiceConfig {
-            endpoints: EndpointAllowlist::new(&self.batches.extra_endpoints)
-                .map_err(ConfigError::ExtraEndpoint)?,
-            completion_window: CompletionWindowBounds::new(
-                self.batches.min_completion_window,
-                self.batches.max_completion_window,
-            )
-            .map_err(ConfigError::CompletionWindow)?,
+        let shared = self
+            .shared
+            .validate(&self.api.limits)
+            .map_err(ConfigError::Shared)?;
+        let worker_gc = self.worker_gc()?;
+        let worker = if self.roles.contains(&Role::Worker) {
+            Some(self.worker.clone().ok_or(ConfigError::WorkerMissing)?)
+        } else {
+            None
         };
-        let api = ApiSettings {
-            pass_through_headers: self.batches.pass_through_headers.clone(),
-            default_file_expiration,
-            upload_timeout: self.files.upload_timeout,
-        };
-        validate_api_settings(&api)?;
         Ok(Validated {
-            tenancy,
-            files_table,
-            batches_table,
-            file_service,
-            batch_service,
-            api,
-            upload_body_limit: self
-                .files
-                .max_file_bytes
-                .saturating_add(self.files.max_form_overhead_bytes),
+            shared,
+            worker,
+            worker_gc,
         })
     }
 
-    /// The Files service limits.
-    fn file_service(&self) -> FileServiceConfig {
-        FileServiceConfig {
-            max_file_bytes: self.files.max_file_bytes,
-            upload_timeout: self.files.upload_timeout,
-            reconciliation_timeout: self.files.reconciliation_timeout,
-            abandon_after: self.files.abandon_after,
-            abandon_margin: self.files.abandon_margin,
-            system_write_timeout: self.files.system_write_timeout,
-            cleanup_lease: self.files.cleanup_lease,
-            reap_batch_size: self.files.reap_batch_size,
-        }
-    }
-}
-
-/// Check the API settings the way [`batch_gateway_core::api::service::Api`]
-/// does when it is built.
-fn validate_api_settings(settings: &ApiSettings) -> Result<(), ConfigError> {
-    if settings.upload_timeout.is_zero() {
-        return Err(ConfigError::Api(ApiSettingsError::ZeroUploadTimeout));
-    }
-    let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
-    match settings
-        .pass_through_headers
-        .iter()
-        .find(|name| name.is_empty() || !name.chars().all(token))
-    {
-        Some(name) => Err(ConfigError::Api(ApiSettingsError::PassThroughHeader(
-            name.clone(),
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Replace secret settings from the environment. Returns whether any
-/// override applied.
-fn apply_secret_overrides(
-    document: &mut Value,
-    env: &impl Fn(&str) -> Option<String>,
-) -> Result<bool, ConfigError> {
-    let mut applied = false;
-    for secret in &SECRET_OVERRIDES {
-        let Some(value) = secret_value(secret.variable, env)? else {
-            continue;
+    /// Check the `worker` section and the worker sweep settings, and return
+    /// the sweeps the gc role runs.
+    fn worker_gc(&self) -> Result<Option<WorkerGcSettings>, ConfigError> {
+        let Some(worker) = &self.worker else {
+            return Ok(None);
         };
-        set_path(document, secret, value)?;
-        applied = true;
-    }
-    Ok(applied)
-}
-
-/// The value of `variable`, or the content of the file `<variable>_FILE`
-/// names without one trailing newline.
-fn secret_value(
-    variable: &'static str,
-    env: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<String>, ConfigError> {
-    let direct = env(variable);
-    let file = env(&format!("{variable}_FILE"));
-    match (direct, file) {
-        (Some(_), Some(_)) => Err(ConfigError::AmbiguousSecret { variable }),
-        (Some(value), None) => Ok(Some(value)),
-        (None, Some(path)) => {
-            let content = std::fs::read_to_string(&path)
-                .map_err(|source| ConfigError::SecretFile { variable, source })?;
-            let trimmed = content
-                .strip_suffix("\r\n")
-                .or_else(|| content.strip_suffix('\n'))
-                .unwrap_or(&content);
-            Ok(Some(trimmed.to_owned()))
+        worker.validate().map_err(ConfigError::Worker)?;
+        if self.gc.worker_sweep_limit == 0 {
+            return Err(ConfigError::ZeroSize("gc.worker_sweep_limit"));
         }
-        (None, None) => Ok(None),
+        let system_write_timeout = self.shared.files.system_write_timeout;
+        if self.gc.orphaned_output_grace <= system_write_timeout {
+            return Err(ConfigError::OrphanedOutputGrace {
+                grace: self.gc.orphaned_output_grace.as_secs(),
+                system_write_timeout: system_write_timeout.as_secs(),
+            });
+        }
+        Ok(self.roles.contains(&Role::Gc).then(|| WorkerGcSettings {
+            spill_prefix: worker.results.spill_prefix.clone(),
+            orphaned_output_grace: self.gc.orphaned_output_grace,
+            limit: self.gc.worker_sweep_limit,
+        }))
     }
 }
 
-/// Write `value` at the override's path. A missing top-level section is
-/// created; a missing nested section is an error.
-fn set_path(
-    document: &mut Value,
-    secret: &SecretOverride,
-    value: String,
+/// Check the connection and TLS settings of the listener `name`.
+fn validate_listener(
+    name: &'static str,
+    connections: &ConnectionsConfig,
+    tls: Option<&TlsConfig>,
 ) -> Result<(), ConfigError> {
-    let missing = |depth: usize| ConfigError::SecretTargetMissing {
-        variable: secret.variable,
-        section: secret
-            .path
-            .iter()
-            .take(depth)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("."),
+    let zero = |setting: &'static str| ConfigError::ListenerSetting {
+        listener: name,
+        setting,
     };
-    let Some((leaf, sections)) = secret.path.split_last() else {
-        return Ok(());
-    };
-    let mut node = document;
-    for (depth, section) in sections.iter().enumerate() {
-        let mapping = node.as_mapping_mut().ok_or_else(|| missing(depth))?;
-        let key = Value::String((*section).to_owned());
-        if depth == 0 && !mapping.contains_key(&key) {
-            mapping.insert(key.clone(), Value::Mapping(Mapping::new()));
-        }
-        node = mapping.get_mut(&key).ok_or_else(|| missing(depth + 1))?;
+    if connections.header_read_timeout.is_zero() {
+        return Err(zero("connections.header_read_timeout"));
     }
-    let mapping = node
-        .as_mapping_mut()
-        .ok_or_else(|| missing(sections.len()))?;
-    mapping.insert(Value::String((*leaf).to_owned()), Value::String(value));
+    if connections.max_connections == 0 {
+        return Err(zero("connections.max_connections"));
+    }
+    if connections.http2_keep_alive_timeout.is_zero() {
+        return Err(zero("connections.http2_keep_alive_timeout"));
+    }
+    if tls.is_some_and(|tls| tls.handshake_timeout.is_zero()) {
+        return Err(zero("tls.handshake_timeout"));
+    }
     Ok(())
-}
-
-/// Serde helpers for durations written as whole seconds.
-mod seconds {
-    use std::time::Duration;
-
-    use serde::{Deserialize, Deserializer};
-
-    /// Read whole seconds.
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
-        u64::deserialize(deserializer).map(Duration::from_secs)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
+    use batch_gateway_config::{
+        secrets::SecretError,
+        sections::{BatchesConfig, FilesConfig, SharedConfigError, StoreConfig, TenancyConfig},
+    };
     use batch_gateway_core::files::store::cloud::CloudStoreError;
+    use batch_gateway_worker::config::{ConfigError as WorkerConfigError, TransportConfig};
 
-    use crate::config::{Config, ConfigError, LogFormat, Role, StoreConfig};
+    use crate::config::{Config, ConfigError, LogFormat, Role, WorkerGcSettings};
 
     const MINIMAL: &str = "
 roles: [api]
@@ -755,6 +563,16 @@ postgres:
 store:
   filesystem:
     root: /tmp/files
+";
+
+    const WORKER: &str = "worker:
+  routing:
+    models:
+      m: {queue: q}
+  transport:
+    kind: redis
+    url: redis://r/0
+    result_queue: results
 ";
 
     fn no_env(_name: &str) -> Option<String> {
@@ -777,21 +595,37 @@ store:
             [Role::Api]
         );
         assert_eq!(config.api.listen, SocketAddr::from(([0, 0, 0, 0], 8000)));
+        assert_eq!(config.api.shutdown_delay, Duration::from_secs(5));
         assert_eq!(
             config.observability.listen,
             SocketAddr::from(([0, 0, 0, 0], 9090))
         );
-        assert_eq!(config.tenancy.header, "x-tenant-id");
-        assert_eq!(config.files.max_file_bytes, 200 * 1024 * 1024);
-        assert_eq!(config.files.table, "batch_gateway_files");
-        assert_eq!(config.batches.table, "batch_gateway_batches");
+        assert_eq!(config.shared.tenancy.header, "x-tenant-id");
+        assert_eq!(config.shared.files.max_file_bytes, 200 * 1024 * 1024);
+        assert_eq!(config.shared.files.table, "batch_gateway_files");
+        assert_eq!(config.shared.batches.table, "batch_gateway_batches");
         assert_eq!(config.gc.interval, Duration::from_secs(60));
+        assert_eq!(config.gc.orphaned_output_grace, Duration::from_secs(7_200));
+        assert_eq!(config.gc.worker_sweep_limit, 100);
+        assert!(config.worker.is_none());
         assert_eq!(config.logging.format, LogFormat::Json);
         assert!(config.tracing.otlp_endpoint.is_none());
         let validated = config.validate().unwrap();
-        assert_eq!(validated.upload_body_limit, 200 * 1024 * 1024 + 64 * 1024);
-        assert_eq!(validated.tenancy.header(), "x-tenant-id");
-        assert!(validated.api.default_file_expiration.is_none());
+        assert!(validated.worker.is_none());
+        assert!(validated.worker_gc.is_none());
+        assert_eq!(
+            validated.shared.limits.upload_body_limit,
+            200 * 1024 * 1024 + 64 * 1024
+        );
+        assert_eq!(validated.shared.tenancy.header(), "x-tenant-id");
+        assert!(
+            validated
+                .shared
+                .services
+                .api
+                .default_file_expiration
+                .is_none()
+        );
     }
 
     #[test]
@@ -813,6 +647,41 @@ store:
     }
 
     #[test]
+    fn parse_errors_name_the_setting_and_its_line() {
+        for (text, setting, line) in [
+            (
+                format!("{MINIMAL}files:\n  max_file_bytes: -1\n"),
+                "files.max_file_bytes: ",
+                "line 9",
+            ),
+            (
+                MINIMAL.replace("root: /tmp/files", "root: /tmp/files\n    bogus: 1"),
+                "store.filesystem: ",
+                "line 8",
+            ),
+            (
+                format!("{MINIMAL}api:\n  listen: 0.0.0.0:1\n  request_timeout: soon\n"),
+                "api: ",
+                "line 9",
+            ),
+            (
+                format!("{MINIMAL}gc:\n  interval: soon\n"),
+                "gc.interval: ",
+                "line 9",
+            ),
+        ] {
+            let Err(ConfigError::Parse(error)) = Config::parse(&text, no_env) else {
+                panic!("{text}");
+            };
+            let message = error.to_string();
+            assert!(
+                message.starts_with(setting) && message.contains(line),
+                "{text}: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn validation_reports_typed_errors() {
         type Expected = fn(&ConfigError) -> bool;
         let cases: Vec<(String, Expected)> = vec![
@@ -822,62 +691,157 @@ store:
             (format!("{MINIMAL}api:\n  listen: 0.0.0.0:9090\n"), |e| {
                 matches!(e, ConfigError::ListenerConflict(_))
             }),
+            (
+                format!("{MINIMAL}api:\n  connections:\n    max_connections: 0\n"),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::ListenerSetting {
+                            listener: "api",
+                            setting: "connections.max_connections"
+                        }
+                    )
+                },
+            ),
+            (
+                format!("{MINIMAL}observability:\n  connections:\n    header_read_timeout: 0\n"),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::ListenerSetting {
+                            listener: "observability",
+                            setting: "connections.header_read_timeout"
+                        }
+                    )
+                },
+            ),
+            (
+                format!("{MINIMAL}api:\n  connections:\n    http2_keep_alive_timeout: 0\n"),
+                |e| matches!(e, ConfigError::ListenerSetting { .. }),
+            ),
+            (
+                format!(
+                    "{MINIMAL}api:\n  tls:\n    cert_file: c\n    key_file: k\n    handshake_timeout: 0\n"
+                ),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::ListenerSetting {
+                            setting: "tls.handshake_timeout",
+                            ..
+                        }
+                    )
+                },
+            ),
             (format!("{MINIMAL}gc:\n  interval: 0\n"), |e| {
                 matches!(e, ConfigError::ZeroDuration("gc.interval"))
             }),
             (format!("{MINIMAL}api:\n  max_json_body_bytes: 0\n"), |e| {
-                matches!(e, ConfigError::ZeroSize(_))
+                matches!(
+                    e,
+                    ConfigError::Shared(SharedConfigError::ZeroSize("api.max_json_body_bytes"))
+                )
             }),
             (
                 format!("{MINIMAL}tenancy:\n  header: \"bad header\"\n"),
-                |e| matches!(e, ConfigError::Tenancy(_)),
+                |e| matches!(e, ConfigError::Shared(SharedConfigError::Tenancy(_))),
             ),
             (format!("{MINIMAL}files:\n  table: Bad-Name\n"), |e| {
-                matches!(e, ConfigError::FilesTable(_))
+                matches!(e, ConfigError::Shared(SharedConfigError::FilesTable(_)))
             }),
             (format!("{MINIMAL}batches:\n  table: \"1x\"\n"), |e| {
-                matches!(e, ConfigError::BatchesTable(_))
+                matches!(e, ConfigError::Shared(SharedConfigError::BatchesTable(_)))
             }),
             (format!("{MINIMAL}files:\n  max_file_bytes: 0\n"), |e| {
-                matches!(e, ConfigError::Files(_))
+                matches!(e, ConfigError::Shared(SharedConfigError::Files(_)))
             }),
             (format!("{MINIMAL}files:\n  abandon_after: 1\n"), |e| {
-                matches!(e, ConfigError::Files(_))
+                matches!(e, ConfigError::Shared(SharedConfigError::Files(_)))
             }),
             (
                 format!("{MINIMAL}files:\n  tenant_quota_bytes: 18446744073709551615\n"),
-                |e| matches!(e, ConfigError::TenantQuotaTooLarge(_)),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::Shared(SharedConfigError::TenantQuotaTooLarge(_))
+                    )
+                },
             ),
             (
                 format!("{MINIMAL}files:\n  default_expires_after: 60\n"),
-                |e| matches!(e, ConfigError::DefaultExpiration(_)),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::Shared(SharedConfigError::DefaultExpiration(_))
+                    )
+                },
             ),
             (
                 format!("{MINIMAL}batches:\n  extra_endpoints: [\"v1/x\"]\n"),
-                |e| matches!(e, ConfigError::ExtraEndpoint(_)),
+                |e| matches!(e, ConfigError::Shared(SharedConfigError::ExtraEndpoint(_))),
             ),
             (
                 format!(
                     "{MINIMAL}batches:\n  min_completion_window: 100\n  max_completion_window: 10\n"
                 ),
-                |e| matches!(e, ConfigError::CompletionWindow(_)),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::Shared(SharedConfigError::CompletionWindow(_))
+                    )
+                },
             ),
             (
                 format!("{MINIMAL}batches:\n  pass_through_headers: [\"x y\"]\n"),
-                |e| matches!(e, ConfigError::Api(_)),
+                |e| matches!(e, ConfigError::Shared(SharedConfigError::Api(_))),
             ),
             (format!("{MINIMAL}files:\n  upload_timeout: 0\n"), |e| {
-                matches!(e, ConfigError::Files(_))
+                matches!(e, ConfigError::Shared(SharedConfigError::Files(_)))
             }),
             (format!("{MINIMAL}logging:\n  level: \"=[\"\n"), |e| {
                 matches!(e, ConfigError::LogLevel { .. })
             }),
+            (MINIMAL.replace("[api]", "[api, worker]"), |e| {
+                matches!(e, ConfigError::WorkerMissing)
+            }),
+            (
+                format!("{MINIMAL}{}", WORKER.replace("queue: q", "queue: \"\"")),
+                |e| matches!(e, ConfigError::Worker(WorkerConfigError::EmptyQueue)),
+            ),
+            (
+                format!("{MINIMAL}{WORKER}  lease_ttl_ms: 1000\n  lease_renew_interval_ms: 500\n"),
+                |e| matches!(e, ConfigError::Worker(WorkerConfigError::RenewInterval)),
+            ),
+            (
+                format!("{MINIMAL}{WORKER}gc:\n  orphaned_output_grace: 3600\n"),
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::OrphanedOutputGrace {
+                            grace: 3600,
+                            system_write_timeout: 3600
+                        }
+                    )
+                },
+            ),
+            (
+                format!(
+                    "{MINIMAL}{WORKER}files:\n  system_write_timeout: 10000\n  abandon_after: 20000\n"
+                ),
+                |e| matches!(e, ConfigError::OrphanedOutputGrace { .. }),
+            ),
+            (
+                format!("{MINIMAL}{WORKER}gc:\n  worker_sweep_limit: 0\n"),
+                |e| matches!(e, ConfigError::ZeroSize("gc.worker_sweep_limit")),
+            ),
             (
                 MINIMAL.replace("filesystem:\n    root: /tmp/files", "s3:\n    bucket: \"\""),
                 |e| {
                     matches!(
                         e,
-                        ConfigError::Store(CloudStoreError::InvalidSetting { .. })
+                        ConfigError::Shared(SharedConfigError::Store(
+                            CloudStoreError::InvalidSetting { .. }
+                        ))
                     )
                 },
             ),
@@ -892,25 +856,110 @@ store:
     }
 
     #[test]
+    fn the_commented_tls_example_parses() {
+        let example = include_str!("../config.example.yaml");
+        let tls: String = example
+            .lines()
+            .skip_while(|line| *line != "  # tls:")
+            .take_while(|line| line.starts_with("  #"))
+            .filter(|line| !line.starts_with("  #   #"))
+            .map(|line| format!("{}\n", line.replacen("  # ", "  ", 1)))
+            .collect();
+        assert!(tls.contains("client_ca_file"), "{tls}");
+        let config = Config::parse(&format!("{MINIMAL}api:\n{tls}"), no_env).unwrap();
+        config.validate().unwrap();
+        let tls = config.api.tls.unwrap();
+        assert_eq!(tls.min_version, crate::config::TlsVersion::Tls12);
+        assert_eq!(tls.handshake_timeout, Duration::from_secs(10));
+        assert!(tls.client_ca_file.is_some());
+    }
+
+    #[test]
     fn the_example_file_is_valid() {
         let config = Config::parse(include_str!("../config.example.yaml"), no_env).unwrap();
         let validated = config.validate().unwrap();
-        assert_eq!(config.roles.len(), 2);
+        assert_eq!(config.roles.len(), 3);
         assert_eq!(config.api, crate::config::ApiConfig::default());
         assert_eq!(
             config.observability,
             crate::config::ObservabilityConfig::default()
         );
-        assert_eq!(config.tenancy, crate::config::TenancyConfig::default());
-        assert_eq!(config.files, crate::config::FilesConfig::default());
-        assert_eq!(config.batches, crate::config::BatchesConfig::default());
+        assert_eq!(config.shared.tenancy, TenancyConfig::default());
+        assert_eq!(config.shared.files, FilesConfig::default());
+        assert_eq!(config.shared.batches, BatchesConfig::default());
         assert_eq!(config.gc, crate::config::GcConfig::default());
         assert_eq!(config.logging, crate::config::LoggingConfig::default());
         assert_eq!(config.tracing, crate::config::TracingConfig::default());
-        assert!(config.sealing.enabled);
+        assert!(config.shared.sealing.enabled);
         assert_eq!(
-            validated.file_service,
+            validated.shared.services.file_service,
             batch_gateway_core::files::service::default::FileServiceConfig::default()
+        );
+        let defaults: batch_gateway_worker::config::WorkerConfig = serde_yaml::from_str(
+            "routing: {models: {m: {queue: q}}}\ntransport: {kind: redis, url: redis://r, result_queue: r}\n",
+        )
+        .unwrap();
+        let example = validated.worker.unwrap();
+        assert_eq!(
+            format!(
+                "{:?}",
+                (
+                    example.max_concurrent_batches,
+                    example.claim_interval_ms,
+                    example.lease_ttl_ms,
+                    example.lease_renew_interval_ms,
+                    example.poll_interval_ms,
+                    example.retry_backoff_ms,
+                    &example.ingest,
+                    &example.dispatch,
+                    &example.results,
+                    &example.output,
+                    example.routing.fairness_id_from_tenant,
+                    example.routing.default_route.is_none(),
+                )
+            ),
+            format!(
+                "{:?}",
+                (
+                    defaults.max_concurrent_batches,
+                    defaults.claim_interval_ms,
+                    defaults.lease_ttl_ms,
+                    defaults.lease_renew_interval_ms,
+                    defaults.poll_interval_ms,
+                    defaults.retry_backoff_ms,
+                    &defaults.ingest,
+                    &defaults.dispatch,
+                    &defaults.results,
+                    &defaults.output,
+                    defaults.routing.fairness_id_from_tenant,
+                    defaults.routing.default_route.is_none(),
+                )
+            ),
+        );
+        let (TransportConfig::Redis(example), TransportConfig::Redis(defaults)) =
+            (&example.transport, &defaults.transport)
+        else {
+            panic!("redis transports expected");
+        };
+        assert_eq!(
+            (
+                example.result_lease_ms,
+                example.reclaim_interval_ms,
+                example.response_timeout_ms
+            ),
+            (
+                defaults.result_lease_ms,
+                defaults.reclaim_interval_ms,
+                defaults.response_timeout_ms
+            )
+        );
+        assert_eq!(
+            validated.worker_gc,
+            Some(WorkerGcSettings {
+                spill_prefix: "batch-results".to_owned(),
+                orphaned_output_grace: std::time::Duration::from_secs(7_200),
+                limit: 100,
+            })
         );
     }
 
@@ -921,8 +970,20 @@ roles: [api, gc, worker]
 api:
   listen: 127.0.0.1:1
   request_timeout: 5
+  shutdown_delay: 0
   shutdown_timeout: 6
   max_json_body_bytes: 7
+  connections:
+    header_read_timeout: 8
+    max_connections: 9
+    http2_keep_alive_interval: 0
+    http2_keep_alive_timeout: 11
+  tls:
+    cert_file: /etc/tls/api.pem
+    key_file: /etc/tls/api-key.pem
+    min_version: \"1.3\"
+    client_ca_file: /etc/tls/ca.pem
+    handshake_timeout: 12
 observability:
   listen: 127.0.0.1:2
   readiness_timeout: 3
@@ -960,6 +1021,22 @@ batches:
   pass_through_headers: [Authorization]
 gc:
   interval: 9
+  orphaned_output_grace: 31
+  worker_sweep_limit: 7
+worker:
+  max_concurrent_batches: 2
+  routing:
+    models:
+      m: {queue: q, inference_objective: o}
+    default_route: {queue: d}
+    fairness_id_from_tenant: false
+  results:
+    spill_prefix: spill/here
+  transport:
+    kind: sql
+    url: postgres://u:p@h/async
+    result_queue: r
+    max_connections: 3
 logging:
   format: text
   level: debug
@@ -970,18 +1047,49 @@ tracing:
         let config = Config::parse(text, no_env).unwrap();
         let validated = config.validate().unwrap();
         assert_eq!(config.roles.len(), 3);
-        assert!(matches!(config.store, StoreConfig::S3(_)));
-        assert_eq!(validated.upload_body_limit, 1_048_576 + 1_024);
+        assert!(config.api.shutdown_delay.is_zero());
+        assert_eq!(config.api.connections.max_connections, 9);
+        assert!(config.api.connections.http2_keep_alive_interval.is_zero());
+        let tls = config.api.tls.as_ref().unwrap();
+        assert_eq!(tls.min_version, crate::config::TlsVersion::Tls13);
+        assert_eq!(tls.handshake_timeout, Duration::from_secs(12));
+        assert!(config.observability.tls.is_none());
+        assert!(matches!(config.shared.store, StoreConfig::S3(_)));
+        assert_eq!(validated.shared.limits.upload_body_limit, 1_048_576 + 1_024);
         assert_eq!(
-            validated.api.default_file_expiration.map(u32::from),
+            validated
+                .shared
+                .services
+                .api
+                .default_file_expiration
+                .map(u32::from),
             Some(86_400)
         );
-        assert_eq!(validated.api.pass_through_headers, ["Authorization"]);
-        assert_eq!(validated.file_service.reap_batch_size, 50);
-        assert_eq!(validated.files_table.as_str(), "f");
+        assert_eq!(
+            validated.shared.services.api.pass_through_headers,
+            ["Authorization"]
+        );
+        assert_eq!(validated.shared.services.file_service.reap_batch_size, 50);
+        assert_eq!(validated.shared.services.files_table.as_str(), "f");
         assert_eq!(config.logging.format, LogFormat::Text);
         assert_eq!(config.tracing.service_name, "gw");
         assert!(!format!("{config:?}").contains("key\""));
+        assert!(!format!("{config:?}").contains("u:p@h"));
+        let worker = validated.worker.unwrap();
+        assert_eq!(worker.max_concurrent_batches, 2);
+        assert!(!worker.routing.fairness_id_from_tenant);
+        let TransportConfig::Sql(sql) = &worker.transport else {
+            panic!("sql transport expected");
+        };
+        assert_eq!(sql.max_connections, 3);
+        assert_eq!(
+            validated.worker_gc,
+            Some(WorkerGcSettings {
+                spill_prefix: "spill/here".to_owned(),
+                orphaned_output_grace: Duration::from_secs(31),
+                limit: 7,
+            })
+        );
     }
 
     #[test]
@@ -994,8 +1102,11 @@ tracing:
             ]),
         )
         .unwrap();
-        assert_eq!(config.postgres.url.expose(), "postgres://from-env/db");
-        let StoreConfig::S3(s3) = &config.store else {
+        assert_eq!(
+            config.shared.postgres.url.expose(),
+            "postgres://from-env/db"
+        );
+        let StoreConfig::S3(s3) = &config.shared.store else {
             panic!("s3 store expected");
         };
         assert_eq!(s3.secret_access_key.as_ref().unwrap().expose(), "s3-secret");
@@ -1010,7 +1121,10 @@ tracing:
             env(&[("BATCH_GATEWAY_POSTGRES_URL_FILE", path.as_str())]),
         )
         .unwrap();
-        assert_eq!(config.postgres.url.expose(), "postgres://from-file/db");
+        assert_eq!(
+            config.shared.postgres.url.expose(),
+            "postgres://from-file/db"
+        );
 
         assert!(matches!(
             Config::parse(
@@ -1020,21 +1134,107 @@ tracing:
                     ("BATCH_GATEWAY_POSTGRES_URL_FILE", path.as_str())
                 ])
             ),
-            Err(ConfigError::AmbiguousSecret { .. })
+            Err(ConfigError::Secret(SecretError::Ambiguous { .. }))
         ));
         assert!(matches!(
             Config::parse(
                 MINIMAL,
                 env(&[("BATCH_GATEWAY_POSTGRES_URL_FILE", "/nonexistent/secret")])
             ),
-            Err(ConfigError::SecretFile { .. })
+            Err(ConfigError::Secret(SecretError::File { .. }))
         ));
         match Config::parse(MINIMAL, env(&[("BATCH_GATEWAY_S3_SECRET_ACCESS_KEY", "x")])) {
-            Err(ConfigError::SecretTargetMissing { section, .. }) => {
+            Err(ConfigError::Secret(SecretError::TargetMissing { section, .. })) => {
                 assert_eq!(section, "store.s3");
             }
             other => panic!("{other:?}"),
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_transport_urls_come_from_the_environment() {
+        let redis = format!("{MINIMAL}{WORKER}");
+        let sql = redis.replace("kind: redis", "kind: sql");
+        let url = |config: Config| match config.worker.unwrap().transport {
+            TransportConfig::Redis(redis) => ("redis", redis.url.expose().to_owned()),
+            TransportConfig::Sql(sql) => ("sql", sql.url.expose().to_owned()),
+        };
+        assert_eq!(
+            url(Config::parse(
+                &redis,
+                env(&[("BATCH_GATEWAY_WORKER_REDIS_URL", "rediss://secret@r/1")])
+            )
+            .unwrap()),
+            ("redis", "rediss://secret@r/1".to_owned())
+        );
+        assert_eq!(
+            url(Config::parse(
+                &sql,
+                env(&[("BATCH_GATEWAY_WORKER_SQL_URL", "postgres://secret@p/a")])
+            )
+            .unwrap()),
+            ("sql", "postgres://secret@p/a".to_owned())
+        );
+        assert_eq!(url(Config::parse(&redis, no_env).unwrap()).1, "redis://r/0");
+
+        for (text, variable, kind) in [
+            (&redis, "BATCH_GATEWAY_WORKER_SQL_URL", "sql"),
+            (&sql, "BATCH_GATEWAY_WORKER_REDIS_URL", "redis"),
+        ] {
+            match Config::parse(text, env(&[(variable, "x")])) {
+                Err(ConfigError::Secret(SecretError::KindMismatch {
+                    variable: reported,
+                    section,
+                    kind: expected,
+                })) => {
+                    assert_eq!(
+                        (reported, section.as_str(), expected),
+                        (variable, "worker.transport", kind)
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        match Config::parse(MINIMAL, env(&[("BATCH_GATEWAY_WORKER_REDIS_URL", "x")])) {
+            Err(ConfigError::Secret(SecretError::TargetMissing { section, .. })) => {
+                assert_eq!(section, "worker.transport");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            Config::parse(
+                &redis,
+                env(&[
+                    ("BATCH_GATEWAY_WORKER_REDIS_URL", "a"),
+                    ("BATCH_GATEWAY_WORKER_REDIS_URL_FILE", "/x")
+                ])
+            ),
+            Err(ConfigError::Secret(SecretError::Ambiguous { .. }))
+        ));
+    }
+
+    #[test]
+    fn worker_sweeps_run_only_in_the_gc_role() {
+        let only_worker = format!("{}{WORKER}", MINIMAL.replace("[api]", "[worker]"));
+        let validated = Config::parse(&only_worker, no_env)
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(validated.worker.is_some());
+        assert!(validated.worker_gc.is_none());
+        let gc_only = format!("{}{WORKER}", MINIMAL.replace("[api]", "[gc]"));
+        let validated = Config::parse(&gc_only, no_env).unwrap().validate().unwrap();
+        assert!(validated.worker.is_none());
+        assert_eq!(
+            validated.worker_gc.map(|gc| gc.spill_prefix),
+            Some("batch-results".to_owned())
+        );
+        let gc_without_worker = MINIMAL.replace("[api]", "[gc]");
+        let validated = Config::parse(&gc_without_worker, no_env)
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(validated.worker_gc.is_none());
     }
 }

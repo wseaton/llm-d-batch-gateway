@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use batch_gateway_core::files::service::{FileReaper, FileServiceError};
+use batch_gateway_worker::gc::{GcError, WorkerGc};
 use tokio::time::MissedTickBehavior;
 
 use crate::{metrics::Metrics, shutdown::Shutdown};
@@ -29,6 +30,9 @@ pub enum SweepError {
     /// The file reaper failed.
     #[error("file reaper pass failed")]
     Files(#[source] FileServiceError),
+    /// A worker sweep failed.
+    #[error("worker sweep pass failed")]
+    Worker(#[source] GcError),
 }
 
 /// Expired, deleted, failed and abandoned files.
@@ -49,6 +53,59 @@ impl Sweep for FileSweep {
             ("purged", u64::from(report.purged)),
             ("superseded", u64::from(report.superseded)),
             ("deferred", u64::from(report.deferred)),
+        ])
+    }
+}
+
+/// Spilled bodies and ledger lines of terminal batches that a crashed or
+/// superseded worker left behind.
+pub struct StrandedLedgerSweep {
+    /// The worker sweeps.
+    pub gc: WorkerGc,
+    /// Batches handled per pass.
+    pub limit: u32,
+}
+
+#[async_trait]
+impl Sweep for StrandedLedgerSweep {
+    fn name(&self) -> &'static str {
+        "stranded_ledgers"
+    }
+
+    async fn sweep(&self) -> Result<Vec<(&'static str, u64)>, SweepError> {
+        let swept = self
+            .gc
+            .sweep_stranded_ledgers(self.limit)
+            .await
+            .map_err(SweepError::Worker)?;
+        Ok(vec![("swept", swept)])
+    }
+}
+
+/// Output and error files of interrupted finalizations that no batch
+/// references.
+pub struct OrphanedOutputSweep {
+    /// The worker sweeps.
+    pub gc: WorkerGc,
+    /// Finalization attempts handled per pass.
+    pub limit: u32,
+}
+
+#[async_trait]
+impl Sweep for OrphanedOutputSweep {
+    fn name(&self) -> &'static str {
+        "orphaned_outputs"
+    }
+
+    async fn sweep(&self) -> Result<Vec<(&'static str, u64)>, SweepError> {
+        let sweep = self
+            .gc
+            .sweep_orphaned_outputs(self.limit)
+            .await
+            .map_err(SweepError::Worker)?;
+        Ok(vec![
+            ("attempts", sweep.attempts),
+            ("deleted", sweep.deleted),
         ])
     }
 }

@@ -198,6 +198,68 @@
       "left": null,
       "right": "<ts>",
       "reason": "Cancelling an unclaimed batch moves it straight to cancelled, the Rust gateway stamps cancelling_at with cancelled_at and Go leaves it null."
+    },
+    {
+      "scenario": "*",
+      "step": "retrieve-output-file",
+      "path": "/body/bytes",
+      "kind": "value_mismatch",
+      "reason": "The output file size follows from content compared line by line in download-output: batch_req_<32 hex> ids are 4 bytes shorter than batch_req_<uuid> twice per line and response bodies are carried byte for byte instead of re-marshalled."
+    },
+    {
+      "scenario": "*",
+      "step": "retrieve-error-file",
+      "path": "/body/bytes",
+      "kind": "value_mismatch",
+      "reason": "The error file size follows from content compared line by line in download-errors: batch_req_<32 hex> ids are 4 bytes shorter than batch_req_<uuid> and error messages are implementation wording."
+    },
+    {
+      "scenario": "*",
+      "step": "download-errors",
+      "path": "/body/by_custom_id/*/error/message",
+      "kind": "value_mismatch",
+      "reason": "Per-line error message text is implementation wording; the error code of every line is still compared."
+    },
+    {
+      "scenario": "batches-happy-path",
+      "step": "cancel-completed",
+      "path": "/status",
+      "left": 400,
+      "right": 409,
+      "reason": "The pinned OpenAI spec answers cancelBatch with 409 when the batch status does not allow cancellation, Go answers 400."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/data/*/expires_at",
+      "kind": "type_mismatch",
+      "left": null,
+      "reason": "Go never assigns Batch.ExpiresAt on the create path (internal/apiserver/batch), the Rust gateway reports the created_at + completion_window deadline as the OpenAI Batch object does."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/data/*/usage",
+      "kind": "missing_on_right",
+      "left": null,
+      "reason": "Go always emits usage: null, the pinned OpenAI Batch schema makes usage an optional non-nullable object, so the Rust gateway omits it until it is known."
+    },
+    {
+      "scenario": "batches-cancel-in-progress",
+      "step": "*",
+      "path": "/body/usage",
+      "kind": "missing_on_right",
+      "left": "<varies>",
+      "reason": "The scenario masks Go's usage: null, the pinned OpenAI Batch schema makes usage an optional non-nullable object, so the Rust gateway omits it until it is known."
+    },
+    {
+      "scenario": "batches-cancel-in-progress",
+      "step": "*",
+      "path": "/body/cancelling_at",
+      "kind": "type_mismatch",
+      "left": null,
+      "right": "<ts>",
+      "reason": "Go clears cancelling_at once a cancelled batch reaches cancelled, the Rust gateway keeps the time cancellation started, as the OpenAI Batch object reports it."
     }
   ]
 }

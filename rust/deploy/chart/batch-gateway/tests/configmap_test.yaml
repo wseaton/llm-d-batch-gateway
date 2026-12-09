@@ -1,0 +1,122 @@
+suite: configmaps
+templates:
+  - templates/configmap.yaml
+release:
+  name: rel
+  namespace: ns
+tests:
+  - it: renders one ConfigMap per enabled Deployment
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: rel-batch-gateway-api
+        documentIndex: 0
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: worker
+        documentIndex: 2
+
+  - it: passes config through verbatim and sets roles from the Deployment
+    set:
+      config:
+        api:
+          listen: 0.0.0.0:8000
+          shutdown_timeout: null
+        observability: null
+        sealing: null
+        postgres:
+          ssl_mode: disable
+          max_connections: 20
+        store:
+          s3:
+            bucket: batch-files
+            endpoint: http://seaweedfs:8333
+            allow_http: true
+        worker:
+          routing:
+            default_route:
+              queue: requests
+          transport:
+            kind: redis
+            result_queue: results
+        future_section:
+          nested:
+            - a
+            - b
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            api:
+              listen: 0.0.0.0:8000
+            future_section:
+              nested:
+              - a
+              - b
+            postgres:
+              max_connections: 20
+              ssl_mode: disable
+            roles:
+            - worker
+            store:
+              s3:
+                allow_http: true
+                bucket: batch-files
+                endpoint: http://seaweedfs:8333
+            worker:
+              routing:
+                default_route:
+                  queue: requests
+              transport:
+                kind: redis
+                result_queue: results
+        documentIndex: 2
+
+  - it: lists every collapsed role in the combined config
+    set:
+      deployments.api.enabled: false
+      deployments.worker.enabled: false
+      deployments.gc.enabled: false
+      deployments.combined.enabled: true
+      config.api: null
+      config.observability: null
+      config.sealing: null
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - api
+            - worker
+            - gc
+
+  - it: splits roles across custom Deployments
+    set:
+      deployments.worker.enabled: false
+      deployments.gc.enabled: false
+      deployments.background:
+        enabled: true
+        roles: [worker, gc]
+      config.api: null
+      config.observability: null
+      config.sealing: null
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - api
+        documentIndex: 0
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - worker
+            - gc
+        documentIndex: 1

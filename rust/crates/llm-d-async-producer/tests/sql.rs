@@ -369,7 +369,7 @@ async fn submit_many_chunks_one_transaction() {
 }
 
 #[tokio::test]
-async fn a_server_rejection_rolls_back_every_chunk() {
+async fn a_server_rejection_rejects_only_the_refused_request() {
     let (_pg, port, pool) = migrated().await;
     let owners = SequentialTokens::shared(15);
     let producer = producer(port, &owners).await;
@@ -385,30 +385,41 @@ async fn a_server_rejection_rolls_back_every_chunk() {
     let outcomes = producer.submit_many(&lines).await.unwrap();
     assert_eq!(outcomes.len(), 1_501);
     for (index, outcome) in outcomes.iter().enumerate() {
-        let SubmitOutcome::Rejected(error) = outcome else {
-            panic!("request {index}: {outcome:?}");
-        };
-        assert!(matches!(**error, ProducerError::Sql(_)), "{error:?}");
+        match outcome {
+            SubmitOutcome::Rejected(error) if index == 1_200 => {
+                assert!(matches!(**error, ProducerError::Sql(_)), "{error:?}");
+                assert!(format!("{error:?}").contains("23514"), "{error:?}");
+            }
+            SubmitOutcome::Enqueued if index != 1_200 => {}
+            other => panic!("request {index}: {other:?}"),
+        }
     }
-    assert!(
-        rows(&pool).await.is_empty(),
-        "the first chunk rolled back with the second"
+    let stored = row_tokens(&pool).await;
+    assert_eq!(
+        stored.len(),
+        1_500,
+        "every healthy request is enqueued once"
     );
+    assert!(!stored.contains_key("poison"));
 
     sqlx::query("ALTER TABLE async_requests DROP CONSTRAINT no_poison")
         .execute(&pool)
         .await
         .unwrap();
     submit(&producer, &lines).await;
-    assert_eq!(
-        rows(&pool).await.len(),
-        1_501,
-        "nothing was enqueued, so the same tokens go through"
-    );
+    let stored = row_tokens(&pool).await;
+    assert_eq!(stored.len(), 1_501);
+    for line in &lines {
+        assert_eq!(
+            stored[line.id.as_str()],
+            [line.token.to_string()],
+            "the refused request was not written, and the rest are not written twice"
+        );
+    }
 }
 
 #[tokio::test]
-async fn a_terminated_connection_fails_the_call_and_a_same_token_retry_inserts_once() {
+async fn a_terminated_connection_is_unknown_and_a_same_token_retry_inserts_once() {
     let (_pg, port, pool) = migrated().await;
     let owners = SequentialTokens::shared(16);
     let producer = producer(port, &owners).await;
@@ -453,8 +464,8 @@ async fn a_terminated_connection_fails_the_call_and_a_same_token_retry_inserts_o
     let outcomes = outcomes.unwrap();
     assert_eq!(outcomes.len(), 50);
     for (index, outcome) in outcomes.iter().enumerate() {
-        let SubmitOutcome::Rejected(error) = outcome else {
-            panic!("request {index}: {outcome:?}");
+        let SubmitOutcome::Unknown(error) = outcome else {
+            panic!("a terminated session is not the request's fault, request {index}: {outcome:?}");
         };
         assert!(
             format!("{error:?}").contains("57P01"),
