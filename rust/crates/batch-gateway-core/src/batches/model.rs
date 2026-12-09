@@ -6,7 +6,12 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
-    batches::{completion_window::CompletionWindow, endpoint::Endpoint, metadata::Metadata},
+    batches::{
+        completion_window::CompletionWindow,
+        contracts::{DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, MIN_LIST_LIMIT},
+        endpoint::Endpoint,
+        metadata::Metadata,
+    },
     files::model::{FileExpiration, FileId},
     ids::{RandomError, RandomSource, is_token, random_token},
     pagination::Page,
@@ -271,11 +276,44 @@ pub struct BatchInfo {
     pub output_expires_after: Option<FileExpiration>,
 }
 
+/// A batch list page size within `1..=100`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchListLimit(u32);
+
+impl BatchListLimit {
+    /// The page size used when none is requested.
+    pub const DEFAULT: Self = Self(DEFAULT_LIST_LIMIT);
+
+    /// Validate a page size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidBatchListLimit`] outside `1..=100`.
+    pub fn new(limit: u32) -> Result<Self, InvalidBatchListLimit> {
+        if (MIN_LIST_LIMIT..=MAX_LIST_LIMIT).contains(&limit) {
+            Ok(Self(limit))
+        } else {
+            Err(InvalidBatchListLimit)
+        }
+    }
+
+    /// The page size.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// A page size is outside `1..=100`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("limit must be between 1 and 100")]
+pub struct InvalidBatchListLimit;
+
 /// List options for a tenant's batches, newest first by `(created_at, id)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchListQuery {
-    /// Page size. The wire contract bounds it to 1..=100.
-    pub limit: u32,
+    /// Page size.
+    pub limit: BatchListLimit,
     /// Batch after which the page begins, resolved within the tenant.
     pub after: Option<BatchId>,
 }
@@ -288,9 +326,23 @@ mod tests {
     use std::collections::HashSet;
 
     use crate::{
-        batches::model::{BatchId, BatchStatus, InvalidBatchId, InvalidBatchStatus},
+        batches::model::{
+            BatchId, BatchListLimit, BatchStatus, InvalidBatchId, InvalidBatchListLimit,
+            InvalidBatchStatus,
+        },
         ids::OpensslRandom,
     };
+
+    #[test]
+    fn list_limits_are_bounded() {
+        for limit in [1, 20, 100] {
+            assert_eq!(BatchListLimit::new(limit).unwrap().get(), limit);
+        }
+        for limit in [0, 101, u32::MAX] {
+            assert_eq!(BatchListLimit::new(limit), Err(InvalidBatchListLimit));
+        }
+        assert_eq!(BatchListLimit::DEFAULT.get(), 20);
+    }
 
     #[test]
     fn generated_batch_ids_parse_back() {

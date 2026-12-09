@@ -1,0 +1,393 @@
+//! The `api` role's axum adapter over [`batch_gateway_core::api`]: request
+//! ids, spans and metrics, owner resolution, body limits, streamed uploads
+//! and downloads, and conversion of neutral responses.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest as _, Multipart, Request, State, multipart::Field},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::Response,
+};
+use batch_gateway_core::{
+    api::{
+        owner::Tenancy,
+        response::{ApiBody, ApiResponse, ResponseHeader},
+        routes::{HttpMethod, MatchedRoute, Operation, RouteMatch, match_route, route_label},
+        service::Api,
+        upload::{FormError, FormPart, FormSource},
+    },
+    ids::{RandomSource, random_token},
+    owner::StateOwner,
+};
+use futures::{StreamExt as _, TryStreamExt as _};
+use tokio::time::Instant;
+use tower_http::request_id::{
+    MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
+};
+use tracing::Instrument as _;
+
+use crate::{
+    metrics::{Metrics, UNMATCHED_ROUTE},
+    telemetry::set_remote_parent,
+};
+
+/// Path of the liveness probe served on every listener.
+pub const HEALTH_PATH: &str = "/health";
+
+/// Request id header.
+const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Everything the API handlers share.
+#[derive(Clone)]
+pub struct ApiState {
+    /// The operations.
+    pub api: Arc<Api>,
+    /// Owner resolution.
+    pub tenancy: Arc<Tenancy>,
+    /// Metrics.
+    pub metrics: Metrics,
+    /// Deadline for producing the response head of a non-upload request.
+    pub request_timeout: Duration,
+    /// Largest JSON body in bytes.
+    pub max_json_body_bytes: u64,
+    /// Largest upload request body in bytes.
+    pub upload_body_limit: u64,
+    /// Source of generated request ids.
+    pub random: Arc<dyn RandomSource>,
+}
+
+/// The API router: every request is matched against the core route table.
+pub fn router(state: ApiState) -> Router {
+    let limit = usize::try_from(state.upload_body_limit).unwrap_or(usize::MAX);
+    let request_ids = RequestIds(Arc::clone(&state.random));
+    let metrics = state.metrics.clone();
+    Router::new()
+        .fallback(dispatch)
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(metrics, observe))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(request_ids))
+}
+
+/// Generates 32 hex character request ids for requests without one.
+#[derive(Clone)]
+struct RequestIds(Arc<dyn RandomSource>);
+
+impl MakeRequestId for RequestIds {
+    fn make_request_id<B>(&mut self, _request: &axum::http::Request<B>) -> Option<RequestId> {
+        let token = random_token(self.0.as_ref())
+            .inspect_err(|error| tracing::warn!(error = %error, "failed to generate a request id"))
+            .ok()?;
+        HeaderValue::from_str(&token).ok().map(RequestId::new)
+    }
+}
+
+/// Wrap a request in a span carrying its request id and remote trace
+/// parent, and record its metrics.
+pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Next) -> Response {
+    let method = method_label(request.method());
+    let path = request.uri().path();
+    let route = if path == HEALTH_PATH {
+        HEALTH_PATH
+    } else {
+        route_label(path).unwrap_or(UNMATCHED_ROUTE)
+    };
+    let request_id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let span = tracing::info_span!(
+        "http_request",
+        otel.name = %format_args!("{method} {route}"),
+        otel.kind = "server",
+        http.request.method = method,
+        http.route = route,
+        request_id = %request_id,
+        http.response.status_code = tracing::field::Empty,
+    );
+    set_remote_parent(&span, request.headers());
+    let _in_flight = metrics.request_started(method, route);
+    let started = Instant::now();
+    let response = next.run(request).instrument(span.clone()).await;
+    let status = response.status().as_u16();
+    let elapsed = started.elapsed();
+    span.record("http.response.status_code", status);
+    metrics.request_finished(method, route, status, elapsed);
+    tracing::info!(
+        parent: &span,
+        status,
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "request finished"
+    );
+    response
+}
+
+/// A bounded method label: standard methods by name, others as `OTHER`.
+fn method_label(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+/// Route a request through the core route table.
+async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    if path == HEALTH_PATH {
+        return to_response(health(method.as_str()), &state.metrics);
+    }
+    let route = match match_route(method.as_str(), &path) {
+        RouteMatch::Matched(route) => route,
+        RouteMatch::MethodNotAllowed { allow } => {
+            let response = ApiResponse::method_not_allowed(method.as_str(), &path, &allow);
+            return to_response(response, &state.metrics);
+        }
+        RouteMatch::NotFound => {
+            return to_response(
+                ApiResponse::unknown_route(method.as_str(), &path),
+                &state.metrics,
+            );
+        }
+    };
+    let owner = match state.tenancy.resolve(&header_pairs(request.headers())) {
+        Ok(owner) => owner,
+        Err(error) => return to_response(ApiResponse::error(error), &state.metrics),
+    };
+    let operation = route.operation;
+    let response = serve(&state, owner, route, request);
+    let response = if operation == Operation::CreateFile {
+        response.await
+    } else {
+        tokio::time::timeout(state.request_timeout, response)
+            .await
+            .unwrap_or_else(|_elapsed| ApiResponse::timed_out())
+    };
+    to_response(response, &state.metrics)
+}
+
+/// Serve a matched operation.
+async fn serve(
+    state: &ApiState,
+    owner: StateOwner,
+    route: MatchedRoute<'_>,
+    request: Request,
+) -> ApiResponse {
+    let api = state.api.as_ref();
+    let query = request.uri().query().map(str::to_owned);
+    let query = query.as_deref();
+    let id = route.raw_id.unwrap_or_default();
+    let owner = &owner;
+    match route.operation {
+        Operation::ListFiles => api.list_files(owner, query).await,
+        Operation::RetrieveFile => api.retrieve_file(owner, id).await,
+        Operation::DeleteFile => api.delete_file(owner, id).await,
+        Operation::DownloadFile => api.download_file(owner, id).await,
+        Operation::ListBatches => api.list_batches(owner, query).await,
+        Operation::RetrieveBatch => api.retrieve_batch(owner, id).await,
+        Operation::CancelBatch => api.cancel_batch(owner, id).await,
+        Operation::CreateBatch => {
+            let (parts, body) = request.into_parts();
+            match read_body(body, &parts.headers, state.max_json_body_bytes).await {
+                Ok(bytes) => {
+                    api.create_batch(owner, &bytes, &header_pairs(&parts.headers))
+                        .await
+                }
+                Err(error) => ApiResponse::error(error.to_http_error()),
+            }
+        }
+        Operation::CreateFile => create_file(state, owner.clone(), request).await,
+    }
+}
+
+/// The liveness answer: `GET` only.
+fn health(method: &str) -> ApiResponse {
+    if method == "GET" {
+        ApiResponse::json(200, &serde_json::json!({"status": "ok"}))
+    } else {
+        ApiResponse::method_not_allowed(method, HEALTH_PATH, &[HttpMethod::Get])
+    }
+}
+
+/// Stream a multipart upload into the Files service. The upload runs in its
+/// own task, so a client that goes away fails the body read and the
+/// session is aborted rather than dropped.
+async fn create_file(state: &ApiState, owner: StateOwner, request: Request) -> ApiResponse {
+    let limit = state.upload_body_limit;
+    let size_hint = content_length(request.headers());
+    if size_hint.is_some_and(|length| length > limit) {
+        return ApiResponse::payload_too_large(limit);
+    }
+    let multipart = match Multipart::from_request(request, &()).await {
+        Ok(multipart) => multipart,
+        Err(rejection) => {
+            return ApiResponse::error(FormError::Malformed(rejection.body_text()).to_http_error());
+        }
+    };
+    let api = Arc::clone(&state.api);
+    let form = AxumForm {
+        multipart,
+        metrics: state.metrics.clone(),
+        limit,
+    };
+    let upload = tokio::spawn(
+        async move { api.create_file(&owner, size_hint, form).await }.in_current_span(),
+    );
+    upload.await.unwrap_or_else(|error| {
+        tracing::error!(error = %error, "upload task failed");
+        ApiResponse::internal_error()
+    })
+}
+
+/// An axum multipart body as a [`FormSource`].
+struct AxumForm {
+    /// The parser.
+    multipart: Multipart,
+    /// Counts uploaded file bytes.
+    metrics: Metrics,
+    /// The body limit, for error messages.
+    limit: u64,
+}
+
+/// One part of an [`AxumForm`].
+struct AxumPart<'a> {
+    /// The part.
+    field: Field<'a>,
+    /// Counts uploaded file bytes.
+    metrics: &'a Metrics,
+    /// The body limit, for error messages.
+    limit: u64,
+}
+
+impl FormSource for AxumForm {
+    type Part<'a> = AxumPart<'a>;
+
+    async fn next_part(&mut self) -> Result<Option<Self::Part<'_>>, FormError> {
+        let limit = self.limit;
+        let field = self
+            .multipart
+            .next_field()
+            .await
+            .map_err(|error| form_error(&error, limit))?;
+        Ok(field.map(|field| AxumPart {
+            field,
+            metrics: &self.metrics,
+            limit,
+        }))
+    }
+}
+
+impl FormPart for AxumPart<'_> {
+    fn name(&self) -> Option<&str> {
+        self.field.name()
+    }
+
+    fn file_name(&self) -> Option<&str> {
+        self.field.file_name()
+    }
+
+    async fn chunk(&mut self) -> Result<Option<Bytes>, FormError> {
+        let chunk = self
+            .field
+            .chunk()
+            .await
+            .map_err(|error| form_error(&error, self.limit))?;
+        if let Some(bytes) = &chunk
+            && self.field.file_name().is_some()
+        {
+            self.metrics.uploaded(bytes.len());
+        }
+        Ok(chunk)
+    }
+}
+
+/// Classify a multipart failure.
+fn form_error(error: &axum::extract::multipart::MultipartError, limit: u64) -> FormError {
+    match error.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => FormError::TooLarge { limit },
+        StatusCode::BAD_REQUEST => FormError::Malformed(error.body_text()),
+        _ => FormError::Interrupted(error.body_text()),
+    }
+}
+
+/// Read a body of at most `limit` bytes.
+async fn read_body(body: Body, headers: &HeaderMap, limit: u64) -> Result<Vec<u8>, FormError> {
+    if content_length(headers).is_some_and(|length| length > limit) {
+        return Err(FormError::TooLarge { limit });
+    }
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| FormError::Interrupted(error.to_string()))?;
+        let total = u64::try_from(bytes.len().saturating_add(chunk.len())).unwrap_or(u64::MAX);
+        if total > limit {
+            return Err(FormError::TooLarge { limit });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// The `Content-Length` of a request, if present and numeric.
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+/// Request headers as `(name, value)` pairs.
+fn header_pairs(headers: &HeaderMap) -> Vec<(&str, &[u8])> {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect()
+}
+
+/// The axum response of a neutral response.
+pub fn to_response(response: ApiResponse, metrics: &Metrics) -> Response {
+    let body = match response.body {
+        ApiBody::Json(bytes) => Body::from(bytes),
+        ApiBody::File(content) => {
+            let metrics = metrics.clone();
+            Body::from_stream(content.inspect_ok(move |chunk| metrics.downloaded(chunk.len())))
+        }
+    };
+    let mut out = Response::new(body);
+    *out.status_mut() =
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    for (name, value) in response.headers {
+        match HeaderValue::from_str(&value) {
+            Ok(value) => {
+                out.headers_mut().insert(header_name(name), value);
+            }
+            Err(error) => {
+                tracing::error!(header = name.as_str(), error = %error, "dropped an invalid response header");
+            }
+        }
+    }
+    out
+}
+
+/// The axum name of a response header.
+const fn header_name(name: ResponseHeader) -> HeaderName {
+    match name {
+        ResponseHeader::ContentType => header::CONTENT_TYPE,
+        ResponseHeader::ContentLength => header::CONTENT_LENGTH,
+        ResponseHeader::ContentDisposition => header::CONTENT_DISPOSITION,
+        ResponseHeader::Allow => header::ALLOW,
+    }
+}

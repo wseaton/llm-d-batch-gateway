@@ -169,8 +169,10 @@ services:
       RUST_LOG: info
     volumes:
       - ./config/rust-gateway.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/difftest/sealing.key:/etc/batch-gateway/sealing.key:ro
     ports:
       - "127.0.0.1:${DIFFTEST_RUST_PORT:-18180}:8000"
+      - "127.0.0.1:${DIFFTEST_RUST_OBS_PORT:-18181}:9090"
     depends_on:
       postgres:
         condition: service_healthy

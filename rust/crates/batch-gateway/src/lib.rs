@@ -1,2 +1,12 @@
-//! Axum routers, handlers, configuration, roles, metrics and tracing for the `batch-gateway`
-//! binary.
+//! The `batch-gateway` binary's library: configuration, the axum adapter of
+//! the API role, the observability listener, the gc role, metrics, tracing
+//! and process lifecycle.
+
+pub mod app;
+pub mod config;
+pub mod gc;
+pub mod http;
+pub mod metrics;
+pub mod observability;
+pub mod shutdown;
+pub mod telemetry;

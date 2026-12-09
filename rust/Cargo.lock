@@ -296,22 +296,18 @@ name = "batch-gateway"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "batch-gateway-core",
  "batch-gateway-postgres",
- "batch-gateway-worker",
  "bytes",
  "clap",
  "futures",
- "llm-d-async-producer",
- "native-tls",
- "object_store",
- "openssl",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "prometheus",
- "redis",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
@@ -320,8 +316,9 @@ dependencies = [
  "tokio",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
- "utoipa",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -371,6 +368,7 @@ dependencies = [
  "futures",
  "llm-d-async-producer",
  "object_store",
+ "redis",
  "serde",
  "serde_json",
  "sqlx",
@@ -3758,6 +3756,22 @@ dependencies = [
  "log",
  "once_cell",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-opentelemetry"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a904802a1b902f43638b677ff2a650847e3b4404101b6c586d648e8c1e3e8fe"
+dependencies = [
+ "js-sys",
+ "opentelemetry",
+ "smallvec",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+ "tracing-subscriber",
+ "web-time",
 ]
 
 [[package]]

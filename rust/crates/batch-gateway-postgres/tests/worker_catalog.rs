@@ -1,0 +1,1377 @@
+//! The Postgres worker catalog against a real Postgres: claims, leases,
+//! epoch and status fencing, every transition, finalization attempts, every
+//! ledger statement, first-wins checkpoints under concurrency, cleanup
+//! sweeps, constraints and index use.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers outside #[test] functions fail loudly"
+)]
+
+mod common;
+
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+use batch_gateway_core::{
+    batches::{
+        catalog::{BatchCatalog as _, NewBatch},
+        ledger::{
+            BATCH_CANCELLED, BATCH_EXPIRED, BatchLedger as _, BatchRequestId, DispatchToken,
+            Enqueued, FinishedKind, LedgerProgress, LedgerSummary, LineOutcome, LineResult,
+            NewLine, ResponseBody, TokenAssignment,
+        },
+        model::{BatchErrorEntry, BatchId, BatchStatus, RequestCounts},
+        ownership::{
+            BatchLease, BatchOwnership as _, BatchResults, OwnedBatch, OwnershipError,
+            TerminalStatus, Transition, WorkerId,
+        },
+    },
+    ids::OpensslRandom,
+    owner::StateOwner,
+    sealing::SealedBytes,
+};
+use batch_gateway_postgres::{
+    batches::{
+        PostgresBatchCatalog,
+        schema::batches_table,
+        worker::{
+            PostgresWorkerCatalog,
+            schema::{WORKER_SCHEMA_VERSION, initialize_worker_schema, worker_version_table},
+        },
+    },
+    schema::SchemaError,
+};
+use common::{Postgres, fid, owner};
+use sqlx::AssertSqlSafe;
+use tokio::task::JoinSet;
+
+const TTL: Duration = Duration::from_secs(60);
+
+fn bid(n: u32) -> BatchId {
+    format!("batch_{n:032x}").parse().unwrap()
+}
+
+fn worker() -> WorkerId {
+    WorkerId::generate(&OpensslRandom).unwrap()
+}
+
+fn token() -> DispatchToken {
+    DispatchToken::generate(&OpensslRandom).unwrap()
+}
+
+/// Both catalogs over one fresh batches table.
+struct Harness {
+    pg: Postgres,
+    batches: PostgresBatchCatalog,
+    worker: Arc<PostgresWorkerCatalog>,
+    alice: StateOwner,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let pg = Postgres::start().await;
+        let table = batches_table(&pg.table_name("batches")).unwrap();
+        let batches = PostgresBatchCatalog::new(pg.db.clone(), table.clone())
+            .await
+            .unwrap();
+        let worker = Arc::new(
+            PostgresWorkerCatalog::new(pg.db.clone(), table)
+                .await
+                .unwrap(),
+        );
+        Self {
+            pg,
+            batches,
+            worker,
+            alice: owner("t1", "alice"),
+        }
+    }
+
+    fn table(&self) -> String {
+        self.batches.table().as_str().to_owned()
+    }
+
+    /// Create batch `n` with window `window`.
+    async fn create(&self, n: u32, window: &str) {
+        self.batches
+            .create(&NewBatch {
+                id: bid(n),
+                owner: self.alice.clone(),
+                endpoint: "/v1/chat/completions".parse().unwrap(),
+                input_file_id: fid(n),
+                completion_window: window.parse().unwrap(),
+                metadata: None,
+                output_expires_after: None,
+                sealed_headers: SealedBytes::from_stored(format!("sealed-{n}").into_bytes()),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Run SQL; `{b}` is the batches table and `{r}` its ledger.
+    async fn exec(&self, sql: &str) {
+        let table = self.table();
+        sqlx::raw_sql(AssertSqlSafe(
+            sql.replace("{b}", &table)
+                .replace("{r}", &format!("{table}_req")),
+        ))
+        .execute(&self.pg.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Run SQL and report whether it succeeded.
+    async fn try_exec(&self, sql: &str) -> bool {
+        let table = self.table();
+        sqlx::raw_sql(AssertSqlSafe(
+            sql.replace("{b}", &table)
+                .replace("{r}", &format!("{table}_req")),
+        ))
+        .execute(&self.pg.pool)
+        .await
+        .is_ok()
+    }
+
+    /// `(status, worker_id, epoch, completed, failed, has headers)` of `id`.
+    async fn row(&self, id: &BatchId) -> (String, Option<String>, i64, i64, i64, bool) {
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT status, worker_id, epoch, completed_requests, failed_requests, \
+                    pass_through_headers IS NOT NULL FROM {} WHERE id = $1",
+            self.table()
+        )))
+        .bind(id.as_str())
+        .fetch_one(&self.pg.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Claim exactly the batches `expected`, in that order.
+    async fn claim(&self, worker: &WorkerId, limit: u32) -> Vec<OwnedBatch> {
+        self.worker.claim(worker, TTL, limit).await.unwrap()
+    }
+
+    /// Create batch `n`, claim it alone and start it with `lines` lines.
+    async fn started(&self, n: u32, lines: u64) -> BatchLease {
+        self.create(n, "24h").await;
+        let w = worker();
+        let claimed = self.claim(&w, 100).await;
+        let owned = claimed
+            .into_iter()
+            .find(|owned| owned.info.id == bid(n))
+            .unwrap();
+        self.worker
+            .insert_lines(&bid(n), &new_lines(n, lines))
+            .await
+            .unwrap();
+        self.worker
+            .transition(&owned.lease, &Transition::Start { total: lines })
+            .await
+            .unwrap();
+        owned.lease
+    }
+}
+
+fn new_lines(n: u32, count: u64) -> Vec<NewLine> {
+    (0..count)
+        .map(|ordinal| NewLine {
+            ordinal,
+            custom_id: format!("c{ordinal}"),
+            request_id: BatchRequestId::derive(&bid(n), &format!("c{ordinal}")),
+            model: (ordinal % 2 == 0).then(|| "m".to_owned()),
+        })
+        .collect()
+}
+
+fn ok(body: &str) -> LineOutcome {
+    LineOutcome::Response {
+        status_code: 200,
+        request_id: "up".to_owned(),
+        body: ResponseBody::Inline(body.as_bytes().to_vec().into()),
+    }
+}
+
+fn failed(status_code: u16) -> LineOutcome {
+    LineOutcome::Response {
+        status_code,
+        request_id: "up".to_owned(),
+        body: ResponseBody::Inline(b"{\"error\":{}}".to_vec().into()),
+    }
+}
+
+fn error(code: &str) -> LineOutcome {
+    LineOutcome::Error {
+        code: code.to_owned(),
+        message: format!("{code} happened"),
+    }
+}
+
+/// Assign a token to every pending line of `batch` and enqueue them.
+async fn enqueue_all(h: &Harness, batch: &BatchId) -> Vec<(BatchRequestId, DispatchToken)> {
+    let lines = h.worker.dispatchable(batch, None, 10_000).await.unwrap();
+    let assignments: Vec<TokenAssignment> = lines
+        .iter()
+        .map(|line| TokenAssignment {
+            ordinal: line.ordinal,
+            current: None,
+            next: token(),
+        })
+        .collect();
+    let assigned = h.worker.assign(batch, &assignments).await.unwrap();
+    assert_eq!(assigned.len(), lines.len());
+    let enqueued: Vec<Enqueued> = assignments
+        .iter()
+        .map(|a| Enqueued {
+            ordinal: a.ordinal,
+            token: a.next.clone(),
+        })
+        .collect();
+    h.worker.mark_enqueued(batch, &enqueued).await.unwrap();
+    lines
+        .into_iter()
+        .zip(assignments)
+        .map(|(line, a)| (line.request_id, a.next))
+        .collect()
+}
+
+#[tokio::test]
+async fn claims_take_unowned_batches_earliest_deadline_first() {
+    let h = Harness::new().await;
+    h.create(1, "48h").await;
+    h.create(2, "1h").await;
+    h.create(3, "24h").await;
+    h.create(4, "24h").await;
+    h.exec("UPDATE {b} SET status = 'completed', completed_at = created_at WHERE id = 'batch_00000000000000000000000000000004'").await;
+    let w = worker();
+    let claimed = h.claim(&w, 2).await;
+    let ids: Vec<BatchId> = claimed.iter().map(|o| o.info.id.clone()).collect();
+    assert_eq!(ids, [bid(2), bid(3)]);
+    for owned in &claimed {
+        assert_eq!(owned.lease.worker, w);
+        assert_eq!(owned.lease.epoch, 1);
+        assert_eq!(owned.owner, h.alice);
+        assert_eq!(
+            owned.sealed_headers.as_ref().unwrap().as_bytes(),
+            format!(
+                "sealed-{}",
+                u32::from_str_radix(&owned.info.id.as_str()[6..], 16).unwrap()
+            )
+            .as_bytes()
+        );
+        assert!(owned.clock >= owned.info.timestamps.created_at);
+        let (_, worker_id, epoch, ..) = h.row(&owned.info.id).await;
+        assert_eq!((worker_id.as_deref(), epoch), (Some(w.as_str()), 1));
+    }
+    let lease: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT lease_expires_at - extract(epoch FROM now())::bigint FROM {} WHERE id = $1",
+        h.table()
+    )))
+    .bind(bid(2).as_str())
+    .fetch_one(&h.pg.pool)
+    .await
+    .unwrap();
+    assert!((59..=60).contains(&lease.unwrap()), "{lease:?}");
+    let rest = h.claim(&worker(), 10).await;
+    assert_eq!(
+        rest.iter().map(|o| o.info.id.clone()).collect::<Vec<_>>(),
+        [bid(1)],
+        "owned and terminal batches are not claimed"
+    );
+    assert!(h.claim(&worker(), 10).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_claims_are_disjoint() {
+    let h = Harness::new().await;
+    for n in 0..60 {
+        h.create(n, "24h").await;
+    }
+    let mut tasks = JoinSet::new();
+    for _ in 0..6 {
+        let catalog = Arc::clone(&h.worker);
+        tasks.spawn(async move {
+            let w = worker();
+            catalog.claim(&w, TTL, 15).await.unwrap()
+        });
+    }
+    let mut seen = BTreeSet::new();
+    let mut total = 0;
+    while let Some(claimed) = tasks.join_next().await {
+        for owned in claimed.unwrap() {
+            total += 1;
+            assert!(
+                seen.insert(owned.info.id.clone()),
+                "claimed twice: {}",
+                owned.info.id
+            );
+        }
+    }
+    let rest = h.claim(&worker(), 100).await;
+    for owned in rest {
+        total += 1;
+        assert!(seen.insert(owned.info.id));
+    }
+    assert_eq!(total, 60);
+    assert_eq!(seen.len(), 60);
+}
+
+#[tokio::test]
+async fn lapsed_leases_are_taken_over_and_the_old_owner_is_fenced() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let (first, second) = (worker(), worker());
+    let old = h.claim(&first, 1).await.remove(0).lease;
+    assert!(
+        h.claim(&second, 1).await.is_empty(),
+        "a live lease is respected"
+    );
+    h.exec("UPDATE {b} SET lease_expires_at = extract(epoch FROM now())::bigint - 1")
+        .await;
+    let new = h.claim(&second, 1).await.remove(0).lease;
+    assert_eq!(new.epoch, 2);
+    assert_eq!(new.worker, second);
+
+    assert!(matches!(
+        h.worker.renew(&old, TTL).await,
+        Err(OwnershipError::Lost)
+    ));
+    assert!(matches!(
+        h.worker
+            .transition(&old, &Transition::Start { total: 1 })
+            .await,
+        Err(OwnershipError::Lost)
+    ));
+    assert!(matches!(
+        h.worker.release(&old).await,
+        Err(OwnershipError::Lost)
+    ));
+    assert!(matches!(
+        h.worker.begin_finalize_attempt(&old).await,
+        Err(OwnershipError::Lost)
+    ));
+    let stale_same_worker = BatchLease {
+        worker: second.clone(),
+        epoch: 1,
+        ..new.clone()
+    };
+    assert!(matches!(
+        h.worker
+            .transition(&stale_same_worker, &Transition::Start { total: 1 })
+            .await,
+        Err(OwnershipError::Lost)
+    ));
+    assert_eq!(h.row(&bid(1)).await.0, "validating");
+
+    let status = h.worker.renew(&new, TTL).await.unwrap();
+    assert_eq!(status.status, BatchStatus::Validating);
+    h.worker.release(&new).await.unwrap();
+    assert_eq!(h.row(&bid(1)).await.1, None);
+    assert_eq!(h.row(&bid(1)).await.2, 3, "release bumps the epoch");
+    assert!(matches!(
+        h.worker.renew(&new, TTL).await,
+        Err(OwnershipError::Lost)
+    ));
+    let again = h.claim(&first, 1).await.remove(0).lease;
+    assert_eq!(again.epoch, 4);
+}
+
+#[tokio::test]
+async fn transitions_are_fenced_on_status() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let lease = h.claim(&worker(), 1).await.remove(0).lease;
+    assert!(matches!(
+        h.worker.transition(&lease, &Transition::Finalize).await,
+        Err(OwnershipError::StatusChanged {
+            status: BatchStatus::Validating
+        })
+    ));
+    h.batches.request_cancel(&h.alice, &bid(1)).await.unwrap();
+    assert!(matches!(
+        h.worker
+            .transition(&lease, &Transition::Start { total: 3 })
+            .await,
+        Err(OwnershipError::StatusChanged {
+            status: BatchStatus::Cancelling
+        })
+    ));
+    let renewed = h.worker.renew(&lease, TTL).await.unwrap();
+    assert_eq!(renewed.status, BatchStatus::Cancelling);
+    let cancelled = h
+        .worker
+        .transition(
+            &lease,
+            &Transition::Cancel {
+                results: BatchResults::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, BatchStatus::Cancelled);
+    assert!(cancelled.timestamps.cancelled_at >= cancelled.timestamps.cancelling_at);
+    let (status, worker_id, epoch, _, _, headers) = h.row(&bid(1)).await;
+    assert_eq!(
+        (status.as_str(), worker_id, epoch, headers),
+        ("cancelled", None, 2, false)
+    );
+    assert!(matches!(
+        h.worker.renew(&lease, TTL).await,
+        Err(OwnershipError::Lost)
+    ));
+    assert!(matches!(
+        h.worker.transition(&lease, &Transition::Finalize).await,
+        Err(OwnershipError::Lost)
+    ));
+}
+
+#[tokio::test]
+async fn every_transition_writes_its_status_and_timestamps() {
+    let h = Harness::new().await;
+    let h = &h;
+    let run = |n: u32| async move {
+        h.create(n, "24h").await;
+        h.claim(&worker(), 1).await.remove(0).lease
+    };
+
+    let lease = run(1).await;
+    let failed = h
+        .worker
+        .transition(
+            &lease,
+            &Transition::Fail {
+                errors: vec![BatchErrorEntry {
+                    code: "invalid_json_line".to_owned(),
+                    message: "bad \u{0} line".to_owned(),
+                    param: None,
+                    line: Some(4),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status, BatchStatus::Failed);
+    assert!(failed.timestamps.failed_at.is_some());
+    assert_eq!(failed.errors[0].message, "bad \u{fffd} line");
+    assert_eq!(failed.errors[0].line, Some(4));
+    let (_, worker_id, _, _, _, headers) = h.row(&bid(1)).await;
+    assert_eq!((worker_id, headers), (None, false));
+
+    let lease = run(2).await;
+    let expired = h
+        .worker
+        .transition(&lease, &Transition::ExpireUnstarted)
+        .await
+        .unwrap();
+    assert_eq!(expired.status, BatchStatus::Expired);
+    assert!(expired.timestamps.expired_at.is_some());
+    assert_eq!(expired.timestamps.in_progress_at, None);
+
+    for (n, terminal) in [(3, TerminalStatus::Completed), (4, TerminalStatus::Expired)] {
+        let lease = run(n).await;
+        let started = h
+            .worker
+            .transition(&lease, &Transition::Start { total: 5 })
+            .await
+            .unwrap();
+        assert_eq!(started.status, BatchStatus::InProgress);
+        assert_eq!(started.request_counts.total, 5);
+        assert!(started.timestamps.in_progress_at >= Some(started.timestamps.created_at));
+        let finalizing = h
+            .worker
+            .transition(&lease, &Transition::Finalize)
+            .await
+            .unwrap();
+        assert!(finalizing.timestamps.finalizing_at >= started.timestamps.in_progress_at);
+        let results = BatchResults {
+            output_file_id: Some(fid(100 + n)),
+            error_file_id: (n == 4).then(|| fid(200 + n)),
+            counts: RequestCounts {
+                total: 5,
+                completed: 4,
+                failed: 1,
+            },
+        };
+        let done = h
+            .worker
+            .transition(
+                &lease,
+                &Transition::Finish {
+                    status: terminal,
+                    results: results.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            done.status,
+            match terminal {
+                TerminalStatus::Completed => BatchStatus::Completed,
+                TerminalStatus::Expired => BatchStatus::Expired,
+            }
+        );
+        assert_eq!(done.output_file_id, results.output_file_id);
+        assert_eq!(done.error_file_id, results.error_file_id);
+        assert_eq!(done.request_counts, results.counts);
+        let (_, worker_id, epoch, ..) = h.row(&bid(n)).await;
+        assert_eq!((worker_id, epoch), (None, 2));
+    }
+
+    let lease = run(5).await;
+    assert!(matches!(
+        h.worker
+            .transition(
+                &lease,
+                &Transition::Cancel {
+                    results: BatchResults::default()
+                }
+            )
+            .await,
+        Err(OwnershipError::StatusChanged {
+            status: BatchStatus::Validating
+        })
+    ));
+}
+
+#[tokio::test]
+async fn timestamps_never_run_backwards() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let lease = h.claim(&worker(), 1).await.remove(0).lease;
+    h.exec("UPDATE {b} SET created_at = created_at + 100, expires_at = expires_at + 100")
+        .await;
+    let started = h
+        .worker
+        .transition(&lease, &Transition::Start { total: 1 })
+        .await
+        .unwrap();
+    assert_eq!(
+        started.timestamps.in_progress_at,
+        Some(started.timestamps.created_at),
+        "a clock behind the creation time stamps the creation time"
+    );
+    h.batches.request_cancel(&h.alice, &bid(1)).await.unwrap();
+    let cancelled = h
+        .worker
+        .transition(
+            &lease,
+            &Transition::Cancel {
+                results: BatchResults::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let at = cancelled.timestamps;
+    assert!(at.cancelling_at >= at.in_progress_at);
+    assert!(at.cancelled_at >= at.cancelling_at);
+}
+
+#[tokio::test]
+async fn cancelling_and_expired_batches_without_a_live_owner_are_claimed() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    h.create(2, "24h").await;
+    let w = worker();
+    let leases: Vec<BatchLease> = h.claim(&w, 2).await.into_iter().map(|o| o.lease).collect();
+    h.batches.request_cancel(&h.alice, &bid(1)).await.unwrap();
+    h.exec("UPDATE {b} SET lease_expires_at = 1, created_at = 1, expires_at = 2")
+        .await;
+    let taken = h.claim(&worker(), 10).await;
+    let statuses: Vec<(BatchId, BatchStatus)> = taken
+        .iter()
+        .map(|o| (o.info.id.clone(), o.info.status))
+        .collect();
+    assert_eq!(statuses.len(), 2);
+    assert!(statuses.contains(&(bid(1), BatchStatus::Cancelling)));
+    assert!(statuses.contains(&(bid(2), BatchStatus::Validating)));
+    for owned in &taken {
+        assert!(owned.clock >= owned.info.timestamps.expires_at);
+        assert_eq!(owned.lease.epoch, 2);
+    }
+    for lease in leases {
+        assert!(matches!(
+            h.worker.renew(&lease, TTL).await,
+            Err(OwnershipError::Lost)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn finalization_attempts_are_fenced_and_swept_after_grace() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let lease = h.claim(&worker(), 1).await.remove(0).lease;
+    assert!(matches!(
+        h.worker.begin_finalize_attempt(&lease).await,
+        Err(OwnershipError::StatusChanged {
+            status: BatchStatus::Validating
+        })
+    ));
+    h.worker
+        .transition(&lease, &Transition::Start { total: 1 })
+        .await
+        .unwrap();
+    h.worker
+        .transition(&lease, &Transition::Finalize)
+        .await
+        .unwrap();
+    h.worker.begin_finalize_attempt(&lease).await.unwrap();
+    h.worker.begin_finalize_attempt(&lease).await.unwrap();
+    assert!(
+        h.worker
+            .stale_finalize_attempts(Duration::ZERO, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "attempts of running batches are never stale"
+    );
+    h.worker
+        .transition(
+            &lease,
+            &Transition::Finish {
+                status: TerminalStatus::Completed,
+                results: BatchResults {
+                    output_file_id: Some(fid(9)),
+                    error_file_id: None,
+                    counts: RequestCounts {
+                        total: 1,
+                        completed: 1,
+                        failed: 0,
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        h.worker
+            .stale_finalize_attempts(Duration::from_secs(3_600), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "fresh attempts wait out the grace period"
+    );
+    h.exec("UPDATE {b}_fin SET started_at = started_at - 10")
+        .await;
+    let stale = h
+        .worker
+        .stale_finalize_attempts(Duration::from_secs(5), 10)
+        .await
+        .unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].batch, bid(1));
+    assert_eq!(stale[0].epoch, lease.epoch);
+    assert_eq!(stale[0].owner, h.alice);
+    assert_eq!(stale[0].output_file_id, Some(fid(9)));
+    assert_eq!(stale[0].error_file_id, None);
+    h.worker
+        .end_finalize_attempt(&bid(1), lease.epoch)
+        .await
+        .unwrap();
+    assert!(
+        h.worker
+            .stale_finalize_attempts(Duration::ZERO, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let lease = h.claim(&worker(), 1).await.remove(0).lease;
+    let lines = new_lines(1, 5);
+    h.worker.insert_lines(&bid(1), &lines[..3]).await.unwrap();
+    h.worker.insert_lines(&bid(1), &lines).await.unwrap();
+    let mut changed = lines.clone();
+    changed[0].custom_id = "other".to_owned();
+    h.worker.insert_lines(&bid(1), &changed).await.unwrap();
+    h.worker.insert_lines(&bid(1), &[]).await.unwrap();
+    let pending = h.worker.dispatchable(&bid(1), None, 10).await.unwrap();
+    assert_eq!(pending.len(), 5);
+    assert_eq!(pending[0].request_id, lines[0].request_id);
+    assert_eq!(pending[0].model.as_deref(), Some("m"));
+    assert_eq!(pending[1].model, None);
+    assert!(pending.iter().all(|l| l.token.is_none() && l.attempts == 0));
+
+    let early = TokenAssignment {
+        ordinal: 0,
+        current: None,
+        next: token(),
+    };
+    assert!(
+        h.worker
+            .assign(&bid(1), std::slice::from_ref(&early))
+            .await
+            .unwrap()
+            .is_empty(),
+        "no tokens while validating"
+    );
+    h.worker
+        .transition(&lease, &Transition::Start { total: 5 })
+        .await
+        .unwrap();
+    let (t0, t1, t2) = (token(), token(), token());
+    let assigned = h
+        .worker
+        .assign(
+            &bid(1),
+            &[
+                TokenAssignment {
+                    ordinal: 0,
+                    current: None,
+                    next: t0.clone(),
+                },
+                TokenAssignment {
+                    ordinal: 1,
+                    current: None,
+                    next: t1.clone(),
+                },
+                TokenAssignment {
+                    ordinal: 1,
+                    current: Some(token()),
+                    next: token(),
+                },
+                TokenAssignment {
+                    ordinal: 9,
+                    current: None,
+                    next: token(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(assigned, [0, 1]);
+    assert!(
+        h.worker
+            .assign(
+                &bid(1),
+                &[TokenAssignment {
+                    ordinal: 0,
+                    current: None,
+                    next: token()
+                }]
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "an assigned line keeps its token"
+    );
+    let window = h.worker.dispatchable(&bid(1), Some(0), 2).await.unwrap();
+    assert_eq!(
+        window.iter().map(|l| l.ordinal).collect::<Vec<_>>(),
+        [1, 2],
+        "pending and assigned lines interleave in ordinal order"
+    );
+    assert_eq!(window[0].token.as_ref(), Some(&t1));
+    assert_eq!(window[0].attempts, 1);
+
+    assert_eq!(
+        h.worker
+            .mark_enqueued(
+                &bid(1),
+                &[
+                    Enqueued {
+                        ordinal: 0,
+                        token: t0.clone()
+                    },
+                    Enqueued {
+                        ordinal: 1,
+                        token: token()
+                    },
+                    Enqueued {
+                        ordinal: 2,
+                        token: t2.clone()
+                    },
+                ],
+            )
+            .await
+            .unwrap(),
+        1,
+        "only a line holding the submitted token moves"
+    );
+    let retoken = token();
+    assert_eq!(
+        h.worker
+            .assign(
+                &bid(1),
+                &[TokenAssignment {
+                    ordinal: 1,
+                    current: Some(t1.clone()),
+                    next: retoken.clone(),
+                }],
+            )
+            .await
+            .unwrap(),
+        [1]
+    );
+    let line = h.worker.dispatchable(&bid(1), Some(0), 1).await.unwrap();
+    assert_eq!(line[0].token.as_ref(), Some(&retoken));
+    assert_eq!(line[0].attempts, 2);
+    assert_eq!(
+        h.worker.progress(&bid(1)).await.unwrap(),
+        LedgerProgress {
+            pending: 3,
+            assigned: 1,
+            enqueued: 1,
+        }
+    );
+    let submitted = h.worker.submitted(&bid(1), None, 10).await.unwrap();
+    assert_eq!(
+        submitted,
+        [
+            (0, lines[0].request_id.clone()),
+            (1, lines[1].request_id.clone())
+        ]
+    );
+    assert_eq!(
+        h.worker
+            .submitted(&bid(1), Some(0), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_record_the_first_result_once() {
+    let h = Harness::new().await;
+    h.started(1, 6).await;
+    let keys = enqueue_all(&h, &bid(1)).await;
+    let result = |i: usize, outcome: LineOutcome| LineResult {
+        request_id: keys[i].0.clone(),
+        token: keys[i].1.clone(),
+        outcome,
+    };
+    let recorded = h
+        .worker
+        .checkpoint(&[
+            result(0, ok("{\"n\":0}")),
+            result(1, failed(500)),
+            result(0, ok("{\"n\":\"dup\"}")),
+            LineResult {
+                token: token(),
+                ..result(2, ok("{}"))
+            },
+            LineResult {
+                request_id: BatchRequestId::derive(&bid(99), "x"),
+                ..result(3, ok("{}"))
+            },
+            result(3, error("DEADLINE_EXCEEDED")),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(recorded, [true, true, false, false, false, true]);
+    let (_, _, _, completed, failed_count, _) = h.row(&bid(1)).await;
+    assert_eq!((completed, failed_count), (1, 2));
+    assert_eq!(
+        h.worker
+            .checkpoint(&[result(0, ok("{\"late\":1}")), result(4, failed(429))])
+            .await
+            .unwrap(),
+        [false, true]
+    );
+    assert_eq!(
+        h.worker
+            .locate(&[
+                keys[0].clone(),
+                keys[5].clone(),
+                (keys[5].0.clone(), token())
+            ])
+            .await
+            .unwrap(),
+        [None, Some(bid(1)), None]
+    );
+    assert_eq!(h.worker.checkpoint(&[]).await.unwrap(), Vec::<bool>::new());
+
+    let responses = h
+        .worker
+        .finished(&bid(1), FinishedKind::Responses, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        responses.iter().map(|l| l.ordinal).collect::<Vec<_>>(),
+        [0, 1, 4]
+    );
+    assert_eq!(responses[0].outcome, ok("{\"n\":0}"));
+    assert_eq!(responses[0].custom_id, "c0");
+    assert_eq!(responses[0].request_id, keys[0].0);
+    let errors = h
+        .worker
+        .finished(&bid(1), FinishedKind::Errors, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].outcome, error("DEADLINE_EXCEEDED"));
+    let page = h
+        .worker
+        .finished(&bid(1), FinishedKind::Responses, Some(0), 1)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].ordinal, 1);
+    assert_eq!(
+        h.worker.summary(&bid(1)).await.unwrap(),
+        LedgerSummary {
+            total: 6,
+            responses: 3,
+            errors: 1,
+            completed: 1,
+            expired: 0,
+        }
+    );
+}
+
+#[tokio::test]
+async fn spilled_bodies_are_recorded_by_key() {
+    let h = Harness::new().await;
+    h.started(1, 1).await;
+    let keys = enqueue_all(&h, &bid(1)).await;
+    let spilled = LineOutcome::Response {
+        status_code: 200,
+        request_id: "up".to_owned(),
+        body: ResponseBody::Spilled("spill/batch/key".to_owned()),
+    };
+    h.worker
+        .checkpoint(&[LineResult {
+            request_id: keys[0].0.clone(),
+            token: keys[0].1.clone(),
+            outcome: spilled.clone(),
+        }])
+        .await
+        .unwrap();
+    let lines = h
+        .worker
+        .finished(&bid(1), FinishedKind::Responses, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(lines[0].outcome, spilled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_checkpoints_count_every_line_once() {
+    let h = Harness::new().await;
+    h.started(1, 200).await;
+    h.started(2, 200).await;
+    let mut keys = enqueue_all(&h, &bid(1)).await;
+    keys.extend(enqueue_all(&h, &bid(2)).await);
+    let mut tasks = JoinSet::new();
+    for task in 0..8 {
+        let catalog = Arc::clone(&h.worker);
+        let results: Vec<LineResult> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 4 == task % 4)
+            .map(|(i, (request_id, token))| LineResult {
+                request_id: request_id.clone(),
+                token: token.clone(),
+                outcome: if i % 3 == 0 { failed(500) } else { ok("{}") },
+            })
+            .collect();
+        tasks.spawn(async move {
+            let mut recorded = 0;
+            for chunk in results.chunks(25) {
+                recorded += catalog
+                    .checkpoint(chunk)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|r| *r)
+                    .count();
+            }
+            recorded
+        });
+    }
+    let mut recorded = 0;
+    while let Some(count) = tasks.join_next().await {
+        recorded += count.unwrap();
+    }
+    assert_eq!(recorded, 400, "each line is recorded by exactly one call");
+    for n in [1, 2] {
+        let summary = h.worker.summary(&bid(n)).await.unwrap();
+        let (_, _, _, completed, failed_count, _) = h.row(&bid(n)).await;
+        assert_eq!(summary.responses, 200);
+        assert_eq!(
+            (completed, failed_count),
+            (
+                i64::try_from(summary.completed).unwrap(),
+                i64::try_from(summary.failed()).unwrap()
+            )
+        );
+        assert_eq!(completed + failed_count, 200);
+    }
+}
+
+#[tokio::test]
+async fn unfinished_lines_are_failed_in_bulk() {
+    let h = Harness::new().await;
+    let lease = h.started(1, 5).await;
+    let keys = enqueue_all(&h, &bid(1)).await;
+    h.worker
+        .checkpoint(&[LineResult {
+            request_id: keys[0].0.clone(),
+            token: keys[0].1.clone(),
+            outcome: ok("{}"),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        h.worker
+            .fail_lines(&bid(1), &[0, 1, 7], "model_not_found", "no route")
+            .await
+            .unwrap(),
+        1
+    );
+    h.batches.request_cancel(&h.alice, &bid(1)).await.unwrap();
+    assert_eq!(
+        h.worker
+            .fail_unfinished(&bid(1), BATCH_CANCELLED, "cancelled")
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        h.worker
+            .fail_unfinished(&bid(1), BATCH_CANCELLED, "cancelled")
+            .await
+            .unwrap(),
+        0
+    );
+    let (_, _, _, completed, failed_count, _) = h.row(&bid(1)).await;
+    assert_eq!((completed, failed_count), (1, 4));
+    assert_eq!(
+        h.worker.progress(&bid(1)).await.unwrap(),
+        LedgerProgress::default()
+    );
+    assert_eq!(
+        h.worker
+            .checkpoint(&[LineResult {
+                request_id: keys[2].0.clone(),
+                token: keys[2].1.clone(),
+                outcome: ok("{}"),
+            }])
+            .await
+            .unwrap(),
+        [false],
+        "a line failed by its owner ignores later results"
+    );
+    let errors = h
+        .worker
+        .finished(&bid(1), FinishedKind::Errors, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        errors
+            .iter()
+            .map(|l| (l.ordinal, l.outcome.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                1,
+                LineOutcome::Error {
+                    code: "model_not_found".to_owned(),
+                    message: "no route".to_owned()
+                }
+            ),
+            (
+                2,
+                LineOutcome::Error {
+                    code: BATCH_CANCELLED.to_owned(),
+                    message: "cancelled".to_owned()
+                }
+            ),
+            (
+                3,
+                LineOutcome::Error {
+                    code: BATCH_CANCELLED.to_owned(),
+                    message: "cancelled".to_owned()
+                }
+            ),
+            (
+                4,
+                LineOutcome::Error {
+                    code: BATCH_CANCELLED.to_owned(),
+                    message: "cancelled".to_owned()
+                }
+            ),
+        ]
+    );
+    h.worker
+        .transition(
+            &lease,
+            &Transition::Cancel {
+                results: BatchResults::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.worker
+            .fail_unfinished(&bid(1), BATCH_EXPIRED, "late")
+            .await
+            .unwrap(),
+        0
+    );
+
+    let other = h.started(2, 2).await;
+    h.worker
+        .fail_unfinished(&bid(2), BATCH_EXPIRED, "late")
+        .await
+        .unwrap();
+    assert_eq!(h.worker.summary(&bid(2)).await.unwrap().expired, 2);
+    drop(other);
+}
+
+#[tokio::test]
+async fn ledger_writes_stop_once_the_batch_is_terminal() {
+    let h = Harness::new().await;
+    let lease = h.started(1, 2).await;
+    let keys = enqueue_all(&h, &bid(1)).await;
+    h.worker
+        .transition(&lease, &Transition::Finalize)
+        .await
+        .unwrap();
+    for status in ["finalizing", "completed"] {
+        if status == "completed" {
+            h.exec("UPDATE {b} SET status = 'completed', completed_at = finalizing_at")
+                .await;
+        }
+        assert_eq!(
+            h.worker
+                .checkpoint(&[LineResult {
+                    request_id: keys[0].0.clone(),
+                    token: keys[0].1.clone(),
+                    outcome: ok("{}"),
+                }])
+                .await
+                .unwrap(),
+            [false],
+            "{status}"
+        );
+        assert_eq!(
+            h.worker.fail_lines(&bid(1), &[0], "x", "y").await.unwrap(),
+            0,
+            "{status}"
+        );
+        assert_eq!(
+            h.worker.locate(&[keys[1].clone()]).await.unwrap(),
+            [None],
+            "{status}"
+        );
+    }
+    assert_eq!(h.row(&bid(1)).await.3, 0);
+}
+
+#[tokio::test]
+async fn stranded_ledgers_of_terminal_batches_are_found_and_deleted() {
+    let h = Harness::new().await;
+    h.started(1, 3).await;
+    h.started(2, 3).await;
+    h.started(3, 3).await;
+    h.exec(
+        "UPDATE {b} SET status = 'failed', failed_at = in_progress_at, worker_id = NULL, \
+         lease_expires_at = NULL WHERE id IN ('batch_00000000000000000000000000000001', \
+         'batch_00000000000000000000000000000003')",
+    )
+    .await;
+    assert_eq!(h.worker.stranded(10).await.unwrap(), [bid(1), bid(3)]);
+    assert_eq!(h.worker.stranded(1).await.unwrap(), [bid(1)]);
+    assert_eq!(h.worker.delete_lines(&bid(1)).await.unwrap(), 3);
+    assert_eq!(h.worker.delete_lines(&bid(1)).await.unwrap(), 0);
+    assert_eq!(h.worker.stranded(10).await.unwrap(), [bid(3)]);
+    h.exec("DELETE FROM {b} WHERE id = 'batch_00000000000000000000000000000003'")
+        .await;
+    let left: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {}_req WHERE batch_id = $1",
+        h.table()
+    )))
+    .bind(bid(3).as_str())
+    .fetch_one(&h.pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "ledger rows cascade with their batch");
+    assert!(h.worker.stranded(10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ledger_rows_are_constrained() {
+    let h = Harness::new().await;
+    h.started(1, 1).await;
+    let id = "'batch_00000000000000000000000000000001'";
+    for bad in [
+        "UPDATE {r} SET state = 'assigned'",
+        "UPDATE {r} SET token = 'x'",
+        "UPDATE {r} SET state = 'done'",
+        "UPDATE {r} SET state = 'done', token = 't', status_code = 200, response_request_id = 'r'",
+        "UPDATE {r} SET state = 'done', token = 't', error_code = 'e'",
+        "UPDATE {r} SET state = 'done', token = 't', status_code = 200, response_request_id = 'r', body = 'a', body_key = 'k'",
+        "UPDATE {r} SET state = 'done', token = 't', status_code = 99, response_request_id = 'r', body = 'a'",
+        "UPDATE {r} SET state = 'done', token = 't', status_code = 200, response_request_id = 'r', body = 'a', error_code = 'e', error_message = 'm'",
+        "UPDATE {r} SET state = 'enqueued', token = 't', body = 'a'",
+        "UPDATE {r} SET ordinal = -1",
+        "UPDATE {r} SET state = 'other'",
+    ] {
+        assert!(!h.try_exec(bad).await, "{bad}");
+    }
+    assert!(
+        !h.try_exec(
+            "INSERT INTO {r} (batch_id, ordinal, custom_id, request_id, state) VALUES ('batch_x', 0, 'c', 'r', 'pending')"
+        )
+        .await,
+        "lines need their batch"
+    );
+    assert!(
+        h.try_exec(&format!(
+            "UPDATE {{r}} SET state = 'done', token = 't', status_code = 200, response_request_id = 'r', body = 'a' WHERE batch_id = {id}"
+        ))
+        .await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_schema_initialization_is_idempotent_and_versioned() {
+    let h = Harness::new().await;
+    let table = h.batches.table().clone();
+    let mut tasks = JoinSet::new();
+    for _ in 0..4 {
+        let (pool, table) = (h.pg.pool.clone(), table.clone());
+        tasks.spawn(async move { initialize_worker_schema(&pool, &table).await });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap().unwrap();
+    }
+    let versions: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT version FROM {}",
+        worker_version_table(&table)
+    )))
+    .fetch_all(&h.pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(versions, [WORKER_SCHEMA_VERSION]);
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE tablename = $1 ORDER BY indexname",
+    )
+    .bind(format!("{table}_req"))
+    .fetch_all(&h.pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes,
+        ["_req_disp_idx", "_req_pkey", "_req_tok_idx"]
+            .iter()
+            .map(|suffix| table.derived(suffix))
+            .collect::<Vec<_>>()
+    );
+    h.exec(&format!(
+        "UPDATE {} SET version = 99",
+        worker_version_table(&table)
+    ))
+    .await;
+    assert!(matches!(
+        initialize_worker_schema(&h.pg.pool, &table).await,
+        Err(SchemaError::VersionMismatch { stored: 99, .. })
+    ));
+}
+
+/// The plan the planner picks for `sql` with `types` and `args`.
+async fn explain(h: &Harness, sql: &str, types: &str, args: &str) -> String {
+    let mut tx = h.pg.pool.begin().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "PREPARE statement({types}) AS {sql}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let plan: Vec<String> =
+        sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN EXECUTE statement({args})")))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    sqlx::raw_sql("DEALLOCATE statement")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    plan.join("\n")
+}
+
+#[tokio::test]
+async fn ledger_statements_use_their_indexes() {
+    let h = Harness::new().await;
+    h.exec(
+        "INSERT INTO {b} (id, tenant_id, owner_issuer, owner_subject, endpoint, input_file_id, \
+                          completion_window, status, created_at, expires_at, in_progress_at, \
+                          completed_at, total_requests) \
+         SELECT 'batch_' || lpad(to_hex(n), 32, '0'), 't', 'i', 's', '/v1/chat/completions', \
+                'file-' || lpad(to_hex(n), 32, '0'), '24h', \
+                CASE WHEN n % 4 = 0 THEN 'completed' ELSE 'in_progress' END, \
+                1, 86401, 1, CASE WHEN n % 4 = 0 THEN 2 END, 500 \
+         FROM generate_series(1, 200) n; \
+         INSERT INTO {r} (batch_id, ordinal, custom_id, request_id, state, token, status_code, \
+                          response_request_id, body) \
+         SELECT 'batch_' || lpad(to_hex(n), 32, '0'), o, 'c' || o, \
+                'batch_req_' || md5(n || '/' || o), \
+                CASE WHEN o % 10 = 0 THEN 'pending' WHEN o % 10 = 1 THEN 'enqueued' ELSE 'done' END, \
+                CASE WHEN o % 10 = 0 THEN NULL ELSE md5(o || '') END, \
+                CASE WHEN o % 10 > 1 THEN 200 END, CASE WHEN o % 10 > 1 THEN 'r' END, \
+                CASE WHEN o % 10 > 1 THEN '{}'::bytea END \
+         FROM generate_series(1, 200) n, generate_series(0, 499) o; \
+         ANALYZE {b}; ANALYZE {r}",
+    )
+    .await;
+    let batch = format!("'batch_{:032x}'", 7);
+    let disp = h.batches.table().derived("_req_disp_idx");
+    let tok = h.batches.table().derived("_req_tok_idx");
+    let pkey = h.batches.table().derived("_req_pkey");
+
+    let cases = [
+        (
+            h.worker.dispatch_statement(),
+            "text, bigint, bigint",
+            format!("{batch}, -1, 100"),
+            &disp,
+        ),
+        (h.worker.progress_statement(), "text", batch.clone(), &disp),
+        (
+            h.worker.fail_unfinished_statement(),
+            "text, text, text",
+            format!("{batch}, 'c', 'm'"),
+            &disp,
+        ),
+        (
+            h.worker.result_lock_statement(),
+            "text[], text[]",
+            "ARRAY['batch_req_' || md5('7/1')], ARRAY[md5('1')]".to_owned(),
+            &tok,
+        ),
+        (
+            h.worker.finished_statement(FinishedKind::Responses),
+            "text, bigint, bigint",
+            format!("{batch}, -1, 100"),
+            &pkey,
+        ),
+        (
+            h.worker.finished_statement(FinishedKind::Errors),
+            "text, bigint, bigint",
+            format!("{batch}, 100, 100"),
+            &pkey,
+        ),
+        (
+            h.worker.stranded_statement(),
+            "bigint",
+            "10".to_owned(),
+            &pkey,
+        ),
+    ];
+    for (sql, types, args, index) in cases {
+        let plan = explain(&h, &sql, types, &args).await;
+        assert!(plan.contains(index.as_str()), "{sql}\n{plan}");
+        assert!(
+            !plan.contains(&format!("Seq Scan on {}_req", h.table())),
+            "{sql}\n{plan}"
+        );
+    }
+}

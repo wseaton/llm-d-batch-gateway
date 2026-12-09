@@ -8,7 +8,6 @@ use crate::{
     batches::{
         completion_window::CompletionWindow,
         endpoint::Endpoint,
-        headers::PassThroughHeaders,
         metadata::Metadata,
         model::{BatchId, BatchInfo, BatchListQuery, BatchPage, BatchStatus},
     },
@@ -17,10 +16,11 @@ use crate::{
         model::{FileExpiration, FileId},
     },
     owner::StateOwner,
+    sealing::SealedBytes,
 };
 
 /// A validated batch to record in status `validating` with zero counts.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct NewBatch {
     /// New public batch identifier, unique across all tenants, never reused.
     pub id: BatchId,
@@ -37,17 +37,12 @@ pub struct NewBatch {
     pub metadata: Option<Metadata>,
     /// Expiration of the output and error files.
     pub output_expires_after: Option<FileExpiration>,
-    /// Headers to forward on every request dispatched for the batch.
-    pub pass_through_headers: PassThroughHeaders,
-}
-
-/// A batch and the private data recorded with it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoredBatch {
-    /// Client-visible record.
-    pub info: BatchInfo,
-    /// Headers captured at creation, never returned on the wire.
-    pub pass_through_headers: PassThroughHeaders,
+    /// Headers to forward on every request dispatched for the batch,
+    /// sealed with [`sealing_aad`](crate::batches::headers::sealing_aad) of
+    /// the owner's tenant and the batch ID. The catalog stores the bytes
+    /// opaquely until the batch ends; they are bound as a statement
+    /// parameter, so database parameter logging records the ciphertext.
+    pub sealed_headers: SealedBytes,
 }
 
 /// Failures at the batch catalog boundary.
@@ -86,7 +81,9 @@ pub trait BatchCatalog: Send + Sync {
     /// Record a new batch in status `validating` with zero request counts,
     /// `created_at` from the catalog clock and
     /// `expires_at = created_at + completion_window`. Retrying after an
-    /// ambiguous commit returns the stored record when every field matches.
+    /// ambiguous commit returns the stored record when every field other
+    /// than the sealed headers matches; sealing is randomized, so the stored
+    /// ciphertext is kept.
     ///
     /// # Errors
     ///
@@ -95,8 +92,8 @@ pub trait BatchCatalog: Send + Sync {
     /// failure.
     async fn create(&self, batch: &NewBatch) -> Result<BatchInfo, BatchCatalogError>;
 
-    /// Fetch a batch of the owner's tenant with its private data. Missing
-    /// and other tenants' batches return `None`.
+    /// Fetch a batch of the owner's tenant. Missing and other tenants'
+    /// batches return `None`. Pass-through headers are never read here.
     ///
     /// # Errors
     ///
@@ -105,7 +102,7 @@ pub trait BatchCatalog: Send + Sync {
         &self,
         owner: &StateOwner,
         id: &BatchId,
-    ) -> Result<Option<StoredBatch>, BatchCatalogError>;
+    ) -> Result<Option<BatchInfo>, BatchCatalogError>;
 
     /// List the tenant's batches newest first, ordered by `(created_at, id)`
     /// descending. `after` is resolved among the tenant's batches.

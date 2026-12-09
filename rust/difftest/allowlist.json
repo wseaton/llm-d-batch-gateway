@@ -3,25 +3,25 @@
     {
       "scenario": "*",
       "step": "id-shapes",
-      "path": "/file",
-      "left": ["file_<uuid>"],
-      "right": ["file-<hex32>"],
+      "path": "/file/*",
+      "left": "file_<uuid>",
+      "right": "file-<hex32>",
       "reason": "Go mints file ids as file_<uuid> (internal/apiserver/file), the Rust gateway follows the praxis file-<32 hex> convention."
     },
     {
       "scenario": "*",
       "step": "id-shapes",
-      "path": "/batch",
-      "left": ["batch_<uuid>"],
-      "right": ["batch_<hex32>"],
+      "path": "/batch/*",
+      "left": "batch_<uuid>",
+      "right": "batch_<hex32>",
       "reason": "Go mints batch ids as batch_<uuid> (internal/apiserver/batch), the Rust gateway uses batch_<32 hex>."
     },
     {
       "scenario": "*",
       "step": "id-shapes",
-      "path": "/batch_req",
-      "left": ["batch_req_<uuid>"],
-      "right": ["batch_req_<hex32>"],
+      "path": "/batch_req/*",
+      "left": "batch_req_<uuid>",
+      "right": "batch_req_<hex32>",
       "reason": "Go derives per-line ids as batch_req_<uuid v5>, the Rust gateway derives batch_req_<32 hex> from (batch id, custom_id)."
     },
     {
@@ -63,41 +63,12 @@
       "reason": "Go re-marshals the request body with sorted keys before dispatch, so the inference server reports a different column than for the byte-for-byte body the Rust gateway sends."
     },
     {
-      "scenario": "batches-create-validation",
-      "step": "completion-window-one-hour",
-      "path": "/status",
-      "left": 200,
-      "right": 400,
-      "reason": "Go accepts any time.ParseDuration value as completion_window (internal/shared/openai/batch.go), the pinned OpenAI spec only allows 24h."
-    },
-    {
-      "scenario": "batches-create-validation",
-      "step": "completion-window-one-hour",
-      "path": "/body/**",
-      "reason": "Go creates a batch for completion_window 1h where the Rust gateway returns a validation error, so the bodies have nothing in common."
-    },
-    {
-      "scenario": "batches-create-validation",
-      "step": "id-shapes",
-      "path": "/batch",
-      "kind": "missing_on_right",
-      "reason": "The only batch this scenario creates is the completion_window 1h batch that the Rust gateway rejects."
-    },
-    {
       "scenario": "*",
       "step": "*",
       "path": "/body/expires_at",
       "left": null,
-      "right": "created_at+86400s",
-      "reason": "Go never assigns Batch.ExpiresAt on the create path (internal/apiserver/batch), the Rust gateway reports the created_at + completion_window deadline as the OpenAI Batch object does."
-    },
-    {
-      "scenario": "*",
-      "step": "*",
-      "path": "/body/data/*/expires_at",
-      "left": null,
-      "right": "created_at+86400s",
-      "reason": "Go never assigns Batch.ExpiresAt on the create path (internal/apiserver/batch), the Rust gateway reports the created_at + completion_window deadline as the OpenAI Batch object does."
+      "reason": "Go never assigns Batch.ExpiresAt on the create path (internal/apiserver/batch), the Rust gateway reports the created_at + completion_window deadline as the OpenAI Batch object does.",
+      "kind": "type_mismatch"
     },
     {
       "scenario": "*",
@@ -105,6 +76,128 @@
       "path": "/body/error/message",
       "kind": "value_mismatch",
       "reason": "Error message text is implementation wording and not part of the API contract; status, type, code and param are still compared."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/error/param",
+      "left": null,
+      "reason": "Go never sets error.param, the Rust gateway names the offending parameter as the OpenAI API does."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/error/type",
+      "left": "not_found_error",
+      "right": "invalid_request_error",
+      "reason": "Go answers unknown ids and routes with type not_found_error, the OpenAI API and the Rust gateway use invalid_request_error with status 404."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/status",
+      "left": "uploaded",
+      "right": "processed",
+      "reason": "Go reports a stored upload as uploaded, the Rust gateway reports processed once the file is committed and readable, as the OpenAI API does."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/data/*/status",
+      "left": "uploaded",
+      "right": "processed",
+      "reason": "Go reports a stored upload as uploaded, the Rust gateway reports processed once the file is committed and readable, as the OpenAI API does."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/headers/content-disposition",
+      "kind": "value_mismatch",
+      "reason": "The Rust gateway adds an RFC 6266 filename* parameter so non-ASCII filenames survive, Go sends only filename."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/usage",
+      "kind": "missing_on_right",
+      "left": null,
+      "reason": "Go always emits usage: null, the pinned OpenAI Batch schema makes usage an optional non-nullable object, so the Rust gateway omits it until it is known."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/first_id",
+      "kind": "missing_on_right",
+      "left": null,
+      "reason": "Go emits first_id: null on an empty batch page, the pinned ListBatchesResponse makes first_id optional and non-nullable, so the Rust gateway omits it."
+    },
+    {
+      "scenario": "*",
+      "step": "*",
+      "path": "/body/last_id",
+      "kind": "missing_on_right",
+      "left": null,
+      "reason": "Go emits last_id: null on an empty batch page, the pinned ListBatchesResponse makes last_id optional and non-nullable, so the Rust gateway omits it."
+    },
+    {
+      "scenario": "*",
+      "step": "after-not-an-id",
+      "path": "/status",
+      "left": 400,
+      "right": 404,
+      "reason": "The Rust gateway answers an after cursor that names no object with 404 (param after) whether or not it is well formed, Go rejects a malformed cursor with 400."
+    },
+    {
+      "scenario": "files-list-pagination",
+      "step": "purpose-invalid",
+      "path": "/status",
+      "left": 400,
+      "right": 200,
+      "reason": "The pinned OpenAI spec types the purpose filter as a free string, so the Rust gateway answers an unknown purpose with an empty list where Go rejects it."
+    },
+    {
+      "scenario": "files-list-pagination",
+      "step": "purpose-invalid",
+      "path": "/body/**",
+      "reason": "Go returns an error envelope where the Rust gateway returns an empty list for an unknown purpose filter, so the bodies have nothing in common."
+    },
+    {
+      "scenario": "files-upload-validation",
+      "step": "too-many-lines",
+      "path": "/status",
+      "left": 400,
+      "right": 200,
+      "reason": "Go counts lines at upload, the Rust gateway stores the file and validates batch input lines when a worker ingests the batch."
+    },
+    {
+      "scenario": "files-upload-validation",
+      "step": "too-many-lines",
+      "path": "/body/**",
+      "reason": "Go returns an error envelope where the Rust gateway returns the stored file object, so the bodies have nothing in common."
+    },
+    {
+      "scenario": "files-upload-validation",
+      "step": "empty-file",
+      "path": "/body/id",
+      "left": "<file:2>",
+      "right": "<file:3>",
+      "reason": "The too-many-lines file the Rust gateway stores shifts the normalized ids of later uploads by one."
+    },
+    {
+      "scenario": "files-upload-validation",
+      "step": "not-jsonl",
+      "path": "/body/id",
+      "left": "<file:3>",
+      "right": "<file:4>",
+      "reason": "The too-many-lines file the Rust gateway stores shifts the normalized ids of later uploads by one."
+    },
+    {
+      "scenario": "batches-cancel-before-start",
+      "step": "*",
+      "path": "/body/cancelling_at",
+      "left": null,
+      "right": "<ts>",
+      "reason": "Cancelling an unclaimed batch moves it straight to cancelled, the Rust gateway stamps cancelling_at with cancelled_at and Go leaves it null."
     }
   ]
 }

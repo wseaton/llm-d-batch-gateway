@@ -1,6 +1,7 @@
 //! The default Batch service over the Postgres batch catalog and the real
 //! Files service with a local filesystem byte store: create with real input
-//! files, every validation error, retrieve, list and cancel.
+//! files, sealed pass-through headers, every validation error, retrieve,
+//! list and cancel.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,15 +19,15 @@ use batch_gateway_core::{
         completion_window::CompletionWindowBounds,
         contracts::{BatchFileExpirationAfter, CreateBatchRequest},
         endpoint::EndpointAllowlist,
-        headers::PassThroughHeaders,
-        model::{BatchId, BatchInfo, BatchListQuery, BatchStatus, RequestCounts},
+        headers::{PassThroughHeaders, sealing_aad},
+        model::{BatchId, BatchInfo, BatchListLimit, BatchListQuery, BatchStatus, RequestCounts},
         service::{
             BatchService as _, BatchServiceError,
             default::{BatchServiceConfig, DefaultBatchService},
         },
     },
     files::{
-        contracts::{FilePurpose, UploadPurpose},
+        contracts::{ExpirationAnchor, FilePurpose, UploadPurpose},
         model::{FileExpiration, FileId, FileInfo, FileUploadMetadata},
         service::{
             FileService as _,
@@ -36,6 +37,7 @@ use batch_gateway_core::{
     },
     ids::OpensslRandom,
     owner::StateOwner,
+    sealing::{SealedBytes, Sealer, SealingSettings},
 };
 use batch_gateway_postgres::{
     batches::{PostgresBatchCatalog, schema::batches_table},
@@ -45,14 +47,31 @@ use bytes::Bytes;
 use common::{Postgres, TempDir, owner};
 use sqlx::AssertSqlSafe;
 
-/// The services, their catalogs and the byte-store directory.
+/// The services, their catalogs, the sealer and the byte-store directory.
 struct Harness {
     pg: Postgres,
     file_catalog: Arc<PostgresFileCatalog>,
     batch_catalog: Arc<PostgresBatchCatalog>,
     files: Arc<DefaultFileService>,
+    sealer: Arc<dyn Sealer>,
     service: DefaultBatchService,
     _dir: TempDir,
+    _keys: TempDir,
+}
+
+/// A symmetric sealer with a fresh key file in `keys`.
+fn sealer(keys: &TempDir) -> Arc<dyn Sealer> {
+    let key = keys.path().join("sealing.key");
+    std::fs::write(&key, format!("{}\n", "ab".repeat(32))).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let settings: SealingSettings = serde_json::from_value(serde_json::json!({
+        "symmetric": {"active_key": "k1", "keys": [{"id": "k1", "file": key}]},
+    }))
+    .unwrap();
+    settings.build().unwrap()
 }
 
 impl Harness {
@@ -85,10 +104,13 @@ impl Harness {
                 .await
                 .unwrap(),
         );
+        let keys = TempDir::new();
+        let sealer = sealer(&keys);
         let service = DefaultBatchService::new(
             Arc::clone(&batch_catalog) as _,
             Arc::clone(&files) as _,
             Arc::new(OpensslRandom),
+            Arc::clone(&sealer),
             config,
         );
         Self {
@@ -96,8 +118,10 @@ impl Harness {
             file_catalog,
             batch_catalog,
             files,
+            sealer,
             service,
             _dir: dir,
+            _keys: keys,
         }
     }
 
@@ -140,6 +164,18 @@ impl Harness {
             .await
     }
 
+    /// The stored `pass_through_headers` column of a batch.
+    async fn sealed_headers(&self, id: &BatchId) -> Option<Vec<u8>> {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT pass_through_headers FROM {} WHERE id = $1",
+            self.batch_catalog.table()
+        )))
+        .bind(id.as_str())
+        .fetch_one(&self.pg.pool)
+        .await
+        .unwrap()
+    }
+
     async fn batch_rows(&self) -> i64 {
         sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT count(*) FROM {}",
@@ -174,7 +210,10 @@ fn request(input_file_id: &FileId) -> CreateBatchRequest {
 }
 
 fn list_query(limit: u32, after: Option<BatchId>) -> BatchListQuery {
-    BatchListQuery { limit, after }
+    BatchListQuery {
+        limit: BatchListLimit::new(limit).unwrap(),
+        after,
+    }
 }
 
 #[tokio::test]
@@ -183,7 +222,12 @@ async fn create_records_a_validating_batch_for_a_real_input_file() {
     let a = owner("t1", "alice");
     let input = h.batch_file(&a).await;
     let mut headers = PassThroughHeaders::default();
-    headers.insert("X-Api-Key", "hunter2").unwrap();
+    headers
+        .insert("X-Api-Key", "hunter2-SECRET-MARKER")
+        .unwrap();
+    headers
+        .insert("Authorization", "Bearer token-SECRET-MARKER")
+        .unwrap();
     let created = h
         .service
         .create(
@@ -193,7 +237,7 @@ async fn create_records_a_validating_batch_for_a_real_input_file() {
                 completion_window: Some("1h".to_owned()),
                 metadata: Some(BTreeMap::from([("job".to_owned(), "nightly".to_owned())])),
                 output_expires_after: Some(BatchFileExpirationAfter {
-                    anchor: "created_at".to_owned(),
+                    anchor: ExpirationAnchor::CreatedAt,
                     seconds: 3_600,
                 }),
                 ..request(&input)
@@ -222,12 +266,48 @@ async fn create_records_a_validating_batch_for_a_real_input_file() {
         Some(FileExpiration::try_from(3_600).unwrap())
     );
     assert_eq!(h.service.retrieve(&a, &created.id).await.unwrap(), created);
-    let stored = h.batch_catalog.get(&a, &created.id).await.unwrap().unwrap();
-    assert_eq!(stored.pass_through_headers, headers);
+    assert_eq!(
+        h.batch_catalog.get(&a, &created.id).await.unwrap().unwrap(),
+        created
+    );
+    let stored = h.sealed_headers(&created.id).await.unwrap();
+    assert!(
+        !stored
+            .windows(b"SECRET-MARKER".len())
+            .any(|w| w == b"SECRET-MARKER"),
+        "no header value is stored in the clear"
+    );
+    assert!(!stored.windows(b"hunter2".len()).any(|w| w == b"hunter2"));
+    let sealed = SealedBytes::from_stored(stored);
+    let opened = h
+        .sealer
+        .open(&sealing_aad(a.tenant_id(), &created.id), &sealed)
+        .unwrap();
+    assert_eq!(PassThroughHeaders::decode(&opened).unwrap(), headers);
 
     let second = h.create(&a, request(&input)).await.unwrap();
     assert_ne!(second.id, created.id, "each create draws a fresh id");
     assert_eq!(second.metadata, None);
+    assert!(
+        h.sealer
+            .open(&sealing_aad(a.tenant_id(), &second.id), &sealed)
+            .is_err(),
+        "headers sealed for one batch do not open for another"
+    );
+    assert!(
+        h.sealer
+            .open(&sealing_aad("t2", &created.id), &sealed)
+            .is_err(),
+        "headers sealed for one tenant do not open for another"
+    );
+    let empty = h
+        .sealer
+        .open(
+            &sealing_aad(a.tenant_id(), &second.id),
+            &SealedBytes::from_stored(h.sealed_headers(&second.id).await.unwrap()),
+        )
+        .unwrap();
+    assert!(PassThroughHeaders::decode(&empty).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -316,9 +396,9 @@ async fn every_validation_error_is_reported_before_the_input_file_is_checked() {
     let base = request(&unknown_file);
     let many: BTreeMap<String, String> =
         (0..17).map(|i| (format!("k{i}"), "v".to_owned())).collect();
-    let expires = |anchor: &str, seconds: i64| {
+    let expires = |seconds: i64| {
         Some(BatchFileExpirationAfter {
-            anchor: anchor.to_owned(),
+            anchor: ExpirationAnchor::CreatedAt,
             seconds,
         })
     };
@@ -402,21 +482,28 @@ async fn every_validation_error_is_reported_before_the_input_file_is_checked() {
         ),
         (
             CreateBatchRequest {
-                output_expires_after: expires("last_active_at", 3_600),
+                metadata: Some(BTreeMap::from([("k".to_owned(), "a\u{0}b".to_owned())])),
                 ..base.clone()
             },
-            "output_expires_after.anchor",
+            "metadata",
         ),
         (
             CreateBatchRequest {
-                output_expires_after: expires("created_at", 60),
+                metadata: Some(BTreeMap::from([("k\u{0}".to_owned(), "v".to_owned())])),
+                ..base.clone()
+            },
+            "metadata",
+        ),
+        (
+            CreateBatchRequest {
+                output_expires_after: expires(60),
                 ..base.clone()
             },
             "output_expires_after.seconds",
         ),
         (
             CreateBatchRequest {
-                output_expires_after: expires("created_at", 2_592_001),
+                output_expires_after: expires(2_592_001),
                 ..base.clone()
             },
             "output_expires_after.seconds",

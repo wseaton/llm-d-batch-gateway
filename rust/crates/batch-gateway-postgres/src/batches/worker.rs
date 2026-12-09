@@ -1,0 +1,306 @@
+//! Postgres implementation of the worker boundaries: [`BatchOwnership`]
+//! over the batches table and [`BatchLedger`] over its request ledger.
+//!
+//! Status writes are single conditional statements fenced on the batch ID,
+//! the worker, the epoch and the expected source status. Ledger writes are
+//! conditional on line state and token. Statements that lock ledger rows
+//! take them in `(batch_id, ordinal)` order before any batch row, so ledger
+//! transactions never deadlock with each other.
+
+mod ledger;
+mod ownership;
+pub mod schema;
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use batch_gateway_core::{
+    batches::{
+        ledger::{
+            BatchLedger, BatchRequestId, DispatchLine, DispatchToken, Enqueued, FinishedKind,
+            FinishedLine, LedgerError, LedgerProgress, LedgerSummary, LineResult, NewLine,
+            TokenAssignment,
+        },
+        model::{BatchId, BatchInfo},
+        ownership::{
+            BatchLease, BatchOwnership, FinalizeAttempt, LeaseStatus, OwnedBatch, OwnershipError,
+            Transition, WorkerId,
+        },
+    },
+    files::catalog::CatalogBackendError,
+};
+use sqlx::{PgPool, Postgres, Transaction};
+
+use crate::{
+    batches::{
+        schema::{claim_statement, initialize_batches_schema},
+        worker::schema::{attempts_table, initialize_worker_schema, ledger_table},
+    },
+    pool::Database,
+    schema::{SchemaError, TableName},
+};
+
+/// Postgres-backed batch ownership and request ledger for one batches
+/// table.
+#[derive(Clone, Debug)]
+pub struct PostgresWorkerCatalog {
+    /// Connection pool and error redaction.
+    db: Database,
+    /// Batches table.
+    batches: TableName,
+    /// Request ledger table.
+    ledger: String,
+    /// Finalization attempts table.
+    attempts: String,
+}
+
+impl PostgresWorkerCatalog {
+    /// Initialize the schema of `batches` and its worker tables and open the
+    /// catalog over `db`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchemaError`] when initialization fails.
+    pub async fn new(db: Database, batches: TableName) -> Result<Self, SchemaError> {
+        initialize_batches_schema(db.pool(), &batches).await?;
+        initialize_worker_schema(db.pool(), &batches).await?;
+        tracing::info!(batches = %batches, "postgres batch worker catalog initialized");
+        Ok(Self {
+            ledger: ledger_table(&batches),
+            attempts: attempts_table(&batches),
+            db,
+            batches,
+        })
+    }
+
+    /// The claim statement, for plan inspection. Parameters: `$1` worker,
+    /// `$2` lease seconds, `$3` limit.
+    #[must_use]
+    pub fn claim_statement(&self) -> String {
+        claim_statement(&self.batches)
+    }
+
+    /// The dispatch scan, for plan inspection. Parameters: `$1` batch, `$2`
+    /// ordinal to start after (-1 for none), `$3` limit.
+    #[must_use]
+    pub fn dispatch_statement(&self) -> String {
+        ledger::dispatch_sql(&self.ledger)
+    }
+
+    /// The statement that locks the lines results answer, for plan
+    /// inspection. Parameters: `$1` request IDs, `$2` tokens.
+    #[must_use]
+    pub fn result_lock_statement(&self) -> String {
+        ledger::lock_results_sql(self.batches.as_str(), &self.ledger)
+    }
+
+    /// The finished-line scan, for plan inspection. Parameters: `$1` batch,
+    /// `$2` ordinal to start after (-1 for none), `$3` limit.
+    #[must_use]
+    pub fn finished_statement(&self, kind: FinishedKind) -> String {
+        ledger::finished_sql(&self.ledger, kind)
+    }
+
+    /// The bulk completion of unfinished lines, for plan inspection.
+    /// Parameters: `$1` batch, `$2` code, `$3` message.
+    #[must_use]
+    pub fn fail_unfinished_statement(&self) -> String {
+        ledger::fail_unfinished_sql(self.batches.as_str(), &self.ledger)
+    }
+
+    /// The progress count, for plan inspection. Parameter: `$1` batch.
+    #[must_use]
+    pub fn progress_statement(&self) -> String {
+        ledger::progress_sql(&self.ledger)
+    }
+
+    /// The stranded-ledger sweep, for plan inspection. Parameter: `$1`
+    /// limit.
+    #[must_use]
+    pub fn stranded_statement(&self) -> String {
+        ledger::stranded_sql(self.batches.as_str(), &self.ledger)
+    }
+
+    /// The connection pool.
+    fn pool(&self) -> &PgPool {
+        self.db.pool()
+    }
+
+    /// A classified backend error for `error`, with connection secrets
+    /// removed.
+    fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
+        self.db.backend_error(error)
+    }
+
+    /// Open a transaction with local lock and statement timeouts.
+    async fn begin(&self) -> Result<Transaction<'_, Postgres>, CatalogBackendError> {
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| self.backend_error(&e))?;
+        sqlx::raw_sql(
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+             SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s'",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| self.backend_error(&e))?;
+        Ok(tx)
+    }
+}
+
+/// Lift a backend failure into the ownership error.
+fn owned<T>(result: Result<T, CatalogBackendError>) -> Result<T, OwnershipError> {
+    result.map_err(OwnershipError::Backend)
+}
+
+/// Lift a backend failure into the ledger error.
+fn ledgered<T>(result: Result<T, CatalogBackendError>) -> Result<T, LedgerError> {
+    result.map_err(LedgerError::Backend)
+}
+
+#[async_trait]
+impl BatchOwnership for PostgresWorkerCatalog {
+    async fn claim(
+        &self,
+        worker: &WorkerId,
+        ttl: Duration,
+        limit: u32,
+    ) -> Result<Vec<OwnedBatch>, OwnershipError> {
+        owned(ownership::claim(self, worker, ttl, limit).await)
+    }
+
+    async fn renew(
+        &self,
+        lease: &BatchLease,
+        ttl: Duration,
+    ) -> Result<LeaseStatus, OwnershipError> {
+        ownership::renew(self, lease, ttl).await
+    }
+
+    async fn release(&self, lease: &BatchLease) -> Result<(), OwnershipError> {
+        ownership::release(self, lease).await
+    }
+
+    async fn transition(
+        &self,
+        lease: &BatchLease,
+        transition: &Transition,
+    ) -> Result<BatchInfo, OwnershipError> {
+        ownership::transition(self, lease, transition).await
+    }
+
+    async fn begin_finalize_attempt(&self, lease: &BatchLease) -> Result<(), OwnershipError> {
+        ownership::begin_attempt(self, lease).await
+    }
+
+    async fn end_finalize_attempt(
+        &self,
+        batch: &BatchId,
+        epoch: u64,
+    ) -> Result<(), OwnershipError> {
+        owned(ownership::end_attempt(self, batch, epoch).await)
+    }
+
+    async fn stale_finalize_attempts(
+        &self,
+        grace: Duration,
+        limit: u32,
+    ) -> Result<Vec<FinalizeAttempt>, OwnershipError> {
+        owned(ownership::stale_attempts(self, grace, limit).await)
+    }
+}
+
+#[async_trait]
+impl BatchLedger for PostgresWorkerCatalog {
+    async fn insert_lines(&self, batch: &BatchId, lines: &[NewLine]) -> Result<(), LedgerError> {
+        ledgered(ledger::insert_lines(self, batch, lines).await)
+    }
+
+    async fn dispatchable(
+        &self,
+        batch: &BatchId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<DispatchLine>, LedgerError> {
+        ledgered(ledger::dispatchable(self, batch, after, limit).await)
+    }
+
+    async fn assign(
+        &self,
+        batch: &BatchId,
+        assignments: &[TokenAssignment],
+    ) -> Result<Vec<u64>, LedgerError> {
+        ledgered(ledger::assign(self, batch, assignments).await)
+    }
+
+    async fn mark_enqueued(&self, batch: &BatchId, lines: &[Enqueued]) -> Result<u64, LedgerError> {
+        ledgered(ledger::mark_enqueued(self, batch, lines).await)
+    }
+
+    async fn fail_lines(
+        &self,
+        batch: &BatchId,
+        ordinals: &[u64],
+        code: &str,
+        message: &str,
+    ) -> Result<u64, LedgerError> {
+        ledgered(ledger::fail_lines(self, batch, Some(ordinals), code, message).await)
+    }
+
+    async fn fail_unfinished(
+        &self,
+        batch: &BatchId,
+        code: &str,
+        message: &str,
+    ) -> Result<u64, LedgerError> {
+        ledgered(ledger::fail_lines(self, batch, None, code, message).await)
+    }
+
+    async fn submitted(
+        &self,
+        batch: &BatchId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<(u64, BatchRequestId)>, LedgerError> {
+        ledgered(ledger::submitted(self, batch, after, limit).await)
+    }
+
+    async fn progress(&self, batch: &BatchId) -> Result<LedgerProgress, LedgerError> {
+        ledgered(ledger::progress(self, batch).await)
+    }
+
+    async fn summary(&self, batch: &BatchId) -> Result<LedgerSummary, LedgerError> {
+        ledgered(ledger::summary(self, batch).await)
+    }
+
+    async fn finished(
+        &self,
+        batch: &BatchId,
+        kind: FinishedKind,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<FinishedLine>, LedgerError> {
+        ledgered(ledger::finished(self, batch, kind, after, limit).await)
+    }
+
+    async fn locate(
+        &self,
+        keys: &[(BatchRequestId, DispatchToken)],
+    ) -> Result<Vec<Option<BatchId>>, LedgerError> {
+        ledgered(ledger::locate(self, keys).await)
+    }
+
+    async fn checkpoint(&self, results: &[LineResult]) -> Result<Vec<bool>, LedgerError> {
+        ledgered(ledger::checkpoint(self, results).await)
+    }
+
+    async fn delete_lines(&self, batch: &BatchId) -> Result<u64, LedgerError> {
+        ledgered(ledger::delete_lines(self, batch).await)
+    }
+
+    async fn stranded(&self, limit: u32) -> Result<Vec<BatchId>, LedgerError> {
+        ledgered(ledger::stranded(self, limit).await)
+    }
+}

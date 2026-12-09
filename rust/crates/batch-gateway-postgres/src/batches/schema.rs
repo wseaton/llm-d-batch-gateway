@@ -3,9 +3,11 @@
 //!
 //! Worker ownership columns:
 //!
-//! * `worker_id`: the worker that owns the batch, or null while unclaimed.
-//! * `epoch`: fencing token, bumped on every ownership change; a worker's
-//!   writes must match the epoch it claimed with.
+//! * `worker_id`: the worker that owns the batch, or null while unowned.
+//! * `epoch`: ownership generation, bumped on every ownership change. A
+//!   worker's status writes match both the epoch it claimed with and the
+//!   status it expects, since API transitions such as cancellation change
+//!   the status without touching the epoch. Zero means never claimed.
 //! * `lease_expires_at`: Unix seconds after which the ownership lapses and
 //!   another worker may claim the batch; null exactly when `worker_id` is.
 
@@ -28,8 +30,8 @@ const VERSION_SUFFIX: &str = "_schema_version";
 /// Suffix of the per-tenant listing index.
 const LIST_INDEX_SUFFIX: &str = "_list_idx";
 
-/// Suffix of the partial index over non-terminal batches by deadline, behind
-/// the worker claim and the expiry sweep.
+/// Suffix of the partial index over non-terminal batches by lease expiry and
+/// deadline, behind the worker claim.
 const CLAIM_INDEX_SUFFIX: &str = "_claim_idx";
 
 /// Suffix of the batches table primary-key constraint.
@@ -81,6 +83,55 @@ const BATCHES_TABLE: ExpectedTable = ExpectedTable {
 /// SQL list of the non-terminal statuses.
 pub(crate) const ACTIVE_STATUSES: &str = "'validating', 'in_progress', 'finalizing', 'cancelling'";
 
+/// SQL list of the terminal statuses.
+pub(crate) const TERMINAL_STATUSES: &str = "'completed', 'failed', 'expired', 'cancelled'";
+
+/// SQL for the batch clock in Unix seconds: the start of the current
+/// statement. Status transitions never stamp a time earlier than the row's
+/// previous stamps; see [`stamp`].
+pub(crate) const CLOCK: &str = "extract(epoch FROM statement_timestamp())::bigint";
+
+/// SQL for a transition timestamp: the batch clock, but never earlier than
+/// any lifecycle timestamp the row already has, so concurrent transitions
+/// whose statements started in a different order than they took the row
+/// lock cannot record an inverted history.
+pub(crate) fn stamp() -> String {
+    format!("GREATEST({CLOCK}, created_at, in_progress_at, finalizing_at, cancelling_at)")
+}
+
+/// SQL predicate of a claimable batch: non-terminal, and unowned or with a
+/// lapsed lease. It matches the predicate and leading key of the claim
+/// index.
+pub(crate) fn claimable_predicate() -> String {
+    format!("status IN ({ACTIVE_STATUSES}) AND COALESCE(lease_expires_at, 0) < {CLOCK}")
+}
+
+/// The claim statement: lease up to `$3` claimable batches, earliest
+/// deadline first, to worker `$1` for `$2` seconds, bumping their epoch.
+/// Batches locked by another transaction are skipped. Returns
+/// [`OWNED_COLUMNS`] of every claimed batch.
+#[must_use]
+pub fn claim_statement(batches: &TableName) -> String {
+    let claimable = claimable_predicate();
+    format!(
+        "WITH picked AS MATERIALIZED ( \
+           SELECT id FROM {batches} WHERE {claimable} \
+           ORDER BY expires_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
+         UPDATE {batches} SET worker_id = $1, epoch = epoch + 1, lease_expires_at = {CLOCK} + $2 \
+         WHERE id IN (SELECT id FROM picked) AND {claimable} \
+         RETURNING {OWNED_COLUMNS}"
+    )
+}
+
+/// Columns a worker reads for a batch it owns: the client-visible record,
+/// the owner, the pass-through headers, the epoch and the clock.
+pub(crate) const OWNED_COLUMNS: &str = "id, endpoint, input_file_id, completion_window, metadata, \
+     output_expires_after, status, output_file_id, error_file_id, errors, total_requests, \
+     completed_requests, failed_requests, created_at, expires_at, in_progress_at, finalizing_at, \
+     completed_at, failed_at, expired_at, cancelling_at, cancelled_at, tenant_id, owner_issuer, \
+     owner_subject, pass_through_headers, epoch, \
+     extract(epoch FROM statement_timestamp())::bigint AS clock";
+
 /// Validate a batches table name, leaving room for every derived name.
 ///
 /// # Errors
@@ -113,7 +164,7 @@ pub(crate) fn table_ddl(batches: &TableName) -> String {
          \x20 completion_window    TEXT   NOT NULL,\n\
          \x20 metadata             JSONB,\n\
          \x20 output_expires_after BIGINT,\n\
-         \x20 pass_through_headers JSONB  NOT NULL DEFAULT '{{}}',\n\
+         \x20 pass_through_headers BYTEA,\n\
          \x20 status               TEXT   NOT NULL\n\
          \x20                      CHECK (status IN ('validating','failed','in_progress','finalizing',\n\
          \x20                                        'completed','expired','cancelling','cancelled')),\n\
@@ -135,7 +186,16 @@ pub(crate) fn table_ddl(batches: &TableName) -> String {
          \x20 worker_id            TEXT,\n\
          \x20 epoch                BIGINT NOT NULL DEFAULT 0 CHECK (epoch >= 0),\n\
          \x20 lease_expires_at     BIGINT,\n\
-         \x20 CHECK ((worker_id IS NULL) = (lease_expires_at IS NULL))\n\
+         \x20 CHECK ((worker_id IS NULL) = (lease_expires_at IS NULL)),\n\
+         \x20 CHECK (expires_at >= created_at),\n\
+         \x20 CHECK (completed_requests + failed_requests <= total_requests),\n\
+         \x20 CHECK (status <> 'in_progress' OR in_progress_at IS NOT NULL),\n\
+         \x20 CHECK (status <> 'finalizing' OR finalizing_at IS NOT NULL),\n\
+         \x20 CHECK (status <> 'cancelling' OR cancelling_at IS NOT NULL),\n\
+         \x20 CHECK (status <> 'cancelled' OR (cancelling_at IS NOT NULL AND cancelled_at IS NOT NULL)),\n\
+         \x20 CHECK (status <> 'completed' OR completed_at IS NOT NULL),\n\
+         \x20 CHECK (status <> 'failed' OR failed_at IS NOT NULL),\n\
+         \x20 CHECK (status <> 'expired' OR expired_at IS NOT NULL)\n\
          )"
     )
 }
@@ -150,8 +210,8 @@ pub(crate) fn dependent_ddl(batches: &TableName) -> Vec<String> {
     vec![
         format!("CREATE INDEX IF NOT EXISTS {list} ON {batches} (tenant_id, created_at, id)"),
         format!(
-            "CREATE INDEX IF NOT EXISTS {claim} ON {batches} (expires_at) \
-             WHERE status IN ({ACTIVE_STATUSES})"
+            "CREATE INDEX IF NOT EXISTS {claim} ON {batches} \
+             ((COALESCE(lease_expires_at, 0)), expires_at) WHERE status IN ({ACTIVE_STATUSES})"
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS {versions} (version BIGINT CONSTRAINT {version_key} PRIMARY KEY)"
@@ -185,8 +245,8 @@ mod tests {
 
     use crate::{
         batches::schema::{
-            ACTIVE_STATUSES, DEFAULT_BATCHES_TABLE, batches_table, dependent_ddl, table_ddl,
-            version_table,
+            ACTIVE_STATUSES, DEFAULT_BATCHES_TABLE, TERMINAL_STATUSES, batches_table,
+            dependent_ddl, table_ddl, version_table,
         },
         schema::POSTGRES_MAX_IDENTIFIER_LEN,
     };
@@ -212,14 +272,15 @@ mod tests {
         };
         assert!(table.starts_with("CREATE TABLE IF NOT EXISTS b1 ("));
         assert!(table.contains("CONSTRAINT b1_pkey PRIMARY KEY"));
-        assert!(table.contains("pass_through_headers JSONB  NOT NULL DEFAULT '{}'"));
+        assert!(table.contains("pass_through_headers BYTEA,"));
         assert_eq!(
             list,
             "CREATE INDEX IF NOT EXISTS b1_list_idx ON b1 (tenant_id, created_at, id)"
         );
         assert_eq!(
             claim,
-            "CREATE INDEX IF NOT EXISTS b1_claim_idx ON b1 (expires_at) \
+            "CREATE INDEX IF NOT EXISTS b1_claim_idx ON b1 \
+             ((COALESCE(lease_expires_at, 0)), expires_at) \
              WHERE status IN ('validating', 'in_progress', 'finalizing', 'cancelling')"
         );
         assert_eq!(
@@ -239,6 +300,11 @@ mod tests {
             assert_eq!(
                 ACTIVE_STATUSES.contains(&format!("'{}'", status.as_str())),
                 !status.is_terminal(),
+                "{status}"
+            );
+            assert_eq!(
+                TERMINAL_STATUSES.contains(&format!("'{}'", status.as_str())),
+                status.is_terminal(),
                 "{status}"
             );
         }

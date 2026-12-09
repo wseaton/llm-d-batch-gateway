@@ -1,9 +1,12 @@
 //! Request headers captured when a batch is created and forwarded on every
-//! request dispatched for it.
+//! request dispatched for it, and their sealed storage encoding.
 
 use std::collections::BTreeMap;
 
-use crate::secret::Secret;
+use crate::{batches::model::BatchId, secret::Secret};
+
+/// Domain prefix of the additional authenticated data of sealed headers.
+const AAD_DOMAIN: &[u8] = b"batch-gateway/pass-through-headers/v1";
 
 /// Captured header values keyed by lowercase header name. Values are
 /// [`Secret`]s, so they never appear in `Debug` output or logs.
@@ -47,6 +50,57 @@ impl PassThroughHeaders {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The storage encoding sealed at rest: a JSON object of lowercase
+    /// header name to value, names in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`serde_json::Error`] if serialization fails.
+    pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let plain: BTreeMap<&str, &str> = self
+            .0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.expose()))
+            .collect();
+        serde_json::to_vec(&plain)
+    }
+
+    /// Decode [`Self::encode`] output, validating every header again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHeader::Encoding`] for bytes that are not a JSON
+    /// object of strings, or another [`InvalidHeader`] for a header that
+    /// would be rejected by [`Self::insert`].
+    pub fn decode(encoded: &[u8]) -> Result<Self, InvalidHeader> {
+        let plain: BTreeMap<String, String> =
+            serde_json::from_slice(encoded).map_err(|_malformed| InvalidHeader::Encoding)?;
+        let mut headers = Self::default();
+        for (name, value) in plain {
+            headers.insert(&name, value)?;
+        }
+        Ok(headers)
+    }
+}
+
+/// The additional authenticated data that binds sealed pass-through headers
+/// to their tenant and batch, so ciphertext copied to another batch or
+/// tenant does not open.
+#[must_use]
+pub fn sealing_aad(tenant_id: &str, batch: &BatchId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(AAD_DOMAIN.len() + tenant_id.len() + 48);
+    aad.extend_from_slice(AAD_DOMAIN);
+    aad.push(0);
+    aad.extend_from_slice(
+        &u64::try_from(tenant_id.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    aad.extend_from_slice(tenant_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(batch.as_str().as_bytes());
+    aad
 }
 
 /// Whether `c` is an RFC 9110 `tchar`.
@@ -66,11 +120,59 @@ pub enum InvalidHeader {
         /// Lowercased name of the header.
         name: String,
     },
+    /// Stored headers are not a JSON object of strings.
+    #[error("malformed stored headers")]
+    Encoding,
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::batches::headers::{InvalidHeader, PassThroughHeaders};
+    use crate::batches::{
+        headers::{InvalidHeader, PassThroughHeaders, sealing_aad},
+        model::BatchId,
+    };
+
+    #[test]
+    fn encoding_round_trips_and_validates() {
+        let mut headers = PassThroughHeaders::default();
+        headers.insert("X-Api-Key", "hunter2").unwrap();
+        headers.insert("authorization", "Bearer \u{e9}").unwrap();
+        let encoded = headers.encode().unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"authorization":"Bearer \u{e9}","x-api-key":"hunter2"}"#
+                .replace("\\u{e9}", "\u{e9}")
+                .as_bytes()
+        );
+        assert_eq!(PassThroughHeaders::decode(&encoded).unwrap(), headers);
+        assert_eq!(
+            PassThroughHeaders::decode(b"{}").unwrap(),
+            PassThroughHeaders::default()
+        );
+        for bad in [&b"[]"[..], b"{\"a\":1}", b"not json", b""] {
+            assert_eq!(
+                PassThroughHeaders::decode(bad),
+                Err(InvalidHeader::Encoding)
+            );
+        }
+        assert_eq!(
+            PassThroughHeaders::decode(br#"{"bad name":"v"}"#),
+            Err(InvalidHeader::Name)
+        );
+    }
+
+    #[test]
+    fn aad_binds_tenant_and_batch() {
+        let one: BatchId = "batch_00000000000000000000000000000001".parse().unwrap();
+        let two: BatchId = "batch_00000000000000000000000000000002".parse().unwrap();
+        let aad = sealing_aad("t1", &one);
+        assert!(aad.starts_with(b"batch-gateway/pass-through-headers/v1\0"));
+        assert!(aad.ends_with(one.as_str().as_bytes()));
+        assert_eq!(aad, sealing_aad("t1", &one));
+        assert_ne!(aad, sealing_aad("t1", &two));
+        assert_ne!(aad, sealing_aad("t2", &one));
+        assert_ne!(sealing_aad("a\0b", &one), sealing_aad("a", &one));
+    }
 
     #[test]
     fn names_are_lowercased_and_later_values_replace_earlier_ones() {

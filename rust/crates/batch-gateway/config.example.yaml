@@ -1,0 +1,189 @@
+# batch-gateway configuration. Every key is shown with its default; keys
+# marked "required" have none. Unknown keys are rejected. Durations are whole
+# seconds.
+#
+#   batch-gateway --config /etc/batch-gateway/config.yaml
+#   batch-gateway --config /etc/batch-gateway/config.yaml --check
+#
+# --config may also come from BATCH_GATEWAY_CONFIG. --check validates the file
+# and the roles, and builds the sealer (reading its keys), without connecting
+# to anything.
+#
+# Secrets can stay out of this file. Each variable below replaces one setting;
+# VARIABLE_FILE names a file holding the value instead (one trailing newline
+# is removed). Setting both forms is an error, and a store secret needs the
+# matching store kind in this file.
+#
+#   BATCH_GATEWAY_POSTGRES_URL[_FILE]             postgres.url
+#   BATCH_GATEWAY_S3_SECRET_ACCESS_KEY[_FILE]     store.s3.secret_access_key
+#   BATCH_GATEWAY_S3_SESSION_TOKEN[_FILE]         store.s3.session_token
+#   BATCH_GATEWAY_GCS_SERVICE_ACCOUNT_KEY[_FILE]  store.gcs.service_account_key
+#
+# Sealing keys are read from files or variables named in the sealing section.
+
+# Required. Any combination of api, worker and gc. This build cannot run the
+# worker role and refuses to start when it is listed.
+roles: [api, gc]
+
+api:
+  # Files and Batch API listener. It also serves GET /health.
+  listen: 0.0.0.0:8000
+  # Time a request other than an upload may take to produce its response
+  # head; past it the answer is 408. Uploads use files.upload_timeout.
+  request_timeout: 60
+  # Time in-flight requests get to finish after SIGTERM or SIGINT.
+  shutdown_timeout: 30
+  # Largest JSON request body (POST /v1/batches); larger ones get 413.
+  max_json_body_bytes: 1048576
+
+observability:
+  # GET /health, /ready and /metrics. Port 0 picks a free port.
+  listen: 0.0.0.0:9090
+  # Time the readiness probe waits for Postgres.
+  readiness_timeout: 2
+
+tenancy:
+  # Header carrying the tenant, set by a trusted proxy in front of the
+  # gateway. Requests without it get 401 unless default_tenant is set.
+  header: x-tenant-id
+  # Tenant of requests without the header. Unset by default.
+  # default_tenant: anonymous
+
+# Required.
+postgres:
+  # Required. Connection URL; may carry credentials.
+  url: postgres://batch:secret@postgres:5432/batch
+  # disable, prefer, require, verify-ca or verify-full. Overrides sslmode in
+  # the URL.
+  ssl_mode: verify-full
+  # PEM CA bundle that verifies the server. System roots when unset.
+  # ssl_root_cert: /etc/pki/postgres/ca.pem
+  max_connections: 10
+  # Time to wait for a pooled connection.
+  acquire_timeout: 10
+
+# Required. Exactly one of filesystem, s3 and gcs.
+store:
+  # A local directory, for a single replica.
+  filesystem:
+    root: /var/lib/batch-gateway/files
+  # An S3 or S3-compatible bucket:
+  # s3:
+  #   bucket: batch-files                  # required
+  #   region: us-east-1                    # AWS_REGION or us-east-1 when unset
+  #   endpoint: http://seaweedfs:8333      # S3-compatible service
+  #   allow_http: false
+  #   virtual_hosted_style_request: false
+  #   access_key_id: AKIA...               # the AWS credential chain when unset
+  #   secret_access_key: ...               # required with access_key_id
+  #   session_token: ...
+  #   client:
+  #     connect_timeout: 5
+  #     read_timeout: 30
+  #     max_retries: 10
+  #     retry_timeout: 180
+  # A Google Cloud Storage bucket:
+  # gcs:
+  #   bucket: batch-files                  # required
+  #   base_url: http://fake-gcs:4443       # emulator
+  #   allow_http: false
+  #   service_account_path: /etc/gcs/key.json
+  #   service_account_key: '{"type": "service_account", ...}'
+  #   skip_signature: false
+  #   client: {connect_timeout: 5, read_timeout: 30, max_retries: 10, retry_timeout: 180}
+
+files:
+  # Files table; its companion tables share the prefix.
+  table: batch_gateway_files
+  # Largest file an upload may carry. A larger file part is answered with
+  # 400 (param file) as soon as the limit is crossed.
+  max_file_bytes: 209715200
+  # Bytes every tenant may hold in files, pending uploads included.
+  tenant_quota_bytes: 10737418240
+  # Bytes an upload request may carry beyond the file (multipart framing and
+  # text fields). A Content-Length above max_file_bytes plus this is
+  # answered with 413 before reading.
+  max_form_overhead_bytes: 65536
+  # Time allowed for one upload, from the first byte to the commit.
+  upload_timeout: 600
+  # Extra time for upload completion recovery and cleanup.
+  reconciliation_timeout: 30
+  # Age after which a pending upload counts as abandoned and the gc role
+  # reclaims it. At least upload_timeout + reconciliation_timeout +
+  # abandon_margin, and at least system_write_timeout + abandon_margin.
+  abandon_after: 900
+  # At least 5.
+  abandon_margin: 5
+  # Time allowed for writing a batch output or error file.
+  system_write_timeout: 3600
+  # Lease a gc pass holds on a row it is cleaning up.
+  cleanup_lease: 300
+  # Rows each gc step handles per pass.
+  reap_batch_size: 100
+  # Expiration of uploads sent without expires_after, 3600 to 2592000.
+  # Unset: batch uploads expire after 30 days, others never.
+  # default_expires_after: 86400
+
+batches:
+  # Batches table.
+  table: batch_gateway_batches
+  # Endpoints batches may target beyond the OpenAI ones: /v1/responses,
+  # /v1/chat/completions, /v1/embeddings, /v1/completions, /v1/moderations,
+  # /v1/images/generations, /v1/images/edits and /v1/videos.
+  extra_endpoints: []
+  # Accepted completion_window range. The defaults accept 1s to 720h.
+  min_completion_window: 1
+  max_completion_window: 2592000
+  # Request headers captured at batch creation and sent on every request
+  # dispatched for the batch. They are sealed (see sealing) before storage.
+  pass_through_headers: []
+
+gc:
+  # Time between garbage collection passes.
+  interval: 60
+
+logging:
+  # json or text.
+  format: json
+  # tracing_subscriber filter such as info or batch_gateway=debug,info.
+  # RUST_LOG replaces it when set.
+  level: info
+
+tracing:
+  # OTLP gRPC endpoint for spans. No export when unset. W3C traceparent on
+  # incoming requests is honored either way.
+  # otlp_endpoint: http://otel-collector:4317
+  service_name: batch-gateway
+
+# Encryption at rest of captured pass-through headers. Enabled by default:
+# with sealing enabled and no key configured the gateway refuses to start.
+sealing:
+  # false stores new envelopes in plaintext and logs a warning.
+  enabled: true
+  # symmetric or kem.
+  scheme: symmetric
+  # Whether an enabled sealer opens plaintext envelopes written while sealing
+  # was disabled.
+  accept_plaintext: false
+  # A keyring of 256-bit keys given as 32 raw bytes, 64 hex characters or
+  # base64. Every key opens; active_key seals. Rotate by adding a key and
+  # moving active_key to it. Each key sets exactly one of file and env.
+  symmetric:
+    active_key: k1
+    keys:
+      - id: k1
+        file: /etc/batch-gateway/sealing/k1.key
+      # - id: k0
+      #   env: BATCH_GATEWAY_SEALING_K0
+  # Key encapsulation to a public key: a sealing-only process needs only
+  # public_key_file; an opening process sets private_key_file or
+  # private_key_env. Algorithms: ecdh-p384, ml-kem-768, ml-kem-1024. This
+  # build refuses ML-KEM keys at startup: the openssl crate has no
+  # encapsulation binding yet.
+  # kem:
+  #   active_key: q1
+  #   keys:
+  #     - id: q1
+  #       algorithm: ml-kem-768
+  #       public_key_file: /etc/batch-gateway/sealing/q1.pub.pem
+  #       private_key_file: /etc/batch-gateway/sealing/q1.key.pem

@@ -3,15 +3,22 @@
 
 use crate::{
     batches::{
+        catalog::BatchCatalogError,
         contracts::{
             Batch, BatchError, BatchErrors, BatchObjectType, BatchRequestCounts, ListBatchesQuery,
             ListBatchesResponse,
         },
-        model::{BatchErrorEntry, BatchId, BatchInfo, BatchListQuery, BatchPage, RequestCounts},
+        model::{
+            BatchErrorEntry, BatchId, BatchInfo, BatchListLimit, BatchListQuery, BatchPage,
+            RequestCounts,
+        },
         service::BatchServiceError,
     },
     error::{ErrorResponse, ErrorType, HttpError},
-    files::contracts::ListObjectType,
+    files::{
+        catalog::{BackendFailure, CatalogBackendError},
+        contracts::{InvalidField, ListObjectType},
+    },
 };
 
 impl From<BatchInfo> for Batch {
@@ -84,7 +91,9 @@ impl TryFrom<ListBatchesQuery> for BatchListQuery {
     /// A malformed `after` cursor can name no batch, so it maps to
     /// [`BatchServiceError::CursorNotFound`] like an unknown one.
     fn try_from(query: ListBatchesQuery) -> Result<Self, Self::Error> {
-        let limit = query.effective_limit();
+        let limit = BatchListLimit::new(query.effective_limit()).map_err(|error| {
+            BatchServiceError::InvalidField(InvalidField::new("limit", error.to_string()))
+        })?;
         let after = query
             .after
             .map(|after| after.parse::<BatchId>())
@@ -145,7 +154,17 @@ impl BatchServiceError {
                 ErrorType::InvalidRequestError,
                 None,
             ),
-            Self::IdGeneration(_) | Self::InputFile(_) | Self::Catalog(_) => (
+            Self::Catalog(BatchCatalogError::Backend(backend)) if is_transient(backend) => (
+                503,
+                "The service is temporarily unavailable. Retry the request.".to_owned(),
+                ErrorType::ServerError,
+                None,
+            ),
+            Self::IdGeneration(_)
+            | Self::HeaderEncoding(_)
+            | Self::Sealing(_)
+            | Self::InputFile(_)
+            | Self::Catalog(_) => (
                 500,
                 "Internal server error.".to_owned(),
                 ErrorType::ServerError,
@@ -159,6 +178,15 @@ impl BatchServiceError {
     }
 }
 
+/// Whether a backend failure is unavailability, a lock timeout or another
+/// failure that persisted through the catalog's retries.
+fn is_transient(error: &CatalogBackendError) -> bool {
+    matches!(
+        error.failure,
+        BackendFailure::Unavailable | BackendFailure::Retryable
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -169,8 +197,8 @@ mod tests {
             contracts::{Batch, ListBatchesQuery, ListBatchesResponse},
             metadata::Metadata,
             model::{
-                BatchErrorEntry, BatchId, BatchInfo, BatchListQuery, BatchStatus, BatchTimestamps,
-                RequestCounts,
+                BatchErrorEntry, BatchId, BatchInfo, BatchListLimit, BatchListQuery, BatchStatus,
+                BatchTimestamps, RequestCounts,
             },
             service::BatchServiceError,
         },
@@ -321,7 +349,7 @@ mod tests {
         assert_eq!(
             BatchListQuery::try_from(ListBatchesQuery::default()).unwrap(),
             BatchListQuery {
-                limit: 20,
+                limit: BatchListLimit::DEFAULT,
                 after: None
             }
         );
@@ -332,7 +360,7 @@ mod tests {
             })
             .unwrap(),
             BatchListQuery {
-                limit: 5,
+                limit: BatchListLimit::new(5).unwrap(),
                 after: Some(id(3))
             }
         );
@@ -440,8 +468,8 @@ mod tests {
             )),
             BatchServiceError::Catalog(BatchCatalogError::Conflict),
             BatchServiceError::Catalog(BatchCatalogError::Backend(CatalogBackendError::new(
-                BackendFailure::Unavailable,
-                "down",
+                BackendFailure::NonRetryable,
+                "corrupt",
             ))),
         ] {
             let rendered = error.to_http_error(Some("batch_x"));
@@ -449,6 +477,15 @@ mod tests {
             assert_eq!(rendered.body.error.error_type, ErrorType::ServerError);
             assert_eq!(rendered.body.error.message, "Internal server error.");
             assert_eq!(rendered.body.error.param, None);
+        }
+        for failure in [BackendFailure::Unavailable, BackendFailure::Retryable] {
+            let error = BatchServiceError::Catalog(BatchCatalogError::Backend(
+                CatalogBackendError::new(failure, "lock timeout"),
+            ));
+            let rendered = error.to_http_error(Some("batch_x"));
+            assert_eq!(rendered.status, 503, "{failure:?}");
+            assert_eq!(rendered.body.error.error_type, ErrorType::ServerError);
+            assert!(!rendered.body.error.message.contains("lock"));
         }
     }
 

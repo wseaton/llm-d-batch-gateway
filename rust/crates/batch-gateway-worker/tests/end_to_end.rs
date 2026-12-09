@@ -1,0 +1,722 @@
+//! Batches run end to end: the default Batch service creates them, Rust
+//! batch workers process them through the Go llm-d-async worker v1.1.0
+//! against a vllm-vcr inference server, and the tests read the output and
+//! error files back through the Files service.
+//!
+//! One test starts every container once and runs every scenario against
+//! it concurrently: each scenario has its own batches table and result
+//! route, and all share the request queue, the Go workers and the inference
+//! server. The Redis transport runs every scenario; the SQL transport runs
+//! the happy path.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers outside #[test] functions fail loudly"
+)]
+
+mod common;
+
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+use batch_gateway_core::{
+    batches::{
+        headers::PassThroughHeaders,
+        ledger::{BatchLedger as _, BatchRequestId, NewLine},
+        model::{BatchInfo, BatchStatus, RequestCounts},
+        service::BatchService as _,
+    },
+    files::{
+        contracts::FilePurpose,
+        service::{FileService as _, FileServiceError, NewFileContent},
+    },
+};
+use batch_gateway_worker::{
+    gc::{OrphanSweep, WorkerGc},
+    spill::SpillStore,
+};
+use bytes::Bytes;
+use common::{
+    Gateway, OBJECTIVE, Recorder, Scenario, TENANT, Transport, chat, chat_for, line, one_line,
+};
+use futures::StreamExt as _;
+use object_store::{ObjectStoreExt as _, path::Path};
+use sqlx::AssertSqlSafe;
+
+const WAIT: Duration = Duration::from_secs(120);
+
+/// Check every line of a completed batch: output in input order, request
+/// bodies forwarded byte for byte, response bodies as the server sent them.
+async fn assert_outputs(
+    scenario: &Scenario<'_>,
+    recorder: &Recorder,
+    batch: &BatchInfo,
+    bodies: &[(String, String)],
+) {
+    let output = scenario
+        .gateway
+        .read_lines(batch.output_file_id.as_ref().unwrap())
+        .await;
+    assert_eq!(
+        output
+            .iter()
+            .map(|l| l.custom_id.as_str())
+            .collect::<Vec<_>>(),
+        bodies.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        "{}: one output line per request, in input order",
+        scenario.name
+    );
+    for (out, (custom_id, body)) in output.iter().zip(bodies) {
+        assert_eq!(
+            out.id,
+            BatchRequestId::derive(&batch.id, custom_id).as_str()
+        );
+        assert!(out.error.is_none());
+        let response = out.response.as_ref().unwrap();
+        assert_eq!(response.status_code, 200);
+        assert!(!response.request_id.is_empty());
+        let exchanges = recorder.for_body(body.as_bytes());
+        assert!(
+            !exchanges.is_empty(),
+            "{}: {custom_id} was forwarded byte for byte",
+            scenario.name
+        );
+        let upstream: Vec<String> = exchanges
+            .iter()
+            .filter_map(|exchange| exchange.response_body.as_deref().map(one_line))
+            .collect();
+        assert!(
+            upstream.contains(&response.body.get().to_owned()),
+            "{}: {custom_id} body {} is not one the server sent: {upstream:?}",
+            scenario.name,
+            response.body.get()
+        );
+        let completion: serde_json::Value = serde_json::from_str(response.body.get()).unwrap();
+        assert_eq!(completion["object"], "chat.completion");
+    }
+}
+
+/// Lines with distinct bodies; `prefix` keeps bodies unique across scenarios.
+fn requests(prefix: &str, count: usize, max_tokens: u32) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| {
+            (
+                format!("{prefix}-{i}"),
+                chat(&format!("{prefix} request {i}"), max_tokens),
+            )
+        })
+        .collect()
+}
+
+fn input(lines: &[(String, String)]) -> String {
+    lines
+        .iter()
+        .map(|(id, body)| line(id, body) + "\n")
+        .collect()
+}
+
+async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorder, tag: &str) {
+    let scenario = gateway.scenario(&format!("happy_{tag}"), transport).await;
+    let worker = scenario.worker().await;
+    let bodies = requests(&format!("happy {tag}"), 6, 8);
+    let mut headers = PassThroughHeaders::default();
+    headers.insert("X-Batch-Pass", "through-e2e").unwrap();
+    let text = format!("\n{}", input(&bodies)).replace('\n', "\r\n");
+    let created = scenario.create(&text, "24h", headers).await;
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
+    assert_eq!(
+        batch.request_counts,
+        RequestCounts {
+            total: 6,
+            completed: 6,
+            failed: 0
+        }
+    );
+    assert!(batch.errors.is_empty());
+    assert_eq!(batch.error_file_id, None, "no errors, no error file");
+    let at = &batch.timestamps;
+    assert!(at.in_progress_at.is_some() && at.finalizing_at >= at.in_progress_at);
+    assert!(at.completed_at >= at.finalizing_at);
+    assert_outputs(&scenario, recorder, &batch, &bodies).await;
+
+    let output = gateway
+        .files
+        .retrieve(&gateway.owner, batch.output_file_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(output.filename, format!("batch_output_{}.jsonl", batch.id));
+    assert_eq!(output.purpose.as_str(), "batch_output");
+    for (_, body) in &bodies {
+        let exchange = &recorder.for_body(body.as_bytes())[0];
+        assert_eq!(
+            exchange.header("x-batch-pass").as_deref(),
+            Some("through-e2e"),
+            "pass-through headers reach the server: {}",
+            exchange.request_head
+        );
+        assert_eq!(
+            exchange.header("x-gateway-inference-objective").as_deref(),
+            Some(OBJECTIVE)
+        );
+        assert_eq!(
+            exchange
+                .header("x-gateway-inference-fairness-id")
+                .as_deref(),
+            Some(TENANT)
+        );
+    }
+    let (epoch, owner, headers_cleared) = scenario.ownership(&batch.id).await;
+    assert_eq!(
+        (epoch, owner, headers_cleared),
+        (2, None, true),
+        "claimed once, then fenced off by the terminal write"
+    );
+    for state in ["pending", "assigned", "enqueued", "done"] {
+        assert_eq!(
+            scenario.lines_in(&batch.id, state).await,
+            0,
+            "the ledger is deleted"
+        );
+    }
+    let stats = worker.snapshot();
+    assert_eq!(stats.batches_completed, 1);
+    assert_eq!(stats.lines_ingested, 6);
+    assert_eq!(stats.requests_enqueued, 6);
+    assert_eq!(stats.results_recorded, 6);
+    assert_eq!(stats.output_files_created, 1);
+    worker.stop().await;
+}
+
+async fn invalid_input_fails(gateway: &Gateway, transport: &Transport, recorder: &Recorder) {
+    let scenario = gateway.scenario("invalid", transport).await;
+    let valid = chat("invalid scenario valid line", 4);
+    let text = [
+        line("ok", &valid),
+        "{not json".to_owned(),
+        line("ok", &chat("invalid scenario duplicate", 4)),
+        line("get", &valid).replace("\"POST\"", "\"GET\""),
+        String::new(),
+    ]
+    .join("\n");
+    let created = scenario
+        .create(&text, "24h", PassThroughHeaders::default())
+        .await;
+    let empty = scenario
+        .create("\n\n", "24h", PassThroughHeaders::default())
+        .await;
+    let swapped_body = chat("invalid scenario swapped headers", 4);
+    let swapped = scenario
+        .create(
+            &line("swapped", &swapped_body),
+            "24h",
+            PassThroughHeaders::default(),
+        )
+        .await;
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {b} SET pass_through_headers = \
+         (SELECT pass_through_headers FROM {b} WHERE id = $2) WHERE id = $1",
+        b = scenario.batches.table()
+    )))
+    .bind(swapped.id.as_str())
+    .bind(empty.id.as_str())
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+    let worker = scenario.worker().await;
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Failed);
+    assert_eq!(
+        batch
+            .errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.line))
+            .collect::<Vec<_>>(),
+        [
+            ("invalid_json_line", Some(2)),
+            ("duplicate_custom_id", Some(3)),
+            ("invalid_method", Some(4)),
+        ],
+        "{:?}",
+        batch.errors
+    );
+    assert!(batch.timestamps.failed_at.is_some());
+    assert_eq!((batch.output_file_id, batch.error_file_id), (None, None));
+    assert_eq!(batch.request_counts, RequestCounts::default());
+    assert!(
+        recorder.for_body(valid.as_bytes()).is_empty(),
+        "nothing of a failed batch is sent"
+    );
+    let empty = scenario.terminal(&empty.id, WAIT).await;
+    assert_eq!(empty.status, BatchStatus::Failed);
+    assert_eq!(empty.errors.len(), 1);
+    assert_eq!(empty.errors[0].code, "empty_file");
+    let swapped = scenario.terminal(&swapped.id, WAIT).await;
+    assert_eq!(swapped.status, BatchStatus::Failed);
+    assert_eq!(
+        swapped
+            .errors
+            .iter()
+            .map(|e| e.code.as_str())
+            .collect::<Vec<_>>(),
+        ["pass_through_headers_unavailable"],
+        "headers sealed for another batch do not open"
+    );
+    assert!(recorder.for_body(swapped_body.as_bytes()).is_empty());
+    assert_eq!(worker.snapshot().batches_failed, 3);
+    worker.stop().await;
+}
+
+async fn unknown_models_go_to_the_error_file(
+    gateway: &Gateway,
+    transport: &Transport,
+    recorder: &Recorder,
+    tag: &str,
+) {
+    let scenario = gateway.scenario(&format!("models_{tag}"), transport).await;
+    let worker = scenario.worker().await;
+    let known = requests(&format!("models {tag}"), 2, 4);
+    let unknown = chat_for("no-such-model", &format!("models {tag} unknown"), 4);
+    let text = [
+        line(&known[0].0, &known[0].1),
+        line("unknown", &unknown),
+        line(&known[1].0, &known[1].1),
+    ]
+    .join("\n");
+    let created = scenario
+        .create(&text, "24h", PassThroughHeaders::default())
+        .await;
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Completed);
+    assert_eq!(
+        batch.request_counts,
+        RequestCounts {
+            total: 3,
+            completed: 2,
+            failed: 1
+        }
+    );
+    assert_outputs(&scenario, recorder, &batch, &known).await;
+    let errors = gateway
+        .read_lines(batch.error_file_id.as_ref().unwrap())
+        .await;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].custom_id, "unknown");
+    assert_eq!(
+        errors[0].id,
+        BatchRequestId::derive(&batch.id, "unknown").as_str()
+    );
+    assert!(errors[0].response.is_none());
+    let error = errors[0].error.as_ref().unwrap();
+    assert_eq!(error.code, "model_not_found");
+    assert!(error.message.contains("no-such-model"), "{}", error.message);
+    assert!(recorder.for_body(unknown.as_bytes()).is_empty());
+    assert_eq!(worker.snapshot().lines_failed_unrouted, 1);
+    worker.stop().await;
+}
+
+async fn cancel_mid_flight(gateway: &Gateway, transport: &Transport, recorder: &Recorder) {
+    let scenario = gateway.scenario("cancel", transport).await;
+    let worker = scenario.worker().await;
+    let bodies = requests("cancel", 3, 3_000);
+    let created = scenario
+        .create(&input(&bodies), "24h", PassThroughHeaders::default())
+        .await;
+    tokio::time::timeout(WAIT, async {
+        while recorder.for_body(bodies[0].1.as_bytes()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the first request reached the server");
+    let cancelling = scenario
+        .service
+        .cancel(&gateway.owner, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(cancelling.status, BatchStatus::Cancelling);
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Cancelled, "{batch:?}");
+    assert!(batch.timestamps.cancelled_at >= batch.timestamps.cancelling_at);
+    assert_eq!(
+        batch.request_counts,
+        RequestCounts {
+            total: 3,
+            completed: 0,
+            failed: 3
+        }
+    );
+    assert_eq!(batch.output_file_id, None);
+    let errors = gateway
+        .read_lines(batch.error_file_id.as_ref().unwrap())
+        .await;
+    assert_eq!(
+        errors
+            .iter()
+            .map(|l| (
+                l.custom_id.as_str(),
+                l.error.as_ref().unwrap().code.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("cancel-0", "batch_cancelled"),
+            ("cancel-1", "batch_cancelled"),
+            ("cancel-2", "batch_cancelled")
+        ]
+    );
+    tokio::time::timeout(WAIT, async {
+        while worker.snapshot().results_discarded < 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the transport cancelled every submitted request");
+    assert!(
+        recorder.for_body(bodies[0].1.as_bytes())[0]
+            .response_body
+            .is_none(),
+        "inference was cut off"
+    );
+    assert_eq!(worker.snapshot().batches_cancelled, 1);
+    worker.stop().await;
+}
+
+async fn short_windows_expire(gateway: &Gateway, transport: &Transport) {
+    let scenario = gateway.scenario("expire", transport).await;
+    let bodies = requests("expire", 2, 3_000);
+    let running = scenario
+        .create(&input(&bodies), "6s", PassThroughHeaders::default())
+        .await;
+    let unstarted = scenario
+        .create(
+            &input(&requests("expire unstarted", 1, 4)),
+            "24h",
+            PassThroughHeaders::default(),
+        )
+        .await;
+    scenario.set(&unstarted.id, "expires_at = created_at").await;
+    let worker = scenario.worker().await;
+
+    let batch = scenario.terminal(&running.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Expired, "{batch:?}");
+    assert!(batch.timestamps.expired_at >= Some(batch.timestamps.expires_at));
+    assert!(batch.timestamps.finalizing_at.is_some());
+    assert_eq!(
+        batch.request_counts,
+        RequestCounts {
+            total: 2,
+            completed: 0,
+            failed: 2
+        }
+    );
+    assert_eq!(batch.output_file_id, None);
+    let errors = gateway
+        .read_lines(batch.error_file_id.as_ref().unwrap())
+        .await;
+    assert_eq!(errors.len(), 2);
+    for error in &errors {
+        assert_eq!(error.error.as_ref().unwrap().code, "batch_expired");
+    }
+
+    let never = scenario.terminal(&unstarted.id, WAIT).await;
+    assert_eq!(never.status, BatchStatus::Expired);
+    assert_eq!(never.timestamps.in_progress_at, None);
+    assert_eq!((never.output_file_id, never.error_file_id), (None, None));
+    assert_eq!(worker.snapshot().batches_expired, 2);
+    worker.stop().await;
+}
+
+async fn takeover_after_a_crash(gateway: &Gateway, transport: &Transport, recorder: &Recorder) {
+    let scenario = gateway.scenario("takeover", transport).await;
+    let first = scenario.worker().await;
+    let bodies = requests("takeover", 6, 150);
+    let created = scenario
+        .create(&input(&bodies), "24h", PassThroughHeaders::default())
+        .await;
+    tokio::time::timeout(WAIT, async {
+        while scenario.lines_in(&created.id, "enqueued").await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first worker enqueued requests");
+    first.kill().await;
+    assert!(
+        scenario.lines_in(&created.id, "done").await < 6,
+        "the crash happened mid-flight"
+    );
+    let (epoch, owner, _) = scenario.ownership(&created.id).await;
+    assert_eq!(epoch, 1);
+    assert!(owner.is_some(), "a crash does not release the batch");
+
+    let second = scenario.worker().await;
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
+    assert_eq!(
+        batch.request_counts,
+        RequestCounts {
+            total: 6,
+            completed: 6,
+            failed: 0
+        }
+    );
+    assert_outputs(&scenario, recorder, &batch, &bodies).await;
+    assert_eq!(
+        scenario.ownership(&created.id).await.0,
+        3,
+        "two claims and the terminal write"
+    );
+    let stats = second.snapshot();
+    assert_eq!(stats.batches_claimed, 1);
+    assert_eq!(stats.batches_completed, 1);
+    assert_eq!(stats.lines_ingested, 0, "the input was ingested once");
+    second.stop().await;
+}
+
+async fn workers_share_a_result_route(
+    gateway: &Gateway,
+    transport: &Transport,
+    recorder: &Recorder,
+) {
+    let mut scenario = gateway.scenario("shared", transport).await;
+    scenario.config["max_concurrent_batches"] = 1.into();
+    let workers = [scenario.worker().await, scenario.worker().await];
+    let mut batches = Vec::new();
+    for b in 0..4 {
+        let bodies = requests(&format!("shared {b}"), 3, 32);
+        let created = scenario
+            .create(&input(&bodies), "24h", PassThroughHeaders::default())
+            .await;
+        batches.push((created.id, bodies));
+    }
+    for (id, bodies) in &batches {
+        let batch = scenario.terminal(id, WAIT).await;
+        assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
+        assert_outputs(&scenario, recorder, &batch, bodies).await;
+    }
+    let stats = workers.each_ref().map(|worker| worker.snapshot());
+    assert_eq!(
+        stats.iter().map(|s| s.batches_completed).sum::<u64>(),
+        4,
+        "{stats:?}"
+    );
+    assert!(
+        stats.iter().all(|s| s.batches_claimed >= 1),
+        "both workers own batches: {stats:?}"
+    );
+    assert_eq!(
+        stats.iter().map(|s| s.results_recorded).sum::<u64>(),
+        12,
+        "every result is recorded once, by whichever worker received it: {stats:?}"
+    );
+    for worker in workers {
+        worker.stop().await;
+    }
+}
+
+async fn large_bodies_spill(gateway: &Gateway, transport: &Transport, recorder: &Recorder) {
+    let mut scenario = gateway.scenario("spill", transport).await;
+    scenario.config["results"]["spill_threshold_bytes"] = 64.into();
+    let worker = scenario.worker().await;
+    let bodies = requests("spill", 3, 16);
+    let created = scenario
+        .create(&input(&bodies), "24h", PassThroughHeaders::default())
+        .await;
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
+    assert_outputs(&scenario, recorder, &batch, &bodies).await;
+    assert_eq!(worker.snapshot().bodies_spilled, 3);
+    assert_eq!(
+        gateway.spill_dir.count_files("spill-spill"),
+        0,
+        "spilled bodies are deleted with the ledger"
+    );
+    worker.stop().await;
+}
+
+async fn gc_sweeps_what_crashes_leave(gateway: &Gateway, transport: &Transport) {
+    let scenario = gateway.scenario("gc", transport).await;
+    let worker = scenario.worker().await;
+    let done = scenario
+        .create(
+            &input(&requests("gc", 2, 4)),
+            "24h",
+            PassThroughHeaders::default(),
+        )
+        .await;
+    let done = scenario.terminal(&done.id, WAIT).await;
+    assert_eq!(done.status, BatchStatus::Completed);
+    worker.stop().await;
+
+    let stranded = scenario
+        .create(
+            &input(&requests("gc stranded", 1, 4)),
+            "24h",
+            PassThroughHeaders::default(),
+        )
+        .await;
+    let request_id = BatchRequestId::derive(&stranded.id, "c");
+    scenario
+        .catalog
+        .insert_lines(
+            &stranded.id,
+            &[NewLine {
+                ordinal: 0,
+                custom_id: "c".to_owned(),
+                request_id: request_id.clone(),
+                model: None,
+            }],
+        )
+        .await
+        .unwrap();
+    scenario
+        .set(&stranded.id, "status = 'failed', failed_at = created_at")
+        .await;
+    gateway
+        .spill
+        .put(
+            &Path::from(format!("spill-gc/{}/{request_id}/body", stranded.id)),
+            Bytes::from_static(b"{}").into(),
+        )
+        .await
+        .unwrap();
+
+    let file = |name: String| NewFileContent {
+        filename: name,
+        purpose: FilePurpose::BatchOutput,
+        expires_after: None,
+        size: None,
+    };
+    let orphan = gateway
+        .files
+        .create_file(
+            &gateway.owner,
+            file(format!("batch_output_{}.jsonl", done.id)),
+            futures::stream::iter([Ok(Bytes::from_static(b"{}\n"))]).boxed(),
+        )
+        .await
+        .unwrap();
+    let bystander = gateway
+        .files
+        .create_file(
+            &gateway.owner,
+            file("batch_output_elsewhere.jsonl".to_owned()),
+            futures::stream::iter([Ok(Bytes::from_static(b"{}\n"))]).boxed(),
+        )
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {}_fin (batch_id, epoch, started_at) VALUES \
+         ($1, 7, extract(epoch FROM now())::bigint - 60), \
+         ($1, 8, extract(epoch FROM now())::bigint)",
+        scenario.batches.table()
+    )))
+    .bind(done.id.as_str())
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+
+    let gc = WorkerGc::new(
+        Arc::clone(&scenario.catalog) as _,
+        Arc::clone(&scenario.catalog) as _,
+        Arc::clone(&gateway.files) as _,
+        SpillStore::new(Arc::clone(&gateway.spill), "spill-gc").unwrap(),
+        Duration::from_secs(30),
+    );
+    assert_eq!(gc.sweep_stranded_ledgers(10).await.unwrap(), 1);
+    assert_eq!(gc.sweep_stranded_ledgers(10).await.unwrap(), 0);
+    assert_eq!(scenario.lines_in(&stranded.id, "pending").await, 0);
+    assert_eq!(gateway.spill_dir.count_files("spill-gc"), 0);
+
+    assert_eq!(
+        gc.sweep_orphaned_outputs(10).await.unwrap(),
+        OrphanSweep {
+            attempts: 1,
+            deleted: 1
+        },
+        "only the stale attempt is examined"
+    );
+    assert!(matches!(
+        gateway.files.retrieve(&gateway.owner, &orphan.id).await,
+        Err(FileServiceError::NotFound)
+    ));
+    for kept in [done.output_file_id.as_ref().unwrap(), &bystander.id] {
+        gateway.files.retrieve(&gateway.owner, kept).await.unwrap();
+    }
+    assert_eq!(
+        gc.sweep_orphaned_outputs(10).await.unwrap(),
+        OrphanSweep::default()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batches_run_end_to_end_on_both_transports() {
+    let started = std::time::Instant::now();
+    let (vcr, postgres, redis) = tokio::join!(
+        common::start_vcr(),
+        common::start_postgres(),
+        common::start_redis()
+    );
+    let ((_vcr, vcr_port), (_postgres, pg_port), (_redis, redis_port)) = (vcr, postgres, redis);
+    let recorder = Recorder::default();
+    let (recorder_port, proxy) = common::start_recorder(vcr_port, recorder.clone()).await;
+    let (_go_redis, _go_sql) = tokio::join!(
+        common::start_go_worker(
+            "redis-sortedset",
+            serde_json::json!({
+                "url": format!("redis://{}:{redis_port}/0", common::HOST),
+                "result_queue_name": "results-unrouted",
+                "poll_interval_ms": 100,
+                "batch_size": 10,
+            }),
+            recorder_port,
+        ),
+        common::start_go_worker(
+            "sql",
+            serde_json::json!({
+                "url": format!(
+                    "postgres://postgres:{}@{}:{pg_port}/postgres?sslmode=disable",
+                    common::POSTGRES_PASSWORD,
+                    common::HOST
+                ),
+                "result_queue_name": "results-unrouted",
+                "poll_interval_ms": 100,
+            }),
+            recorder_port,
+        ),
+    );
+    let gateway = Gateway::new(pg_port).await;
+    let ready = started.elapsed();
+    let redis = Transport::Redis { port: redis_port };
+    let sql = Transport::Sql { port: pg_port };
+    tokio::join!(
+        happy_path(&gateway, &redis, &recorder, "redis"),
+        invalid_input_fails(&gateway, &redis, &recorder),
+        unknown_models_go_to_the_error_file(&gateway, &redis, &recorder, "redis"),
+        cancel_mid_flight(&gateway, &redis, &recorder),
+        short_windows_expire(&gateway, &redis),
+        takeover_after_a_crash(&gateway, &redis, &recorder),
+        workers_share_a_result_route(&gateway, &redis, &recorder),
+        large_bodies_spill(&gateway, &redis, &recorder),
+        gc_sweeps_what_crashes_leave(&gateway, &redis),
+        happy_path(&gateway, &sql, &recorder, "sql"),
+        unknown_models_go_to_the_error_file(&gateway, &sql, &recorder, "sql"),
+    );
+    let ids: BTreeSet<String> = recorder
+        .exchanges()
+        .iter()
+        .map(|exchange| exchange.request_head.lines().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from(["POST /v1/chat/completions HTTP/1.1".to_owned()]),
+        "every request went to the batch endpoint"
+    );
+    proxy.abort();
+    eprintln!(
+        "containers ready after {ready:?}, scenarios done after {:?}",
+        started.elapsed()
+    );
+}

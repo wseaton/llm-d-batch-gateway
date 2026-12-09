@@ -1,16 +1,18 @@
-//! Postgres implementation of the [`BatchCatalog`].
+//! Postgres implementations of the [`BatchCatalog`] and of the worker's
+//! batch ownership and request ledger.
 //!
 //! Each transition is one conditional statement in its own transaction.
-//! `create` and `request_cancel` are retried on retryable failures: a repeat
-//! is a no-op by state check. Reads are not retried.
+//! `create` and `request_cancel` are retried on retryable failures. Reads are
+//! not retried.
 
 mod request;
 pub mod schema;
+pub mod worker;
 
 use async_trait::async_trait;
 use batch_gateway_core::{
     batches::{
-        catalog::{BatchCatalog, BatchCatalogError, NewBatch, StoredBatch},
+        catalog::{BatchCatalog, BatchCatalogError, NewBatch},
         model::{BatchId, BatchInfo, BatchListQuery, BatchPage, BatchStatus},
     },
     files::catalog::CatalogBackendError,
@@ -128,7 +130,7 @@ impl BatchCatalog for PostgresBatchCatalog {
         &self,
         owner: &StateOwner,
         id: &BatchId,
-    ) -> Result<Option<StoredBatch>, BatchCatalogError> {
+    ) -> Result<Option<BatchInfo>, BatchCatalogError> {
         request::get(self, owner, id)
             .await
             .map_err(BatchCatalogError::Backend)

@@ -127,16 +127,22 @@ impl CompletionWindowBounds {
     /// Default longest window: thirty days.
     pub const DEFAULT_MAX: Duration = Duration::from_secs(30 * 24 * 3_600);
 
+    /// Longest window any bounds may accept: one year.
+    pub const LIMIT: Duration = Duration::from_secs(366 * 24 * 3_600);
+
     /// Bounds from `min` to `max` inclusive. Sub-second parts are dropped.
     ///
     /// # Errors
     ///
     /// Returns [`CompletionWindowBoundsError`] when `min` is under one second
-    /// or above `max`.
+    /// or above `max`, or `max` is above [`Self::LIMIT`].
     pub fn new(min: Duration, max: Duration) -> Result<Self, CompletionWindowBoundsError> {
         let (min_seconds, max_seconds) = (min.as_secs(), max.as_secs());
         if min_seconds == 0 {
             return Err(CompletionWindowBoundsError::ZeroMinimum);
+        }
+        if max_seconds > Self::LIMIT.as_secs() {
+            return Err(CompletionWindowBoundsError::MaximumTooLarge);
         }
         if min_seconds > max_seconds {
             return Err(CompletionWindowBoundsError::MinimumAboveMaximum);
@@ -184,6 +190,9 @@ pub enum CompletionWindowBoundsError {
     /// The shortest window exceeds the longest.
     #[error("the minimum completion window exceeds the maximum")]
     MinimumAboveMaximum,
+    /// The longest window exceeds [`CompletionWindowBounds::LIMIT`].
+    #[error("the maximum completion window must be at most 366 days")]
+    MaximumTooLarge,
 }
 
 #[cfg(test)]
@@ -313,6 +322,23 @@ mod tests {
             CompletionWindowBounds::new(Duration::from_secs(6), Duration::from_secs(5)),
             Err(CompletionWindowBoundsError::MinimumAboveMaximum)
         );
+        let widest =
+            CompletionWindowBounds::new(Duration::from_secs(1), CompletionWindowBounds::LIMIT)
+                .unwrap();
+        assert!(widest.parse("8784h").is_ok());
+        assert!(widest.parse("8785h").is_err());
+        assert!(widest.parse("18446744073709551615s").is_err());
+        for huge in [
+            CompletionWindowBounds::LIMIT + Duration::from_secs(1),
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ] {
+            assert_eq!(
+                CompletionWindowBounds::new(Duration::from_secs(1), huge),
+                Err(CompletionWindowBoundsError::MaximumTooLarge),
+                "{huge:?}"
+            );
+        }
     }
 
     #[test]

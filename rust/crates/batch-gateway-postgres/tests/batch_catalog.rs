@@ -1,7 +1,7 @@
 //! The Postgres batch catalog against a real Postgres: create and get round
-//! trips, idempotent create, tenant isolation, keyset listing, every cancel
-//! branch, cancel races, schema initialization and validation, failure
-//! classification and index use.
+//! trips, opaque sealed headers, idempotent create, tenant isolation, keyset
+//! listing, every cancel branch, cancel races, lifecycle constraints, schema
+//! initialization and validation, failure classification and index use.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,20 +16,23 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use batch_gateway_core::{
     batches::{
         catalog::{BatchCatalog as _, BatchCatalogError, NewBatch},
-        headers::PassThroughHeaders,
         metadata::Metadata,
         model::{
-            BatchErrorEntry, BatchId, BatchInfo, BatchListQuery, BatchPage, BatchStatus,
-            BatchTimestamps, RequestCounts,
+            BatchErrorEntry, BatchId, BatchInfo, BatchListLimit, BatchListQuery, BatchPage,
+            BatchStatus, BatchTimestamps, RequestCounts,
         },
     },
     files::{catalog::BackendFailure, model::FileExpiration},
     owner::StateOwner,
+    sealing::SealedBytes,
 };
 use batch_gateway_postgres::{
     batches::{
         PostgresBatchCatalog,
-        schema::{BATCHES_SCHEMA_VERSION, batches_table, initialize_batches_schema, version_table},
+        schema::{
+            BATCHES_SCHEMA_VERSION, batches_table, claim_statement, initialize_batches_schema,
+            version_table,
+        },
     },
     schema::{SchemaError, TableName},
 };
@@ -80,6 +83,22 @@ async fn ownership(
     .unwrap()
 }
 
+/// The stored `pass_through_headers` column of a row.
+async fn stored_headers(pg: &Postgres, c: &PostgresBatchCatalog, id: &BatchId) -> Option<Vec<u8>> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT pass_through_headers FROM {} WHERE id = $1",
+        c.table()
+    )))
+    .bind(id.as_str())
+    .fetch_one(&pg.pool)
+    .await
+    .unwrap()
+}
+
+fn sealed(bytes: &[u8]) -> SealedBytes {
+    SealedBytes::from_stored(bytes.to_vec())
+}
+
 fn new_batch(n: u32, owner: &StateOwner) -> NewBatch {
     NewBatch {
         id: bid(n),
@@ -89,7 +108,7 @@ fn new_batch(n: u32, owner: &StateOwner) -> NewBatch {
         completion_window: "24h".parse().unwrap(),
         metadata: None,
         output_expires_after: None,
-        pass_through_headers: PassThroughHeaders::default(),
+        sealed_headers: sealed(format!("sealed-{n}").as_bytes()),
     }
 }
 
@@ -98,7 +117,10 @@ fn ids(page: &BatchPage) -> Vec<BatchId> {
 }
 
 fn query(limit: u32, after: Option<BatchId>) -> BatchListQuery {
-    BatchListQuery { limit, after }
+    BatchListQuery {
+        limit: BatchListLimit::new(limit).unwrap(),
+        after,
+    }
 }
 
 fn failure(error: &BatchCatalogError) -> BackendFailure {
@@ -113,9 +135,6 @@ async fn create_and_get_round_trip_every_field() {
     let pg = Postgres::start().await;
     let c = catalog(&pg).await;
     let a = owner("t1", "alice");
-    let mut headers = PassThroughHeaders::default();
-    headers.insert("X-Api-Key", "hunter2").unwrap();
-    headers.insert("x-objective", "gold").unwrap();
     let metadata = Metadata::try_from(BTreeMap::from([
         ("customer".to_owned(), "c\u{e9}".to_owned()),
         ("empty".to_owned(), String::new()),
@@ -126,7 +145,7 @@ async fn create_and_get_round_trip_every_field() {
         completion_window: "1h30m".parse().unwrap(),
         metadata: Some(metadata.clone()),
         output_expires_after: Some(FileExpiration::try_from(7_200).unwrap()),
-        pass_through_headers: headers.clone(),
+        sealed_headers: sealed(b"\x01\x00\xffopaque"),
         ..new_batch(1, &a)
     };
     let before = db_now(&pg).await;
@@ -161,9 +180,12 @@ async fn create_and_get_round_trip_every_field() {
             output_expires_after: Some(FileExpiration::try_from(7_200).unwrap()),
         }
     );
-    let stored = c.get(&a, &bid(1)).await.unwrap().unwrap();
-    assert_eq!(stored.info, created);
-    assert_eq!(stored.pass_through_headers, headers);
+    assert_eq!(c.get(&a, &bid(1)).await.unwrap().unwrap(), created);
+    assert_eq!(
+        stored_headers(&pg, &c, &bid(1)).await.as_deref(),
+        Some(&b"\x01\x00\xffopaque"[..]),
+        "the sealed bytes are stored as given"
+    );
     assert_eq!(ownership(&pg, &c, &bid(1)).await, (None, 0, None));
     let (tenant, issuer, subject): (String, String, String) =
         sqlx::query_as(AssertSqlSafe(format!(
@@ -195,7 +217,7 @@ async fn create_and_get_round_trip_every_field() {
         ),
     )
     .await;
-    let finished = c.get(&a, &bid(1)).await.unwrap().unwrap().info;
+    let finished = c.get(&a, &bid(1)).await.unwrap().unwrap();
     assert_eq!(finished.status, BatchStatus::Completed);
     assert_eq!(finished.output_file_id, Some(fid(2)));
     assert_eq!(finished.error_file_id, Some(fid(3)));
@@ -256,11 +278,9 @@ async fn absent_and_empty_metadata_stay_distinct() {
         .await
         .unwrap();
     assert_eq!(empty.metadata, Some(Metadata::default()));
-    let stored = c.get(&a, &bid(1)).await.unwrap().unwrap();
-    assert_eq!(stored.info.metadata, None);
-    assert!(stored.pass_through_headers.is_empty());
+    assert_eq!(c.get(&a, &bid(1)).await.unwrap().unwrap().metadata, None);
     assert_eq!(
-        c.get(&a, &bid(2)).await.unwrap().unwrap().info.metadata,
+        c.get(&a, &bid(2)).await.unwrap().unwrap().metadata,
         Some(Metadata::default())
     );
 }
@@ -270,27 +290,42 @@ async fn create_is_idempotent_and_conflicts() {
     let pg = Postgres::start().await;
     let c = catalog(&pg).await;
     let a = owner("t1", "alice");
-    let mut headers = PassThroughHeaders::default();
-    headers.insert("x-key", "v").unwrap();
     let new = NewBatch {
         metadata: Some(
             Metadata::try_from(BTreeMap::from([("k".to_owned(), "v".to_owned())])).unwrap(),
         ),
         output_expires_after: Some(FileExpiration::MAX),
-        pass_through_headers: headers,
+        sealed_headers: sealed(b"first"),
         ..new_batch(1, &a)
     };
     let first = c.create(&new).await.unwrap();
     assert_eq!(c.create(&new).await.unwrap(), first, "an identical retry");
+    let resealed = NewBatch {
+        sealed_headers: sealed(b"second"),
+        ..new.clone()
+    };
+    assert_eq!(
+        c.create(&resealed).await.unwrap(),
+        first,
+        "a retry that sealed the headers again is the same batch"
+    );
+    assert_eq!(
+        stored_headers(&pg, &c, &bid(1)).await.as_deref(),
+        Some(&b"first"[..]),
+        "the first ciphertext is kept"
+    );
     c.request_cancel(&a, &bid(1)).await.unwrap();
     assert_eq!(
         c.create(&new).await.unwrap().status,
         BatchStatus::Cancelled,
         "a retry returns the stored record"
     );
+    assert_eq!(
+        stored_headers(&pg, &c, &bid(1)).await,
+        None,
+        "a cancelled batch keeps no headers"
+    );
 
-    let mut other_headers = PassThroughHeaders::default();
-    other_headers.insert("x-key", "w").unwrap();
     let variants = [
         NewBatch {
             owner: owner("t2", "alice"),
@@ -324,14 +359,6 @@ async fn create_is_idempotent_and_conflicts() {
             output_expires_after: None,
             ..new.clone()
         },
-        NewBatch {
-            pass_through_headers: other_headers,
-            ..new.clone()
-        },
-        NewBatch {
-            pass_through_headers: PassThroughHeaders::default(),
-            ..new.clone()
-        },
     ];
     for variant in variants {
         assert!(
@@ -358,7 +385,7 @@ async fn tenant_isolation_and_same_tenant_visibility() {
     );
     let created = c.create(&new_batch(1, &alice)).await.unwrap();
 
-    assert_eq!(c.get(&bob, &bid(1)).await.unwrap().unwrap().info, created);
+    assert_eq!(c.get(&bob, &bid(1)).await.unwrap().unwrap(), created);
     assert_eq!(
         ids(&c.list(&bob, &query(10, None)).await.unwrap()),
         [bid(1)]
@@ -374,7 +401,7 @@ async fn tenant_isolation_and_same_tenant_visibility() {
     );
     assert!(c.request_cancel(&other, &bid(1)).await.unwrap().is_none());
     assert_eq!(
-        c.get(&alice, &bid(1)).await.unwrap().unwrap().info.status,
+        c.get(&alice, &bid(1)).await.unwrap().unwrap().status,
         BatchStatus::Validating,
         "a foreign cancel changes nothing"
     );
@@ -455,6 +482,24 @@ async fn list_pages_newest_first_across_equal_timestamps() {
 }
 
 #[tokio::test]
+async fn list_honours_the_limit_bounds() {
+    let pg = Postgres::start().await;
+    let c = catalog(&pg).await;
+    let a = owner("t1", "alice");
+    for n in 0..101 {
+        c.create(&new_batch(n, &a)).await.unwrap();
+    }
+    let largest = c.list(&a, &query(100, None)).await.unwrap();
+    assert_eq!(largest.data.len(), 100);
+    assert!(largest.has_more);
+    let smallest = c.list(&a, &query(1, None)).await.unwrap();
+    assert_eq!(smallest.data.len(), 1);
+    assert!(smallest.has_more);
+    assert!(BatchListLimit::new(0).is_err());
+    assert!(BatchListLimit::new(101).is_err());
+}
+
+#[tokio::test]
 async fn unknown_cursors_are_rejected() {
     let pg = Postgres::start().await;
     let c = catalog(&pg).await;
@@ -485,30 +530,40 @@ async fn cancel_moves_each_status_as_specified() {
     let c = catalog(&pg).await;
     let a = owner("t1", "alice");
     let claim = "worker_id = 'w1', epoch = epoch + 1, lease_expires_at = extract(epoch FROM now())::bigint + 60";
+    let lapsed = "worker_id = 'w1', epoch = epoch + 1, lease_expires_at = 1";
+    let released = "epoch = epoch + 2";
     let setups = [
-        (1, "validating", false),
-        (2, "validating", true),
-        (3, "in_progress", false),
-        (4, "in_progress", true),
-        (5, "cancelling", true),
-        (6, "cancelled", false),
-        (7, "finalizing", true),
-        (8, "completed", false),
-        (9, "failed", false),
-        (10, "expired", false),
+        (1, "validating", ""),
+        (2, "validating", claim),
+        (3, "in_progress", ""),
+        (4, "in_progress", claim),
+        (5, "cancelling", claim),
+        (6, "cancelled", ""),
+        (7, "finalizing", claim),
+        (8, "completed", ""),
+        (9, "failed", ""),
+        (10, "expired", ""),
+        (11, "validating", lapsed),
+        (12, "validating", released),
     ];
-    for (n, status, claimed) in setups {
+    for (n, status, ownership_sql) in setups {
         c.create(&new_batch(n, &a)).await.unwrap();
-        let ownership_sql = if claimed {
-            format!(", {claim}")
-        } else {
+        let ownership_sql = if ownership_sql.is_empty() {
             String::new()
+        } else {
+            format!(", {ownership_sql}")
         };
         exec(
             &pg,
             &c,
             &format!(
-                "UPDATE {{b}} SET status = '{status}', cancelling_at = CASE WHEN '{status}' IN ('cancelling', 'cancelled') THEN 5 END, \
+                "UPDATE {{b}} SET status = '{status}', \
+                 in_progress_at = CASE WHEN '{status}' NOT IN ('validating', 'cancelled') THEN 1 END, \
+                 finalizing_at = CASE WHEN '{status}' = 'finalizing' THEN 2 END, \
+                 completed_at = CASE WHEN '{status}' = 'completed' THEN 3 END, \
+                 failed_at = CASE WHEN '{status}' = 'failed' THEN 3 END, \
+                 expired_at = CASE WHEN '{status}' = 'expired' THEN 3 END, \
+                 cancelling_at = CASE WHEN '{status}' IN ('cancelling', 'cancelled') THEN 5 END, \
                  cancelled_at = CASE WHEN '{status}' = 'cancelled' THEN 6 END{ownership_sql} WHERE id = '{}'",
                 bid(n)
             ),
@@ -523,8 +578,9 @@ async fn cancel_moves_each_status_as_specified() {
     assert!(at.cancelling_at.is_some_and(|t| t >= now), "{at:?}");
     assert_eq!(at.cancelled_at, at.cancelling_at);
     assert_eq!(ownership(&pg, &c, &bid(1)).await, (None, 0, None));
+    assert_eq!(stored_headers(&pg, &c, &bid(1)).await, None);
 
-    for n in [2, 3, 4] {
+    for n in [2, 3, 4, 11, 12] {
         let cancelling = c.request_cancel(&a, &bid(n)).await.unwrap().unwrap();
         assert_eq!(cancelling.status, BatchStatus::Cancelling, "batch {n}");
         assert!(
@@ -535,11 +591,26 @@ async fn cancel_moves_each_status_as_specified() {
         );
         assert_eq!(cancelling.timestamps.cancelled_at, None, "batch {n}");
         assert_eq!(
-            c.get(&a, &bid(n)).await.unwrap().unwrap().info,
+            c.get(&a, &bid(n)).await.unwrap().unwrap(),
             cancelling,
             "batch {n} is stored as returned"
         );
+        assert!(
+            stored_headers(&pg, &c, &bid(n)).await.is_some(),
+            "batch {n} keeps its headers for the worker that finishes it"
+        );
     }
+    let (worker, epoch, lease) = ownership(&pg, &c, &bid(11)).await;
+    assert_eq!(
+        (worker.as_deref(), epoch, lease),
+        (Some("w1"), 1, Some(1)),
+        "a lapsed claim is left for the next claim to finish"
+    );
+    assert_eq!(
+        ownership(&pg, &c, &bid(12)).await,
+        (None, 2, None),
+        "a released batch was claimed before, so a worker may hold ledger lines"
+    );
     let (worker, epoch, lease) = ownership(&pg, &c, &bid(2)).await;
     assert_eq!(
         (worker.as_deref(), epoch),
@@ -565,7 +636,7 @@ async fn cancel_moves_each_status_as_specified() {
         let again = c.request_cancel(&a, &bid(n)).await.unwrap().unwrap();
         assert_eq!(
             again,
-            c.get(&a, &bid(n)).await.unwrap().unwrap().info,
+            c.get(&a, &bid(n)).await.unwrap().unwrap(),
             "repeat on {n}"
         );
     }
@@ -576,7 +647,7 @@ async fn cancel_moves_each_status_as_specified() {
         (9, BatchStatus::Failed),
         (10, BatchStatus::Expired),
     ] {
-        let before = c.get(&a, &bid(n)).await.unwrap().unwrap().info;
+        let before = c.get(&a, &bid(n)).await.unwrap().unwrap();
         assert!(
             matches!(
                 c.request_cancel(&a, &bid(n)).await,
@@ -584,16 +655,17 @@ async fn cancel_moves_each_status_as_specified() {
             ),
             "batch {n}"
         );
-        assert_eq!(c.get(&a, &bid(n)).await.unwrap().unwrap().info, before);
+        assert_eq!(c.get(&a, &bid(n)).await.unwrap().unwrap(), before);
     }
     assert!(c.request_cancel(&a, &bid(99)).await.unwrap().is_none());
 }
 
-/// Wait until `count` sessions wait on a lock.
+/// Wait until `count` cancel statements wait on a row lock.
 async fn wait_for_lock_waiters(pool: &PgPool, count: i64) {
     for _ in 0..200 {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+             AND query LIKE '%cancelling%'",
         )
         .fetch_one(pool)
         .await
@@ -627,12 +699,16 @@ async fn concurrent_cancels_agree_on_one_transition() {
         tasks.spawn(async move { c.request_cancel(&a, &bid(1)).await });
     }
     wait_for_lock_waiters(&pg.pool, 2).await;
+    assert!(
+        tasks.try_join_next().is_none(),
+        "both cancels are blocked behind the held row lock"
+    );
     held.commit().await.unwrap();
     let mut results = Vec::new();
     while let Some(result) = tasks.join_next().await {
         results.push(result.unwrap().unwrap().unwrap());
     }
-    let stored = c.get(&a, &bid(1)).await.unwrap().unwrap().info;
+    let stored = c.get(&a, &bid(1)).await.unwrap().unwrap();
     assert_eq!(stored.status, BatchStatus::Cancelled);
     assert_eq!(
         results,
@@ -663,6 +739,7 @@ async fn a_cancel_racing_a_claim_sees_the_claim() {
         tokio::spawn(async move { c.request_cancel(&a, &bid(1)).await })
     };
     wait_for_lock_waiters(&pg.pool, 1).await;
+    assert!(!cancel.is_finished(), "the cancel waits for the claim");
     claim.commit().await.unwrap();
     let cancelled = cancel.await.unwrap().unwrap().unwrap();
     assert_eq!(
@@ -676,7 +753,7 @@ async fn a_cancel_racing_a_claim_sees_the_claim() {
     c.create(&new_batch(2, &a)).await.unwrap();
     let mut finalize = pg.pool.begin().await.unwrap();
     sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {} SET status = 'finalizing' WHERE id = $1",
+        "UPDATE {} SET status = 'finalizing', in_progress_at = 1, finalizing_at = 2 WHERE id = $1",
         c.table()
     )))
     .bind(bid(2).as_str())
@@ -688,6 +765,7 @@ async fn a_cancel_racing_a_claim_sees_the_claim() {
         tokio::spawn(async move { c.request_cancel(&a, &bid(2)).await })
     };
     wait_for_lock_waiters(&pg.pool, 1).await;
+    assert!(!cancel.is_finished(), "the cancel waits for the transition");
     finalize.commit().await.unwrap();
     assert!(matches!(
         cancel.await.unwrap(),
@@ -708,6 +786,16 @@ async fn ownership_columns_are_constrained() {
         "UPDATE {b} SET epoch = -1",
         "UPDATE {b} SET status = 'done'",
         "UPDATE {b} SET total_requests = -1",
+        "UPDATE {b} SET status = 'in_progress'",
+        "UPDATE {b} SET status = 'finalizing', in_progress_at = 1",
+        "UPDATE {b} SET status = 'cancelling'",
+        "UPDATE {b} SET status = 'cancelled', cancelling_at = 1",
+        "UPDATE {b} SET status = 'cancelled', cancelled_at = 1",
+        "UPDATE {b} SET status = 'completed'",
+        "UPDATE {b} SET status = 'failed'",
+        "UPDATE {b} SET status = 'expired'",
+        "UPDATE {b} SET total_requests = 2, completed_requests = 2, failed_requests = 1",
+        "UPDATE {b} SET expires_at = created_at - 1",
     ] {
         let result = sqlx::raw_sql(AssertSqlSafe(bad.replace("{b}", c.table().as_str())))
             .execute(&pg.pool)
@@ -718,6 +806,13 @@ async fn ownership_columns_are_constrained() {
         &pg,
         &c,
         "UPDATE {b} SET worker_id = 'w1', lease_expires_at = 1, epoch = 1",
+    )
+    .await;
+    exec(
+        &pg,
+        &c,
+        "UPDATE {b} SET status = 'cancelled', cancelling_at = 1, cancelled_at = 2, \
+         total_requests = 3, completed_requests = 2, failed_requests = 1, expires_at = created_at",
     )
     .await;
 }
@@ -752,7 +847,7 @@ async fn corrupt_rows_are_reported_not_returned() {
         (3, "metadata = '{\"k\": 1}'"),
         (4, "errors = '[{\"message\": \"no code\"}]'"),
         (5, "output_expires_after = 60"),
-        (6, "pass_through_headers = '{\"bad name\": \"v\"}'"),
+        (6, "errors = '\"text\"'"),
     ];
     for (n, set) in corruptions {
         exec(
@@ -922,37 +1017,46 @@ async fn seed_indexed_table(pg: &Postgres, c: &PostgresBatchCatalog) {
         c,
         "INSERT INTO {b} (id, tenant_id, owner_issuer, owner_subject, endpoint, input_file_id, \
                           completion_window, status, created_at, expires_at, worker_id, epoch, \
-                          lease_expires_at) \
+                          lease_expires_at, in_progress_at, cancelling_at, finalizing_at, \
+                          failed_at, completed_at) \
          SELECT 'batch_' || lpad(to_hex(n), 32, '0'), 'tenant' || (n % 100), 'i', 's', \
                 '/v1/chat/completions', 'file-' || lpad(to_hex(n), 32, '0'), '24h', \
-                CASE WHEN n % 20 = 0 THEN 'validating' WHEN n % 20 = 1 THEN 'in_progress' \
-                     WHEN n % 20 = 2 THEN 'cancelling' WHEN n % 20 = 3 THEN 'finalizing' \
-                     WHEN n % 20 = 4 THEN 'failed' ELSE 'completed' END, \
-                n / 3, n / 3 + 86400, \
-                CASE WHEN n % 40 = 1 THEN 'w' END, n % 7, CASE WHEN n % 40 = 1 THEN n END \
-         FROM generate_series(1, 20000) n; \
+                s, n / 3, n / 3 + 86400, \
+                CASE WHEN n % 40 = 1 THEN 'w' END, n % 7 + 1, \
+                CASE WHEN n % 40 = 1 THEN extract(epoch FROM now())::bigint + 3600 END, \
+                CASE WHEN s <> 'validating' THEN n / 3 END, \
+                CASE WHEN s = 'cancelling' THEN n / 3 END, \
+                CASE WHEN s = 'finalizing' THEN n / 3 END, \
+                CASE WHEN s = 'failed' THEN n / 3 END, \
+                CASE WHEN s = 'completed' THEN n / 3 END \
+         FROM (SELECT n, CASE WHEN n % 20 = 0 THEN 'validating' WHEN n % 20 = 1 THEN 'in_progress' \
+                              WHEN n % 20 = 2 THEN 'cancelling' WHEN n % 20 = 3 THEN 'finalizing' \
+                              WHEN n % 20 = 4 THEN 'failed' ELSE 'completed' END AS s \
+               FROM generate_series(1, 20000) n) g; \
          ANALYZE {b}",
     )
     .await;
 }
 
-/// The plan for `sql` with sequential scans, bitmap scans and sorts
-/// discouraged, so a missing index shows up as a plan without it.
-async fn explain(pg: &Postgres, c: &PostgresBatchCatalog, sql: &str) -> String {
+/// The plan the planner picks on its own for `sql`, prepared with
+/// parameter `types` and executed with `args`.
+async fn explain_prepared(pg: &Postgres, sql: &str, types: &str, args: &str) -> String {
     let mut tx = pg.pool.begin().await.unwrap();
-    sqlx::raw_sql(
-        "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_sort = off",
-    )
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "PREPARE statement({types}) AS {sql}"
+    )))
     .execute(&mut *tx)
     .await
     .unwrap();
-    let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "EXPLAIN {}",
-        sql.replace("{b}", c.table().as_str())
-    )))
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
+    let plan: Vec<String> =
+        sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN EXECUTE statement({args})")))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    sqlx::raw_sql("DEALLOCATE statement")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     plan.join("\n")
 }
@@ -1028,24 +1132,26 @@ async fn statements_use_their_indexes() {
         }
     }
 
-    let plan = explain(
+    let plan = explain_prepared(
         &pg,
-        &c,
-        "SELECT id FROM {b} \
-         WHERE status IN ('validating', 'in_progress', 'finalizing', 'cancelling') \
-           AND (worker_id IS NULL OR lease_expires_at <= extract(epoch FROM now())::bigint) \
-         ORDER BY expires_at LIMIT 10 FOR UPDATE SKIP LOCKED",
+        &claim_statement(c.table()),
+        "text, bigint, bigint",
+        "'w2', 60, 10",
     )
     .await;
-    assert_uses(&plan, &c, "_claim_idx");
-    let plan = explain(
-        &pg,
-        &c,
-        "SELECT id FROM {b} \
-         WHERE status IN ('validating', 'in_progress', 'finalizing', 'cancelling') \
-           AND expires_at <= extract(epoch FROM now())::bigint \
-         ORDER BY expires_at LIMIT 10 FOR UPDATE SKIP LOCKED",
-    )
-    .await;
-    assert_uses(&plan, &c, "_claim_idx");
+    assert!(
+        plan.contains(&c.table().derived("_claim_idx")),
+        "plan:\n{plan}"
+    );
+    assert!(!plan.contains("Seq Scan"), "plan:\n{plan}");
+    let claim_scan = plan
+        .lines()
+        .skip_while(|line| !line.contains("_claim_idx"))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        claim_scan.contains("COALESCE(lease_expires_at"),
+        "the lease bound must be an index condition:\n{plan}"
+    );
 }

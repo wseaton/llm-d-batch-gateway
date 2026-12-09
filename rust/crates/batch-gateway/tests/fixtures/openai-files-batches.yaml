@@ -1,0 +1,740 @@
+# Excerpt of the OpenAI OpenAPI document 2.3.0 pinned in praxis-ai
+# (docs/conformance/specs/openai-openapi.yaml): the Files and Batches paths and
+# every schema they reference, without descriptions, examples or x-oaiMeta.
+openapi: 3.1.0
+info:
+  title: OpenAI API
+  version: 2.3.0
+paths:
+  /files:
+    get:
+      operationId: listFiles
+      tags:
+        - Files
+      parameters:
+        - in: query
+          name: purpose
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 10000
+        - name: order
+          in: query
+          schema:
+            type: string
+            default: desc
+            enum:
+              - asc
+              - desc
+        - name: after
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListFilesResponse'
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createFile
+      tags:
+        - Files
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CreateFileRequest'
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenAIFile'
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /files/{file_id}:
+    delete:
+      operationId: deleteFile
+      tags:
+        - Files
+      parameters:
+        - in: path
+          name: file_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteFileResponse'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      operationId: retrieveFile
+      tags:
+        - Files
+      parameters:
+        - in: path
+          name: file_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenAIFile'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /files/{file_id}/content:
+    get:
+      operationId: downloadFile
+      tags:
+        - Files
+      parameters:
+        - in: path
+          name: file_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /batches:
+    post:
+      operationId: createBatch
+      tags:
+        - Batch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBatchRequest'
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      operationId: listBatches
+      tags:
+        - Batch
+      parameters:
+        - in: query
+          name: after
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListBatchesResponse'
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /batches/{batch_id}:
+    get:
+      operationId: retrieveBatch
+      tags:
+        - Batch
+      parameters:
+        - in: path
+          name: batch_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /batches/{batch_id}/cancel:
+    post:
+      operationId: cancelBatch
+      tags:
+        - Batch
+      parameters:
+        - in: path
+          name: batch_id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Batch'
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  schemas:
+    Batch:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum:
+            - batch
+        endpoint:
+          type: string
+        model:
+          type: string
+        errors:
+          type:
+            - object
+            - "null"
+          properties:
+            object:
+              type: string
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/BatchError'
+        input_file_id:
+          type: string
+        completion_window:
+          type: string
+        status:
+          type: string
+          enum:
+            - validating
+            - failed
+            - in_progress
+            - finalizing
+            - completed
+            - expired
+            - cancelling
+            - cancelled
+        output_file_id:
+          type:
+            - string
+            - "null"
+        error_file_id:
+          type:
+            - string
+            - "null"
+        created_at:
+          type: integer
+          format: unixtime
+        in_progress_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        expires_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        finalizing_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        completed_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        failed_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        expired_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        cancelling_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        cancelled_at:
+          type:
+            - integer
+            - "null"
+          format: unixtime
+        request_counts:
+          $ref: '#/components/schemas/BatchRequestCounts'
+        usage:
+          type: object
+          properties:
+            input_tokens:
+              type: integer
+            input_tokens_details:
+              type: object
+              properties:
+                cached_tokens:
+                  type: integer
+              required:
+                - cached_tokens
+            output_tokens:
+              type: integer
+            output_tokens_details:
+              type: object
+              properties:
+                reasoning_tokens:
+                  type: integer
+              required:
+                - reasoning_tokens
+            total_tokens:
+              type: integer
+          required:
+            - input_tokens
+            - input_tokens_details
+            - output_tokens
+            - output_tokens_details
+            - total_tokens
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      required:
+        - id
+        - object
+        - endpoint
+        - input_file_id
+        - completion_window
+        - status
+        - created_at
+    BatchError:
+      type: object
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        param:
+          anyOf:
+            - type: string
+            - type: "null"
+        line:
+          anyOf:
+            - type: integer
+            - type: "null"
+    BatchFileExpirationAfter:
+      type: object
+      title: File expiration policy
+      properties:
+        anchor:
+          type: string
+          enum:
+            - created_at
+        seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+          maximum: 2592000
+      required:
+        - anchor
+        - seconds
+    BatchRequestCounts:
+      type: object
+      properties:
+        total:
+          type: integer
+        completed:
+          type: integer
+        failed:
+          type: integer
+      required:
+        - total
+        - completed
+        - failed
+    CreateBatchRequest:
+      type: object
+      required:
+        - input_file_id
+        - endpoint
+        - completion_window
+      properties:
+        input_file_id:
+          type: string
+        endpoint:
+          type: string
+          enum:
+            - /v1/responses
+            - /v1/chat/completions
+            - /v1/embeddings
+            - /v1/completions
+            - /v1/moderations
+            - /v1/images/generations
+            - /v1/images/edits
+            - /v1/videos
+        completion_window:
+          type: string
+          enum:
+            - 24h
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        output_expires_after:
+          $ref: '#/components/schemas/BatchFileExpirationAfter'
+    CreateFileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        file:
+          type: string
+          format: binary
+        purpose:
+          type: string
+          enum:
+            - assistants
+            - batch
+            - fine-tune
+            - vision
+            - user_data
+            - evals
+        expires_after:
+          $ref: '#/components/schemas/FileExpirationAfter'
+      required:
+        - file
+        - purpose
+    DeleteFileResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          enum:
+            - file
+        deleted:
+          type: boolean
+      required:
+        - id
+        - object
+        - deleted
+    Error:
+      type: object
+      properties:
+        code:
+          anyOf:
+            - type: string
+            - type: "null"
+        message:
+          type: string
+        param:
+          anyOf:
+            - type: string
+            - type: "null"
+        type:
+          type: string
+        misalignment:
+          $ref: '#/components/schemas/MisalignmentErrorDetailsResource'
+      required:
+        - type
+        - message
+        - param
+        - code
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          $ref: '#/components/schemas/Error'
+      required:
+        - error
+    FileExpirationAfter:
+      type: object
+      title: File expiration policy
+      properties:
+        anchor:
+          type: string
+          enum:
+            - created_at
+        seconds:
+          type: integer
+          format: int64
+          minimum: 3600
+          maximum: 2592000
+      required:
+        - anchor
+        - seconds
+    ListBatchesResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Batch'
+        first_id:
+          type: string
+        last_id:
+          type: string
+        has_more:
+          type: boolean
+        object:
+          type: string
+          enum:
+            - list
+      required:
+        - object
+        - data
+        - has_more
+    ListFilesResponse:
+      type: object
+      properties:
+        object:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OpenAIFile'
+        first_id:
+          type: string
+        last_id:
+          type: string
+        has_more:
+          type: boolean
+      required:
+        - object
+        - data
+        - first_id
+        - last_id
+        - has_more
+    Metadata:
+      anyOf:
+        - type: object
+          additionalProperties:
+            type: string
+        - type: "null"
+    MisalignmentErrorDetailsResource:
+      properties:
+        review_target:
+          anyOf:
+            - not:
+                pattern: '[^A-Za-z0-9._~:-]'
+              type: string
+              maxLength: 96
+              minLength: 1
+              pattern: ^[A-Za-z0-9._~:-]+$
+            - type: "null"
+        error_type:
+          $ref: '#/components/schemas/_MisalignmentErrorType'
+        detailed_explanation:
+          type: string
+        steer:
+          $ref: '#/components/schemas/_MisalignmentSteer'
+      type: object
+      required: []
+    OpenAIFile:
+      title: OpenAIFile
+      properties:
+        id:
+          type: string
+        bytes:
+          type:
+            - integer
+            - "null"
+        created_at:
+          type: integer
+          format: unixtime
+        expires_at:
+          type: integer
+          format: unixtime
+        filename:
+          type: string
+        object:
+          type: string
+          enum:
+            - file
+        purpose:
+          type: string
+          enum:
+            - assistants
+            - assistants_output
+            - batch
+            - batch_output
+            - fine-tune
+            - fine-tune-results
+            - vision
+            - user_data
+        status:
+          type: string
+          enum:
+            - uploaded
+            - processed
+            - error
+        status_details:
+          type: string
+      required:
+        - id
+        - object
+        - bytes
+        - created_at
+        - filename
+        - purpose
+        - status
+    _MisalignmentErrorType:
+      anyOf:
+        - type: string
+        - type: string
+          enum:
+            - potentially_unintended_data_transfer
+            - potentially_unintended_data_access
+            - potentially_unintended_destructive_activity
+            - other
+    _MisalignmentSteer:
+      properties:
+        message:
+          type: string
+      type: object
+      required:
+        - message

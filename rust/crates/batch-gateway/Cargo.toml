@@ -12,31 +12,28 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
 batch-gateway-core = { workspace = true }
 batch-gateway-postgres = { workspace = true }
-batch-gateway-worker = { workspace = true }
-bytes = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
-llm-d-async-producer = { workspace = true }
-native-tls = { workspace = true }
-object_store = { workspace = true }
-openssl = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prometheus = { workspace = true }
-redis = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
-utoipa = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
+reqwest = { workspace = true }
 testcontainers = { workspace = true }

@@ -7,6 +7,8 @@ go_obs_port="${DIFFTEST_GO_OBS_PORT:-18081}"
 go_processor_port="${DIFFTEST_GO_PROCESSOR_PORT:-18090}"
 rust_port="${DIFFTEST_RUST_PORT:-18180}"
 rust_health_path="${DIFFTEST_RUST_HEALTH_PATH:-/health}"
+rust_obs_port="${DIFFTEST_RUST_OBS_PORT:-18181}"
+sealing_key="../target/difftest/sealing.key"
 health_timeout_secs="${DIFFTEST_HEALTH_TIMEOUT_SECS:-180}"
 
 compose() {
@@ -30,10 +32,18 @@ wait_for_http() {
     echo "difftest: $name ready at $url"
 }
 
+make_sealing_key() {
+    if [[ ! -s "$sealing_key" ]]; then
+        mkdir -p "$(dirname "$sealing_key")"
+        (umask 022 && openssl rand -hex 32 >"$sealing_key")
+    fi
+}
+
 up() {
     local profiles=()
     if [[ "${1:-}" == "rust" ]]; then
         profiles=(--profile rust)
+        make_sealing_key
     fi
     compose ${profiles[@]+"${profiles[@]}"} build
     compose ${profiles[@]+"${profiles[@]}"} up -d --wait --wait-timeout "$health_timeout_secs"
@@ -41,6 +51,7 @@ up() {
     wait_for_http "go processor" "http://127.0.0.1:${go_processor_port}/ready"
     if [[ "${1:-}" == "rust" ]]; then
         wait_for_http "rust gateway" "http://127.0.0.1:${rust_port}${rust_health_path}"
+        wait_for_http "rust gateway readiness" "http://127.0.0.1:${rust_obs_port}/ready"
     fi
 }
 

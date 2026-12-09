@@ -12,7 +12,7 @@ pub const MAX_METADATA_KEY_CHARS: usize = 64;
 pub const MAX_METADATA_VALUE_CHARS: usize = 512;
 
 /// At most 16 pairs, keys of at most 64 and values of at most 512 Unicode
-/// scalar values, ordered by key.
+/// scalar values without control characters, ordered by key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Metadata(BTreeMap<String, String>);
 
@@ -40,8 +40,14 @@ impl TryFrom<BTreeMap<String, String>> for Metadata {
             return Err(MetadataError::TooManyPairs { count: pairs.len() });
         }
         for (key, value) in &pairs {
+            if key.chars().any(char::is_control) {
+                return Err(MetadataError::ControlCharacterInKey);
+            }
             if key.chars().count() > MAX_METADATA_KEY_CHARS {
                 return Err(MetadataError::KeyTooLong { key: key.clone() });
+            }
+            if value.chars().any(char::is_control) {
+                return Err(MetadataError::ControlCharacterInValue { key: key.clone() });
             }
             if value.chars().count() > MAX_METADATA_VALUE_CHARS {
                 return Err(MetadataError::ValueTooLong { key: key.clone() });
@@ -69,6 +75,15 @@ pub enum MetadataError {
     /// A value longer than [`MAX_METADATA_VALUE_CHARS`] characters.
     #[error("value of key `{key}` exceeds {MAX_METADATA_VALUE_CHARS} characters")]
     ValueTooLong {
+        /// Key of the offending value.
+        key: String,
+    },
+    /// A key contains a control character such as NUL.
+    #[error("keys must not contain control characters")]
+    ControlCharacterInKey,
+    /// A value contains a control character such as NUL.
+    #[error("value of key `{key}` contains a control character")]
+    ControlCharacterInValue {
         /// Key of the offending value.
         key: String,
     },
@@ -164,5 +179,26 @@ mod tests {
             Err(MetadataError::KeyTooLong { key: long_key }),
             "the key is checked before its value"
         );
+    }
+
+    #[test]
+    fn control_characters_are_rejected() {
+        for key in ["a\u{0}b", "\n", "x\u{7f}", "\u{85}"] {
+            assert_eq!(
+                Metadata::try_from(pairs(&[(key, "v")])),
+                Err(MetadataError::ControlCharacterInKey),
+                "{key:?}"
+            );
+        }
+        for value in ["\u{0}", "line\nbreak", "tab\t", "\u{9f}"] {
+            assert_eq!(
+                Metadata::try_from(pairs(&[("k", value)])),
+                Err(MetadataError::ControlCharacterInValue {
+                    key: "k".to_owned()
+                }),
+                "{value:?}"
+            );
+        }
+        Metadata::try_from(pairs(&[("k", "caf\u{e9} \u{1f600}")])).unwrap();
     }
 }

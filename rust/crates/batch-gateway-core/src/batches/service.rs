@@ -18,6 +18,7 @@ use crate::{
     },
     ids::RandomError,
     owner::StateOwner,
+    sealing::SealError,
 };
 
 /// Failures of the Batch service.
@@ -56,6 +57,12 @@ pub enum BatchServiceError {
     /// Randomness for the batch identifier was unavailable.
     #[error("could not generate batch identifier")]
     IdGeneration(#[source] RandomError),
+    /// The pass-through headers could not be encoded for sealing.
+    #[error("could not encode pass-through headers")]
+    HeaderEncoding(#[source] serde_json::Error),
+    /// The pass-through headers could not be sealed.
+    #[error("could not seal pass-through headers")]
+    Sealing(#[source] SealError),
     /// Looking up the input file failed.
     #[error("input file lookup failed")]
     InputFile(#[source] FileServiceError),

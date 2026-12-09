@@ -245,8 +245,7 @@ pub struct CreateBatchRequest {
 #[serde(deny_unknown_fields)]
 pub struct BatchFileExpirationAfter {
     /// Anchor timestamp, `created_at` of the output file.
-    #[schema(value_type = ExpirationAnchor)]
-    pub anchor: String,
+    pub anchor: ExpirationAnchor,
     /// Seconds after the anchor; 3600 to 2592000.
     #[schema(format = Int64, minimum = 3600, maximum = 2_592_000)]
     pub seconds: i64,
@@ -319,7 +318,7 @@ mod tests {
             },
             model::{BatchId, BatchStatus},
         },
-        files::contracts::ListObjectType,
+        files::contracts::{ExpirationAnchor, ListObjectType},
     };
 
     fn id(n: u8) -> BatchId {
@@ -576,7 +575,7 @@ mod tests {
                 completion_window: Some("24h".to_owned()),
                 metadata: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
                 output_expires_after: Some(BatchFileExpirationAfter {
-                    anchor: "created_at".to_owned(),
+                    anchor: ExpirationAnchor::CreatedAt,
                     seconds: 3_600
                 }),
             }
@@ -601,6 +600,7 @@ mod tests {
             json!({"output_expires_after": {"anchor": "created_at", "seconds": 3600, "x": 1}}),
             json!({"output_expires_after": {"anchor": "created_at"}}),
             json!({"output_expires_after": {"seconds": 3600}}),
+            json!({"output_expires_after": {"anchor": "last_active_at", "seconds": 3600}}),
             json!({"output_expires_after": {"anchor": "created_at", "seconds": 3600.5}}),
             json!({"input_file_id": 5}),
             json!({"metadata": {"k": 1}}),

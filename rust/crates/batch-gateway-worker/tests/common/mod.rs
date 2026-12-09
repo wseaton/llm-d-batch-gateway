@@ -1,0 +1,813 @@
+//! Containers, a recording HTTP proxy and the gateway services the
+//! end-to-end tests run batch workers against.
+//!
+//! ```text
+//!  test ──create──▶ batch service ──▶ postgres ◀──claim── rust worker ──submit──▶ redis / postgres
+//!                                                            ▲                        │ poll
+//!                                                            └──results───────── go worker ──POST──▶ recorder ──▶ vllm-vcr
+//! ```
+
+#![allow(dead_code, reason = "each test binary uses a different subset")]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use batch_gateway_core::{
+    batches::{
+        completion_window::CompletionWindowBounds,
+        contracts::CreateBatchRequest,
+        endpoint::EndpointAllowlist,
+        headers::PassThroughHeaders,
+        model::{BatchId, BatchInfo, BatchStatus},
+        service::{
+            BatchService as _,
+            default::{BatchServiceConfig, DefaultBatchService},
+        },
+    },
+    files::{
+        contracts::UploadPurpose,
+        model::{FileId, FileUploadMetadata},
+        service::{
+            FileService as _,
+            default::{DefaultFileService, FileServiceConfig},
+        },
+        store::{FileStore as _, object_store_adapter::ObjectStoreFileStore},
+    },
+    ids::{OpensslRandom, random_token},
+    owner::StateOwner,
+    sealing::{Sealer, SealingSettings},
+    secret::Secret,
+};
+use batch_gateway_postgres::{
+    batches::{PostgresBatchCatalog, schema::batches_table, worker::PostgresWorkerCatalog},
+    files::{PostgresFileCatalog, schema::files_table},
+    pool::{Database, PostgresSettings, SslMode},
+};
+use batch_gateway_worker::{
+    config::{TransportConfig, WorkerConfig},
+    metrics::{WorkerMetrics, WorkerMetricsSnapshot},
+    transport::TransportError,
+    worker::{Worker, WorkerDeps, WorkerError},
+};
+use bytes::Bytes;
+use futures::StreamExt as _;
+use llm_d_async_producer::sql::OpenError;
+use object_store::{ObjectStore, local::LocalFileSystem};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use sqlx::{AssertSqlSafe, PgPool};
+use testcontainers::{
+    ContainerAsync, GenericImage, ImageExt as _,
+    core::{ContainerPort, Host, WaitFor},
+    runners::AsyncRunner as _,
+};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
+
+pub const WORKER_IMAGE: (&str, &str) = ("ghcr.io/llm-d/llm-d-async", "v1.1.0");
+pub const VCR_IMAGE: (&str, &str) = ("ghcr.io/neuralmagic/vllm-vcr", "0.2.5");
+pub const MODEL: &str = "Qwen/Qwen2.5-0.5B-Instruct";
+pub const HOST: &str = "host.docker.internal";
+pub const REQUEST_QUEUE: &str = "requests";
+pub const OBJECTIVE: &str = "batch-e2e";
+pub const TENANT: &str = "tenant-e2e";
+pub const POSTGRES_PASSWORD: &str = "postgres";
+const KUBECONFIG: &str = "apiVersion: v1
+kind: Config
+clusters:
+- name: none
+  cluster:
+    server: http://127.0.0.1:1
+contexts:
+- name: none
+  context:
+    cluster: none
+current-context: none
+";
+
+/// One request the recorder relayed, with the response it relayed back.
+#[derive(Debug, Clone)]
+pub struct Exchange {
+    pub request_head: String,
+    pub request_body: Vec<u8>,
+    pub response_body: Option<Vec<u8>>,
+}
+
+impl Exchange {
+    /// The value of request header `name`, compared case-insensitively.
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.request_head.split("\r\n").find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    }
+}
+
+/// Every exchange relayed so far.
+#[derive(Debug, Clone, Default)]
+pub struct Recorder(Arc<Mutex<Vec<Exchange>>>);
+
+impl Recorder {
+    pub fn exchanges(&self) -> Vec<Exchange> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn for_body(&self, body: &[u8]) -> Vec<Exchange> {
+        self.exchanges()
+            .into_iter()
+            .filter(|exchange| exchange.request_body == body)
+            .collect()
+    }
+}
+
+/// Start the recording proxy on host loopback; returns its port.
+pub async fn start_recorder(upstream_port: u16, recorder: Recorder) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(relay(client, upstream_port, recorder.clone()));
+        }
+    });
+    (port, task)
+}
+
+async fn relay(mut client: TcpStream, upstream_port: u16, recorder: Recorder) {
+    let Ok(request) = read_http(&mut client).await else {
+        return;
+    };
+    let index = {
+        let mut exchanges = recorder.0.lock().unwrap();
+        exchanges.push(Exchange {
+            request_head: request.head.clone(),
+            request_body: request.body.clone(),
+            response_body: None,
+        });
+        exchanges.len() - 1
+    };
+    let mut upstream = TcpStream::connect(("127.0.0.1", upstream_port))
+        .await
+        .unwrap();
+    let head: Vec<&str> = request
+        .head
+        .trim_end()
+        .split("\r\n")
+        .filter(|line| !line.to_ascii_lowercase().starts_with("connection:"))
+        .collect();
+    let forwarded = format!("{}\r\nConnection: close\r\n\r\n", head.join("\r\n"));
+    upstream.write_all(forwarded.as_bytes()).await.unwrap();
+    upstream.write_all(&request.body).await.unwrap();
+    let Ok(response) = read_http(&mut upstream).await else {
+        return;
+    };
+    recorder.0.lock().unwrap()[index].response_body = Some(response.body.clone());
+    let _ = client.write_all(response.head.as_bytes()).await;
+    let _ = client.write_all(&response.wire_body).await;
+    let _ = client.shutdown().await;
+}
+
+struct HttpMessage {
+    head: String,
+    wire_body: Vec<u8>,
+    body: Vec<u8>,
+}
+
+async fn read_http(stream: &mut TcpStream) -> std::io::Result<HttpMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8(buf[..head_end].to_vec()).unwrap();
+    let mut wire_body = buf.split_off(head_end);
+    let header = |name: &str| {
+        head.split("\r\n").find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    if let Some(length) = header("content-length") {
+        let length: usize = length.parse().unwrap();
+        while wire_body.len() < length {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            wire_body.extend_from_slice(&chunk[..n]);
+        }
+        wire_body.truncate(length);
+        let body = wire_body.clone();
+        return Ok(HttpMessage {
+            head,
+            wire_body,
+            body,
+        });
+    }
+    stream.read_to_end(&mut wire_body).await?;
+    let body = if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        dechunk(&wire_body)
+    } else {
+        wire_body.clone()
+    };
+    Ok(HttpMessage {
+        head,
+        wire_body,
+        body,
+    })
+}
+
+fn dechunk(mut wire: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        let line_end = wire.windows(2).position(|w| w == b"\r\n").unwrap();
+        let size_field = std::str::from_utf8(&wire[..line_end]).unwrap();
+        let size = usize::from_str_radix(size_field.split(';').next().unwrap().trim(), 16).unwrap();
+        wire = &wire[line_end + 2..];
+        if size == 0 {
+            return body;
+        }
+        body.extend_from_slice(&wire[..size]);
+        wire = &wire[size + 2..];
+    }
+}
+
+pub async fn start_vcr() -> (ContainerAsync<GenericImage>, u16) {
+    let container = GenericImage::new(VCR_IMAGE.0, VCR_IMAGE.1)
+        .with_exposed_port(ContainerPort::Tcp(8000))
+        .with_wait_for(WaitFor::message_on_either_std(
+            "OpenAI server is ready to accept requests",
+        ))
+        .with_env_var("MODEL", MODEL)
+        .with_env_var(
+            "VLLM_EXTRA_ARGS",
+            "--reasoning-parser none --tool-call-parser none",
+        )
+        .with_env_var("MOCK_ITL_MS", "20")
+        .with_startup_timeout(Duration::from_secs(180))
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(8000).await.unwrap();
+    (container, port)
+}
+
+pub async fn start_redis() -> (ContainerAsync<GenericImage>, u16) {
+    let container = GenericImage::new("docker.io/library/redis", "7-alpine")
+        .with_exposed_port(ContainerPort::Tcp(6379))
+        .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(6379).await.unwrap();
+    (container, port)
+}
+
+pub async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
+    let container = GenericImage::new("docker.io/library/postgres", "17-alpine")
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_wait_for(WaitFor::message_on_stderr(
+            "database system is ready to accept connections",
+        ))
+        .with_env_var("POSTGRES_PASSWORD", POSTGRES_PASSWORD)
+        .with_cmd(["postgres", "-c", "fsync=off", "-c", "max_connections=300"])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    (container, port)
+}
+
+pub fn postgres_url(port: u16) -> String {
+    format!("postgres://postgres:{POSTGRES_PASSWORD}@127.0.0.1:{port}/postgres")
+}
+
+/// Start the Go llm-d-async worker for `transport`, posting to the recorder
+/// at `recorder_port`.
+pub async fn start_go_worker(
+    transport: &str,
+    mut config: serde_json::Value,
+    recorder_port: u16,
+) -> ContainerAsync<GenericImage> {
+    config["queues"] = serde_json::json!([{
+        "queue_name": REQUEST_QUEUE,
+        "igw_base_url": format!("http://{HOST}:{recorder_port}"),
+        "request_path_url": "/v1/chat/completions",
+    }]);
+    GenericImage::new(WORKER_IMAGE.0, WORKER_IMAGE.1)
+        .with_wait_for(WaitFor::message_on_either_std("Spawning workers"))
+        .with_host(HOST, Host::HostGateway)
+        .with_copy_to("/tmp/kubeconfig", KUBECONFIG.as_bytes().to_vec())
+        .with_env_var("KUBECONFIG", "/tmp/kubeconfig")
+        .with_cmd(vec![
+            "--transport".to_owned(),
+            transport.to_owned(),
+            "--metrics-endpoint-auth=false".to_owned(),
+            "--concurrency".to_owned(),
+            "64".to_owned(),
+            "--transport-config".to_owned(),
+            config.to_string(),
+        ])
+        .with_startup_timeout(Duration::from_secs(120))
+        .start()
+        .await
+        .unwrap()
+}
+
+/// A directory under the system temp dir, removed on drop.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "batch-worker-test-{}",
+            random_token(&OpensslRandom).unwrap()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Number of regular files below `relative`.
+    pub fn count_files(&self, relative: &str) -> usize {
+        fn walk(dir: &Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return 0;
+            };
+            entries
+                .map(|entry| entry.unwrap().path())
+                .map(|path| if path.is_dir() { walk(&path) } else { 1 })
+                .sum()
+        }
+        walk(&self.0.join(relative))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The llm-d-async transport the Rust workers use.
+#[derive(Clone, Debug)]
+pub enum Transport {
+    Redis { port: u16 },
+    Sql { port: u16 },
+}
+
+impl Transport {
+    /// The worker's `transport` section with result route `results`.
+    fn config(&self, results: &str) -> serde_json::Value {
+        match self {
+            Self::Redis { port } => serde_json::json!({
+                "kind": "redis",
+                "url": format!("redis://127.0.0.1:{port}/0"),
+                "result_queue": results,
+                "result_lease_ms": 3000,
+                "reclaim_interval_ms": 100,
+            }),
+            Self::Sql { port } => serde_json::json!({
+                "kind": "sql",
+                "url": postgres_url(*port),
+                "result_queue": results,
+                "result_lease_ms": 3000,
+                "poll_interval_ms": 100,
+                "max_connections": 4,
+            }),
+        }
+    }
+}
+
+/// The gateway services shared by every scenario: one Postgres database,
+/// the Files service over a local directory, a sealer, and a directory for
+/// spilled bodies.
+pub struct Gateway {
+    pub pool: PgPool,
+    pub db: Database,
+    pub files: Arc<DefaultFileService>,
+    pub sealer: Arc<dyn Sealer>,
+    pub spill: Arc<dyn ObjectStore>,
+    pub spill_dir: TempDir,
+    pub owner: StateOwner,
+    tables: AtomicU64,
+    _files_dir: TempDir,
+    _keys: TempDir,
+}
+
+impl Gateway {
+    pub async fn new(postgres_port: u16) -> Self {
+        let url = postgres_url(postgres_port);
+        let settings = PostgresSettings {
+            ssl_mode: SslMode::Disable,
+            max_connections: 48,
+            ..PostgresSettings::new(Secret::new(url))
+        };
+        let mut connected = settings.connect().await;
+        for _ in 0..100 {
+            if connected.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            connected = settings.connect().await;
+        }
+        let db = connected.unwrap();
+        let files_dir = TempDir::new();
+        let store = Arc::new(
+            ObjectStoreFileStore::local(files_dir.path(), Duration::from_secs(3_600)).unwrap(),
+        );
+        let file_catalog = PostgresFileCatalog::new(
+            db.clone(),
+            files_table("files").unwrap(),
+            1 << 34,
+            store.identity(),
+        )
+        .await
+        .unwrap();
+        let files = Arc::new(
+            DefaultFileService::new(
+                Arc::new(file_catalog),
+                store,
+                Arc::new(OpensslRandom),
+                FileServiceConfig::default(),
+            )
+            .unwrap(),
+        );
+        let keys = TempDir::new();
+        let key = keys.path().join("sealing.key");
+        std::fs::write(
+            &key,
+            format!("{}\n", random_token(&OpensslRandom).unwrap().repeat(2)),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let sealing: SealingSettings = serde_json::from_value(serde_json::json!({
+            "symmetric": {"active_key": "k1", "keys": [{"id": "k1", "file": key}]},
+        }))
+        .unwrap();
+        let spill_dir = TempDir::new();
+        let spill = Arc::new(LocalFileSystem::new_with_prefix(spill_dir.path()).unwrap());
+        Self {
+            pool: db.pool().clone(),
+            db,
+            files,
+            sealer: sealing.build().unwrap(),
+            spill,
+            spill_dir,
+            owner: StateOwner::from_trusted_parts(TENANT, "issuer", "alice").unwrap(),
+            tables: AtomicU64::new(0),
+            _files_dir: files_dir,
+            _keys: keys,
+        }
+    }
+
+    /// A scenario with its own batches table and result route.
+    pub async fn scenario(&self, name: &str, transport: &Transport) -> Scenario<'_> {
+        let n = self.tables.fetch_add(1, Ordering::Relaxed);
+        let table = batches_table(&format!("batches_{name}_{n}")).unwrap();
+        let batches = Arc::new(
+            PostgresBatchCatalog::new(self.db.clone(), table.clone())
+                .await
+                .unwrap(),
+        );
+        let catalog = Arc::new(
+            PostgresWorkerCatalog::new(self.db.clone(), table)
+                .await
+                .unwrap(),
+        );
+        let service = DefaultBatchService::new(
+            Arc::clone(&batches) as _,
+            Arc::clone(&self.files) as _,
+            Arc::new(OpensslRandom),
+            Arc::clone(&self.sealer),
+            BatchServiceConfig {
+                endpoints: EndpointAllowlist::default(),
+                completion_window: CompletionWindowBounds::new(
+                    Duration::from_secs(1),
+                    Duration::from_secs(86_400),
+                )
+                .unwrap(),
+            },
+        );
+        let config = serde_json::json!({
+            "claim_interval_ms": 200,
+            "lease_ttl_ms": 4000,
+            "lease_renew_interval_ms": 500,
+            "poll_interval_ms": 200,
+            "retry_backoff_ms": 200,
+            "results": {"receive_wait_ms": 200, "spill_prefix": format!("spill-{name}")},
+            "routing": {"models": {MODEL: {"queue": REQUEST_QUEUE, "inference_objective": OBJECTIVE}}},
+            "transport": transport.config(&format!("results-{name}-{n}")),
+        });
+        Scenario {
+            gateway: self,
+            name: name.to_owned(),
+            batches,
+            catalog,
+            service,
+            config,
+        }
+    }
+
+    /// The bytes of file `id`.
+    pub async fn read_file(&self, id: &FileId) -> Vec<u8> {
+        let mut download = self.files.content(&self.owner, id).await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = download.content.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        bytes
+    }
+
+    /// The parsed lines of output or error file `id`.
+    pub async fn read_lines(&self, id: &FileId) -> Vec<OutputLine> {
+        let bytes = self.read_file(id).await;
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.ends_with('\n'), "{text}");
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+/// One line of an output or error file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputLine {
+    pub id: String,
+    pub custom_id: String,
+    pub response: Option<OutputResponse>,
+    pub error: Option<OutputError>,
+}
+
+/// The response of an output line.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputResponse {
+    pub status_code: u16,
+    pub request_id: String,
+    pub body: Box<RawValue>,
+}
+
+/// The error of an error line.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Batches, workers and a result route isolated from other scenarios.
+pub struct Scenario<'a> {
+    pub gateway: &'a Gateway,
+    pub name: String,
+    pub batches: Arc<PostgresBatchCatalog>,
+    pub catalog: Arc<PostgresWorkerCatalog>,
+    pub service: DefaultBatchService,
+    pub config: serde_json::Value,
+}
+
+/// A worker running in a task.
+pub struct RunningWorker {
+    pub metrics: Arc<WorkerMetrics>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl RunningWorker {
+    pub fn snapshot(&self) -> WorkerMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Shut down and wait for the worker to finish.
+    pub async fn stop(self) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap();
+    }
+
+    /// Abort the worker as a crash would: no release, no cleanup.
+    pub async fn kill(self) {
+        self.task.abort();
+        assert!(self.task.await.unwrap_err().is_cancelled());
+    }
+}
+
+impl Scenario<'_> {
+    /// Start a worker with the scenario's configuration.
+    pub async fn worker(&self) -> RunningWorker {
+        let config: WorkerConfig = serde_json::from_value(self.config.clone()).unwrap();
+        let deps = WorkerDeps {
+            ownership: Arc::clone(&self.catalog) as _,
+            ledger: Arc::clone(&self.catalog) as _,
+            files: Arc::clone(&self.gateway.files) as _,
+            sealer: Arc::clone(&self.gateway.sealer),
+            spill_store: Arc::clone(&self.gateway.spill),
+            random: Arc::new(OpensslRandom),
+        };
+        let mut attempts = 0;
+        let worker = loop {
+            match Worker::start(&config, deps.clone()).await {
+                Err(WorkerError::Transport(TransportError::Sql(
+                    OpenError::SchemaMissing | OpenError::SchemaBehind { .. },
+                ))) if attempts < 100 && matches!(config.transport, TransportConfig::Sql(_)) => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                other => break other.unwrap(),
+            }
+        };
+        let metrics = worker.metrics();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(worker.run(async move {
+            let _ = stopped.await;
+        }));
+        RunningWorker {
+            metrics,
+            stop,
+            task,
+        }
+    }
+
+    /// Upload `lines` as an input file.
+    pub async fn upload(&self, lines: &str) -> FileId {
+        let mut session = self
+            .gateway
+            .files
+            .begin_upload(&self.gateway.owner, "input.jsonl".to_owned(), None)
+            .await
+            .unwrap();
+        session
+            .write_chunk(Bytes::copy_from_slice(lines.as_bytes()))
+            .await
+            .unwrap();
+        session
+            .finish(FileUploadMetadata {
+                purpose: UploadPurpose::Batch,
+                expires_after: None,
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Create a batch over an input file of `lines`.
+    pub async fn create(
+        &self,
+        lines: &str,
+        window: &str,
+        headers: PassThroughHeaders,
+    ) -> BatchInfo {
+        let input = self.upload(lines).await;
+        self.service
+            .create(
+                &self.gateway.owner,
+                CreateBatchRequest {
+                    input_file_id: Some(input.to_string()),
+                    endpoint: Some("/v1/chat/completions".to_owned()),
+                    completion_window: Some(window.to_owned()),
+                    metadata: None,
+                    output_expires_after: None,
+                },
+                headers,
+            )
+            .await
+            .unwrap()
+    }
+
+    pub async fn get(&self, id: &BatchId) -> BatchInfo {
+        self.service
+            .retrieve(&self.gateway.owner, id)
+            .await
+            .unwrap()
+    }
+
+    /// Wait until batch `id` is terminal; panics after `limit`.
+    pub async fn terminal(&self, id: &BatchId, limit: Duration) -> BatchInfo {
+        self.until(id, limit, |batch| {
+            matches!(
+                batch.status,
+                BatchStatus::Completed
+                    | BatchStatus::Failed
+                    | BatchStatus::Expired
+                    | BatchStatus::Cancelled
+            )
+        })
+        .await
+    }
+
+    /// Wait until batch `id` satisfies `done`; panics after `limit`.
+    pub async fn until(
+        &self,
+        id: &BatchId,
+        limit: Duration,
+        done: impl Fn(&BatchInfo) -> bool,
+    ) -> BatchInfo {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let batch = self.get(id).await;
+            if done(&batch) {
+                return batch;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: batch {id} stuck: {batch:?}",
+                self.name
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Ledger lines of batch `id` in `state`.
+    pub async fn lines_in(&self, id: &BatchId, state: &str) -> i64 {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}_req WHERE batch_id = $1 AND state = $2",
+            self.batches.table()
+        )))
+        .bind(id.as_str())
+        .bind(state)
+        .fetch_one(&self.gateway.pool)
+        .await
+        .unwrap()
+    }
+
+    /// `(epoch, worker_id, pass_through_headers IS NULL)` of batch `id`.
+    pub async fn ownership(&self, id: &BatchId) -> (i64, Option<String>, bool) {
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT epoch, worker_id, pass_through_headers IS NULL FROM {} WHERE id = $1",
+            self.batches.table()
+        )))
+        .bind(id.as_str())
+        .fetch_one(&self.gateway.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Set columns of batch `id` directly.
+    pub async fn set(&self, id: &BatchId, assignments: &str) {
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {} SET {assignments} WHERE id = $1",
+            self.batches.table()
+        )))
+        .bind(id.as_str())
+        .execute(&self.gateway.pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A chat request body for the served model.
+pub fn chat(content: &str, max_tokens: u32) -> String {
+    chat_for(MODEL, content, max_tokens)
+}
+
+/// A chat request body for `model`, with uneven spacing and escapes the
+/// worker must keep byte for byte.
+pub fn chat_for(model: &str, content: &str, max_tokens: u32) -> String {
+    format!(
+        r#"{{ "model": "{model}",  "messages": [{{"role":"user", "content":"{content} é é"}}],
+   "max_tokens": {max_tokens}, "min_tokens":{max_tokens}, "ignore_eos": true }}"#
+    )
+    .replace('\n', " ")
+}
+
+/// An input line for `body`.
+pub fn line(custom_id: &str, body: &str) -> String {
+    format!(
+        r#"{{"custom_id": "{custom_id}", "method": "POST", "url": "/v1/chat/completions", "body": {body}}}"#
+    )
+}
+
+/// The JSON text on one line, as output files carry response bodies.
+pub fn one_line(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec())
+        .unwrap()
+        .trim()
+        .replace(['\n', '\r'], " ")
+}

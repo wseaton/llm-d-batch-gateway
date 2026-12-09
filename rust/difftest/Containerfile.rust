@@ -1,19 +1,29 @@
-FROM docker.io/library/rust:1-bookworm AS builder
-WORKDIR /src
-COPY rust-toolchain.toml ./
-RUN rustup toolchain install
+# The batch-gateway product image. Build context is the `rust/` workspace:
+#   docker build -f difftest/Containerfile.rust -t batch-gateway .
 
+FROM registry.access.redhat.com/ubi10/ubi:10.2 AS builder
+RUN dnf install -y --nodocs --setopt=install_weak_deps=False rust-toolset openssl-devel \
+    && dnf clean all
+WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin batch-gateway \
-    && cp target/release/batch-gateway /usr/local/bin/batch-gateway
+    && install -D -m 0755 target/release/batch-gateway /out/batch-gateway
 
-FROM docker.io/library/debian:bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /usr/local/bin/batch-gateway /usr/local/bin/batch-gateway
+FROM registry.access.redhat.com/ubi10/ubi-micro:10.2 AS micro
+
+FROM registry.access.redhat.com/ubi10/ubi:10.2 AS rootfs
+COPY --from=micro / /rootfs
+RUN dnf install -y --installroot=/rootfs --releasever=10 --nodocs \
+        --setopt=install_weak_deps=False openssl-libs ca-certificates \
+    && dnf --installroot=/rootfs clean all \
+    && rm -rf /rootfs/var/cache/* /rootfs/var/log/dnf* /rootfs/var/log/hawkey.log
+COPY --from=builder /out/batch-gateway /rootfs/usr/local/bin/batch-gateway
+
+FROM registry.access.redhat.com/ubi10/ubi-micro:10.2
+COPY --from=rootfs /rootfs/ /
 USER 65532:65532
+EXPOSE 8000 9090
 ENTRYPOINT ["/usr/local/bin/batch-gateway"]

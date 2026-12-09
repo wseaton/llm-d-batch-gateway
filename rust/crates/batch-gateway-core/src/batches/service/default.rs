@@ -10,18 +10,19 @@ use crate::{
         completion_window::{CompletionWindow, CompletionWindowBounds},
         contracts::{BatchFileExpirationAfter, CreateBatchRequest},
         endpoint::{Endpoint, EndpointAllowlist},
-        headers::PassThroughHeaders,
+        headers::{PassThroughHeaders, sealing_aad},
         metadata::Metadata,
         model::{BatchId, BatchInfo, BatchListQuery, BatchPage},
         service::{BatchService, BatchServiceError},
     },
     files::{
-        contracts::{FilePurpose, InvalidField},
+        contracts::{ExpirationAnchor, FilePurpose, InvalidField},
         model::{FileExpiration, FileId, MAX_EXPIRATION_SECONDS, MIN_EXPIRATION_SECONDS},
         service::{FileService, FileServiceError},
     },
     ids::RandomSource,
     owner::StateOwner,
+    sealing::Sealer,
 };
 
 /// Request limits of [`DefaultBatchService`].
@@ -88,15 +89,7 @@ fn required(field: &'static str, value: Option<String>) -> Result<String, Invali
 
 /// Validate a requested output file expiration.
 fn output_expiration(requested: BatchFileExpirationAfter) -> Result<FileExpiration, InvalidField> {
-    if requested.anchor != "created_at" {
-        return Err(InvalidField::new(
-            "output_expires_after.anchor",
-            format!(
-                "unsupported anchor `{}`; the only anchor is `created_at`",
-                requested.anchor
-            ),
-        ));
-    }
+    let ExpirationAnchor::CreatedAt = requested.anchor;
     u32::try_from(requested.seconds)
         .ok()
         .and_then(|seconds| FileExpiration::try_from(seconds).ok())
@@ -117,23 +110,28 @@ pub struct DefaultBatchService {
     files: Arc<dyn FileService>,
     /// Source of batch identifiers.
     random: Arc<dyn RandomSource>,
+    /// Seals pass-through headers before they are stored.
+    sealer: Arc<dyn Sealer>,
     /// Request limits.
     config: BatchServiceConfig,
 }
 
 impl DefaultBatchService {
-    /// Create a service over a catalog, the Files service and a random source.
+    /// Create a service over a catalog, the Files service, a random source
+    /// and the sealer of pass-through headers.
     #[must_use]
     pub fn new(
         catalog: Arc<dyn BatchCatalog>,
         files: Arc<dyn FileService>,
         random: Arc<dyn RandomSource>,
+        sealer: Arc<dyn Sealer>,
         config: BatchServiceConfig,
     ) -> Self {
         Self {
             catalog,
             files,
             random,
+            sealer,
             config,
         }
     }
@@ -179,6 +177,13 @@ impl BatchService for DefaultBatchService {
         let input_file_id = self.input_file(owner, request.input_file_id).await?;
         let id =
             BatchId::generate(self.random.as_ref()).map_err(BatchServiceError::IdGeneration)?;
+        let encoded = pass_through_headers
+            .encode()
+            .map_err(BatchServiceError::HeaderEncoding)?;
+        let sealed_headers = self
+            .sealer
+            .seal(&sealing_aad(owner.tenant_id(), &id), &encoded)
+            .map_err(BatchServiceError::Sealing)?;
         let batch = NewBatch {
             id,
             owner: owner.clone(),
@@ -187,7 +192,7 @@ impl BatchService for DefaultBatchService {
             completion_window: request.completion_window,
             metadata: request.metadata,
             output_expires_after: request.output_expires_after,
-            pass_through_headers,
+            sealed_headers,
         };
         Ok(self.catalog.create(&batch).await?)
     }
@@ -197,12 +202,10 @@ impl BatchService for DefaultBatchService {
         owner: &StateOwner,
         id: &BatchId,
     ) -> Result<BatchInfo, BatchServiceError> {
-        let stored = self
-            .catalog
+        self.catalog
             .get(owner, id)
             .await?
-            .ok_or(BatchServiceError::NotFound)?;
-        Ok(stored.info)
+            .ok_or(BatchServiceError::NotFound)
     }
 
     async fn list(
@@ -236,7 +239,7 @@ mod tests {
             endpoint::EndpointAllowlist,
             service::default::BatchServiceConfig,
         },
-        files::contracts::InvalidField,
+        files::contracts::{ExpirationAnchor, InvalidField},
     };
 
     fn valid() -> CreateBatchRequest {
@@ -249,9 +252,9 @@ mod tests {
         }
     }
 
-    fn expiration(anchor: &str, seconds: i64) -> Option<BatchFileExpirationAfter> {
+    fn expiration(seconds: i64) -> Option<BatchFileExpirationAfter> {
         Some(BatchFileExpirationAfter {
-            anchor: anchor.to_owned(),
+            anchor: ExpirationAnchor::CreatedAt,
             seconds,
         })
     }
@@ -265,7 +268,7 @@ mod tests {
         let config = BatchServiceConfig::default();
         let request = CreateBatchRequest {
             metadata: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
-            output_expires_after: expiration("created_at", 7_200),
+            output_expires_after: expiration(7_200),
             ..valid()
         };
         let accepted = config.validate(request).unwrap();
@@ -351,14 +354,6 @@ mod tests {
                 "metadata",
                 "invalid `metadata`: at most 16 pairs are allowed, got 17",
             ),
-            (
-                CreateBatchRequest {
-                    output_expires_after: expiration("last_active_at", 3_600),
-                    ..valid()
-                },
-                "output_expires_after.anchor",
-                "invalid `output_expires_after.anchor`: unsupported anchor `last_active_at`; the only anchor is `created_at`",
-            ),
         ];
         for (request, field, message) in cases {
             let error = rejected(&config, request);
@@ -376,7 +371,7 @@ mod tests {
             let error = rejected(
                 &config,
                 CreateBatchRequest {
-                    output_expires_after: expiration("created_at", seconds),
+                    output_expires_after: expiration(seconds),
                     ..valid()
                 },
             );
@@ -384,7 +379,7 @@ mod tests {
         }
         for seconds in [3_600, 2_592_000] {
             let request = CreateBatchRequest {
-                output_expires_after: expiration("created_at", seconds),
+                output_expires_after: expiration(seconds),
                 ..valid()
             };
             config.validate(request).unwrap();
@@ -407,7 +402,7 @@ mod tests {
             endpoint: Some("/v1/bogus".to_owned()),
             completion_window: Some("banana".to_owned()),
             metadata: Some((0..17).map(|i| (format!("k{i}"), String::new())).collect()),
-            output_expires_after: expiration("x", 1),
+            output_expires_after: expiration(1),
         };
         let mut request = everything_wrong;
         let mut seen = Vec::new();
@@ -418,7 +413,7 @@ mod tests {
                 "endpoint" => request.endpoint = Some("/v1/embeddings".to_owned()),
                 "completion_window" => request.completion_window = Some("1h".to_owned()),
                 "metadata" => request.metadata = None,
-                "output_expires_after.anchor" => request.output_expires_after = None,
+                "output_expires_after.seconds" => request.output_expires_after = None,
                 other => panic!("unexpected field {other}"),
             }
         }
@@ -429,7 +424,7 @@ mod tests {
                 "endpoint",
                 "completion_window",
                 "metadata",
-                "output_expires_after.anchor"
+                "output_expires_after.seconds"
             ]
         );
     }

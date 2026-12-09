@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 
 use batch_gateway_core::{
     batches::{
-        catalog::{NewBatch, StoredBatch},
-        headers::PassThroughHeaders,
+        catalog::NewBatch,
         metadata::Metadata,
         model::{
             BatchErrorEntry, BatchId, BatchInfo, BatchListQuery, BatchPage, BatchStatus,
@@ -20,38 +19,41 @@ use batch_gateway_core::{
     owner::StateOwner,
     pagination::Page,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Row as _, postgres::PgRow, types::Json};
 
 use crate::{
-    batches::{Attempt, Domain, PostgresBatchCatalog},
-    files::{NOW, to_i64, to_u64},
+    batches::{
+        Attempt, Domain, PostgresBatchCatalog,
+        schema::{CLOCK, stamp},
+    },
+    files::{to_i64, to_u64},
     retry::invalid,
 };
 
 /// Columns selected for a client-visible record.
-const RECORD_COLUMNS: &str = "id, endpoint, input_file_id, completion_window, metadata, \
+pub(crate) const RECORD_COLUMNS: &str = "id, endpoint, input_file_id, completion_window, metadata, \
      output_expires_after, status, output_file_id, error_file_id, errors, total_requests, \
      completed_requests, failed_requests, created_at, expires_at, in_progress_at, finalizing_at, \
      completed_at, failed_at, expired_at, cancelling_at, cancelled_at";
 
 /// One element of the `errors` JSON array.
-#[derive(Deserialize)]
-struct StoredError {
+#[derive(Deserialize, Serialize)]
+pub(crate) struct StoredError {
     /// Error code.
-    code: String,
+    pub(crate) code: String,
     /// Human-readable description.
-    message: String,
+    pub(crate) message: String,
     /// Parameter that caused the error.
     #[serde(default)]
-    param: Option<String>,
+    pub(crate) param: Option<String>,
     /// Input file line of the error.
     #[serde(default)]
-    line: Option<u64>,
+    pub(crate) line: Option<u64>,
 }
 
 /// Decode a record row. A malformed stored value is corrupt.
-fn record_from_row(row: &PgRow) -> Result<BatchInfo, CatalogBackendError> {
+pub(crate) fn record_from_row(row: &PgRow) -> Result<BatchInfo, CatalogBackendError> {
     let decode = |e: sqlx::Error| invalid(e.to_string());
     let text = |column: &str| row.try_get::<String, _>(column).map_err(decode);
     let at = |column: &str| row.try_get::<Option<i64>, _>(column).map_err(decode);
@@ -133,27 +135,15 @@ fn record_from_row(row: &PgRow) -> Result<BatchInfo, CatalogBackendError> {
 }
 
 /// Decode a stored status.
-fn status(value: &str) -> Result<BatchStatus, CatalogBackendError> {
+pub(crate) fn status(value: &str) -> Result<BatchStatus, CatalogBackendError> {
     value
         .parse()
         .map_err(|_unknown| invalid("stored batch status is unknown"))
 }
 
-/// Decode the stored pass-through headers.
-fn headers_from_row(row: &PgRow) -> Result<PassThroughHeaders, CatalogBackendError> {
-    let Json(stored): Json<BTreeMap<String, String>> = row
-        .try_get("pass_through_headers")
-        .map_err(|e| invalid(e.to_string()))?;
-    let mut headers = PassThroughHeaders::default();
-    for (name, value) in stored {
-        headers
-            .insert(&name, value)
-            .map_err(|_malformed| invalid("stored pass-through header is malformed"))?;
-    }
-    Ok(headers)
-}
-
 /// One attempt of `create`: insert the row, or accept an identical retry.
+/// The sealed headers are not compared: sealing is randomized, and the first
+/// stored ciphertext is kept.
 pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> Attempt<BatchInfo> {
     let window = to_i64(batch.completion_window.seconds(), "completion window")?;
     let metadata = batch
@@ -163,17 +153,12 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     let expires_after = batch
         .output_expires_after
         .map(|expiration| i64::from(expiration.seconds()));
-    let headers: BTreeMap<&str, &str> = batch
-        .pass_through_headers
-        .iter()
-        .map(|(name, value)| (name, value.expose()))
-        .collect();
     let mut tx = c.begin().await?;
     let inserted = sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {} (id, tenant_id, owner_issuer, owner_subject, endpoint, input_file_id, \
                          completion_window, metadata, output_expires_after, pass_through_headers, \
                          status, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'validating', {NOW}, {NOW} + $11) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'validating', {CLOCK}, {CLOCK} + $11) \
          ON CONFLICT (id) DO NOTHING RETURNING {RECORD_COLUMNS}",
         c.batches
     )))
@@ -186,7 +171,7 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(batch.completion_window.as_str())
     .bind(metadata)
     .bind(expires_after)
-    .bind(Json(&headers))
+    .bind(batch.sealed_headers.as_bytes())
     .bind(window)
     .fetch_optional(&mut *tx)
     .await
@@ -200,7 +185,7 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
         "SELECT {RECORD_COLUMNS} FROM {} WHERE id = $1 AND tenant_id = $2 AND owner_issuer = $3 \
          AND owner_subject = $4 AND endpoint = $5 AND input_file_id = $6 \
          AND completion_window = $7 AND metadata IS NOT DISTINCT FROM $8 \
-         AND output_expires_after IS NOT DISTINCT FROM $9 AND pass_through_headers = $10",
+         AND output_expires_after IS NOT DISTINCT FROM $9",
         c.batches
     )))
     .bind(batch.id.as_str())
@@ -212,7 +197,6 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(batch.completion_window.as_str())
     .bind(metadata)
     .bind(expires_after)
-    .bind(Json(&headers))
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;
@@ -223,15 +207,15 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     }
 }
 
-/// A batch of the tenant with its pass-through headers.
+/// A batch of the tenant.
 pub(crate) async fn get(
     c: &PostgresBatchCatalog,
     owner: &StateOwner,
     id: &BatchId,
-) -> Result<Option<StoredBatch>, CatalogBackendError> {
+) -> Result<Option<BatchInfo>, CatalogBackendError> {
     let mut tx = c.begin().await?;
     let row = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {RECORD_COLUMNS}, pass_through_headers FROM {} WHERE tenant_id = $1 AND id = $2",
+        "SELECT {RECORD_COLUMNS} FROM {} WHERE tenant_id = $1 AND id = $2",
         c.batches
     )))
     .bind(owner.tenant_id())
@@ -240,13 +224,7 @@ pub(crate) async fn get(
     .await
     .map_err(|e| c.backend_error(&e))?;
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
-    row.map(|row| {
-        Ok(StoredBatch {
-            info: record_from_row(&row)?,
-            pass_through_headers: headers_from_row(&row)?,
-        })
-    })
-    .transpose()
+    row.as_ref().map(record_from_row).transpose()
 }
 
 /// Keyset paging over the tenant's batches, newest first.
@@ -284,7 +262,7 @@ pub(crate) async fn list(
         statement = statement.bind(created_at).bind(id);
     }
     let rows = statement
-        .bind(Page::<BatchInfo>::fetch_size(query.limit))
+        .bind(Page::<BatchInfo>::fetch_size(query.limit.get()))
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| c.backend_error(&e))?;
@@ -293,12 +271,11 @@ pub(crate) async fn list(
         .iter()
         .map(record_from_row)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Ok(Page::from_overfetched(records, query.limit)))
+    Ok(Ok(Page::from_overfetched(records, query.limit.get())))
 }
 
 /// The paging statement. Parameters: `$1` tenant, then cursor `created_at`
-/// and `id` if `paged`, then the row limit. The cursor predicate is present
-/// only when paged, so it becomes an index bound.
+/// and `id` if `paged`, then the row limit.
 pub(crate) fn page_sql(batches: &str, paged: bool) -> String {
     let (after, limit) = if paged {
         (" AND (created_at, id) < ($2, $3)", "$4")
@@ -318,13 +295,16 @@ pub(crate) async fn request_cancel_once(
     owner: &StateOwner,
     id: &BatchId,
 ) -> Attempt<Option<BatchInfo>> {
-    let unclaimed = "status = 'validating' AND worker_id IS NULL";
+    let never_claimed = "status = 'validating' AND worker_id IS NULL AND epoch = 0";
+    let stamp = stamp();
     let mut tx = c.begin().await?;
     let updated = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {} SET \
-           status = CASE WHEN {unclaimed} THEN 'cancelled' ELSE 'cancelling' END, \
-           cancelling_at = {NOW}, \
-           cancelled_at = CASE WHEN {unclaimed} THEN {NOW} END \
+           status = CASE WHEN {never_claimed} THEN 'cancelled' ELSE 'cancelling' END, \
+           cancelling_at = {stamp}, \
+           cancelled_at = CASE WHEN {never_claimed} THEN {stamp} END, \
+           pass_through_headers = CASE WHEN {never_claimed} THEN NULL \
+                                       ELSE pass_through_headers END \
          WHERE tenant_id = $1 AND id = $2 AND status IN ('validating', 'in_progress') \
          RETURNING {RECORD_COLUMNS}",
         c.batches
