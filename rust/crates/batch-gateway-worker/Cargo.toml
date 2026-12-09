@@ -1,0 +1,30 @@
+[package]
+name = "batch-gateway-worker"
+description = "Batch ingest, dispatch, result collection and finalization for the batch gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+batch-gateway-core = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+llm-d-async-producer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+batch-gateway-postgres = { workspace = true }
+object_store = { workspace = true }
+sqlx = { workspace = true }
+testcontainers = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

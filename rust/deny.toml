@@ -1,0 +1,52 @@
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "ring", reason = "crypto goes through OpenSSL" },
+    { crate = "aws-lc-rs", reason = "crypto goes through OpenSSL" },
+    { crate = "aws-lc-sys", reason = "crypto goes through OpenSSL" },
+    { crate = "aws-lc-fips-sys", reason = "crypto goes through OpenSSL" },
+]
+
+[[bans.features]]
+crate = "openssl"
+deny = ["vendored"]
+reason = "link the system OpenSSL"
+
+[[bans.features]]
+crate = "openssl-sys"
+deny = ["vendored", "openssl-src"]
+reason = "link the system OpenSSL"
+
+[[bans.features]]
+crate = "rustls"
+deny = ["ring", "aws_lc_rs", "aws-lc-rs", "fips"]
+reason = "rustls runs only on the OpenSSL crypto provider"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/praxis-proxy/praxis"]

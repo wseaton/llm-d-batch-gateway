@@ -1,0 +1,23 @@
+# Format every crate in the workspace.
+fmt:
+    cargo fmt --all
+
+# Run clippy over all targets and features with the workspace lints.
+lint:
+    cargo clippy --all --benches --tests --examples --all-features
+
+# Run the whole workspace test suite with nextest.
+test:
+    cargo nextest run --workspace
+
+# Run the tests of one crate with nextest.
+test-crate crate:
+    cargo nextest run -p {{crate}}
+
+# Check dependency bans, licenses and sources with cargo-deny.
+deny:
+    cargo deny check bans licenses sources
+
+# Build every crate in the workspace.
+build:
+    cargo build --workspace

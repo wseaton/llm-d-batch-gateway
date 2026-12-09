@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/batch-gateway-core",
+    "crates/batch-gateway-postgres",
+    "crates/llm-d-async-producer",
+    "crates/batch-gateway-worker",
+    "crates/batch-gateway",
+    "crates/praxis-batch-filters",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+batch-gateway-core = { path = "crates/batch-gateway-core" }
+batch-gateway-postgres = { path = "crates/batch-gateway-postgres" }
+llm-d-async-producer = { path = "crates/llm-d-async-producer" }
+batch-gateway-worker = { path = "crates/batch-gateway-worker" }
+
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["multipart"] }
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+futures = "0.3.34"
+native-tls = "0.2.18"
+object_store = { version = "0.14.2", default-features = false, features = ["fs", "aws-base", "gcp-base"] }
+openssl = "0.10.82"
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
+prometheus = { version = "0.14.0", default-features = false }
+redis = { version = "1.8.4", default-features = false, features = ["tokio-native-tls-comp", "connection-manager", "script"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-native-tls", "derive", "json"] }
+testcontainers = { version = "0.28.0", default-features = false }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+tower-http = { version = "0.7.1", features = ["limit", "request-id", "timeout", "trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+utoipa = "6.0.0"
+uuid = { version = "1.29.3", features = ["serde"] }
+
+praxis-filter = { git = "https://github.com/praxis-proxy/praxis", rev = "89d800201325b3e141ccdf0ee56c8cec31ec57e3", package = "praxis-proxy-filter", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+disallowed_macros = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+missing_errors_doc = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
