@@ -189,8 +189,7 @@ pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Nex
         .headers()
         .get(REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
     let span = tracing::info_span!(
         "http_request",
         otel.name = %format_args!("{method} {route}"),
@@ -225,28 +224,24 @@ pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Nex
 
 /// Route a request through the core route table.
 async fn dispatch(State(state): State<Arc<ApiState>>, request: Request) -> Response {
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let (parts, body) = request.into_parts();
+    let method = parts.method.as_str();
+    let path = parts.uri.path();
     if path == HEALTH_PATH {
-        return to_response(health(method.as_str()), &state.metrics);
+        return to_response(health(method), &state.metrics);
     }
-    let route = match match_route(method.as_str(), &path) {
+    let route = match match_route(method, path) {
         RouteMatch::Matched(route) => route,
         RouteMatch::MethodNotAllowed { allow } => {
-            let response = ApiResponse::method_not_allowed(method.as_str(), &path, &allow);
+            let response = ApiResponse::method_not_allowed(method, path, &allow);
             return to_response(response, &state.metrics);
         }
         RouteMatch::NotFound => {
-            return to_response(
-                ApiResponse::unknown_route(method.as_str(), &path),
-                &state.metrics,
-            );
+            return to_response(ApiResponse::unknown_route(method, path), &state.metrics);
         }
     };
-    let owner = match state
-        .tenancy
-        .resolve_with_source(&header_pairs(request.headers()))
-    {
+    let headers = header_pairs(&parts.headers);
+    let owner = match state.tenancy.resolve_with_source(&headers) {
         Ok((owner, OwnerSource::TrustedHeader)) => owner,
         Ok((owner, OwnerSource::DefaultTenant)) => {
             state.metrics.default_tenant_request();
@@ -255,57 +250,63 @@ async fn dispatch(State(state): State<Arc<ApiState>>, request: Request) -> Respo
         Err(error) => return to_response(ApiResponse::error(error), &state.metrics),
     };
     let operation = route.operation;
-    let response = serve(&state, owner, route, request);
-    let response = if operation == Operation::CreateFile {
-        response.await
-    } else {
-        tokio::time::timeout(state.request_timeout, response)
-            .await
-            .unwrap_or_else(|_elapsed| ApiResponse::timed_out())
-    };
+    if operation == Operation::CreateFile {
+        drop(headers);
+        let request = Request::from_parts(parts, body);
+        let response = create_file(&state, owner, request).await;
+        return to_response(response, &state.metrics);
+    }
+    let response = serve(&state, &owner, route, &parts, &headers, body);
+    let response = tokio::time::timeout(state.request_timeout, response)
+        .await
+        .unwrap_or_else(|_elapsed| ApiResponse::timed_out());
     to_response(response, &state.metrics)
 }
 
-/// Serve a matched operation.
+/// Serve a matched non-upload operation.
 async fn serve(
     state: &Arc<ApiState>,
-    owner: StateOwner,
+    owner: &StateOwner,
     route: MatchedRoute<'_>,
-    request: Request,
+    parts: &axum::http::request::Parts,
+    headers: &[(&str, &[u8])],
+    body: Body,
 ) -> ApiResponse {
     let api = &state.api;
-    let query = request.uri().query().map(str::to_owned);
-    let query = query.as_deref();
     let id = route.raw_id.unwrap_or_default();
-    let owner = &owner;
     match route.operation {
-        Operation::ListFiles => api.list_files(owner, query).await,
+        Operation::ListFiles => api.list_files(owner, parts.uri.query()).await,
         Operation::RetrieveFile => api.retrieve_file(owner, id).await,
         Operation::DeleteFile => api.delete_file(owner, id).await,
         Operation::DownloadFile => api.download_file(owner, id).await,
-        Operation::ListBatches => api.list_batches(owner, query).await,
+        Operation::ListBatches => api.list_batches(owner, parts.uri.query()).await,
         Operation::RetrieveBatch => api.retrieve_batch(owner, id).await,
         Operation::CancelBatch => api.cancel_batch(owner, id).await,
         Operation::CreateBatch => {
-            let (parts, body) = request.into_parts();
             match read_body(body, &parts.headers, state.max_json_body_bytes).await {
                 Ok(bytes) => {
-                    let headers = header_pairs(&parts.headers);
                     let trace = span_trace_context(&tracing::Span::current())
-                        .or_else(|| TraceContext::from_headers(&headers));
-                    api.create_batch(owner, &bytes, &headers, trace).await
+                        .or_else(|| TraceContext::from_headers(headers));
+                    api.create_batch(owner, &bytes, headers, trace).await
                 }
                 Err(error) => ApiResponse::error(error.to_http_error()),
             }
         }
-        Operation::CreateFile => create_file(state, owner.clone(), request).await,
+        Operation::CreateFile => ApiResponse::internal_error(),
     }
 }
 
 /// The liveness answer: `GET` only.
 fn health(method: &str) -> ApiResponse {
     if method == "GET" {
-        ApiResponse::json(200, &serde_json::json!({"status": "ok"}))
+        ApiResponse {
+            status: 200,
+            headers: vec![(
+                ResponseHeader::ContentType,
+                batch_gateway_core::api::response::JSON_CONTENT_TYPE.to_owned(),
+            )],
+            body: ApiBody::Json(br#"{"status":"ok"}"#.to_vec()),
+        }
     } else {
         ApiResponse::method_not_allowed(method, HEALTH_PATH, &[HttpMethod::Get])
     }
@@ -419,11 +420,12 @@ fn form_error(error: &axum::extract::multipart::MultipartError, limit: u64) -> F
 
 /// Read a body of at most `limit` bytes.
 async fn read_body(body: Body, headers: &HeaderMap, limit: u64) -> Result<Vec<u8>, FormError> {
-    if content_length(headers).is_some_and(|length| length > limit) {
+    let hint = content_length(headers);
+    if hint.is_some_and(|length| length > limit) {
         return Err(FormError::TooLarge { limit });
     }
     let mut stream = body.into_data_stream();
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(hint.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| FormError::Interrupted(error.to_string()))?;
         let total = u64::try_from(bytes.len().saturating_add(chunk.len())).unwrap_or(u64::MAX);

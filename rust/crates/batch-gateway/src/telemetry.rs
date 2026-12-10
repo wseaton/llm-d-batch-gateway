@@ -152,6 +152,9 @@ pub fn init_stderr(logging: &LoggingConfig, rust_log: Option<&str>) -> Result<()
 
 /// Make the W3C `traceparent` of `headers`, if any, the parent of `span`.
 pub fn set_remote_parent(span: &tracing::Span, headers: &HeaderMap) {
+    if span.is_disabled() || !headers.contains_key("traceparent") {
+        return;
+    }
     let context = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
     if let Err(error) = span.set_parent(context) {
         tracing::trace!(error = %error, "span has no OpenTelemetry context");

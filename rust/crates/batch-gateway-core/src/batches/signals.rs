@@ -135,10 +135,13 @@ impl CancelWaiter {
             if self.rx.changed().await.is_err() {
                 std::future::pending::<()>().await;
             }
-            let hint = self.rx.borrow_and_update().clone();
-            let skipped = hint.sent.wrapping_sub(self.seen) > 1;
-            self.seen = hint.sent;
-            if skipped || hint.batch.as_ref().is_none_or(|named| named == batch) {
+            let matched = {
+                let hint = self.rx.borrow_and_update();
+                let skipped = hint.sent.wrapping_sub(self.seen) > 1;
+                self.seen = hint.sent;
+                skipped || hint.batch.as_ref().is_none_or(|named| named == batch)
+            };
+            if matched {
                 return;
             }
         }

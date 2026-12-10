@@ -7,6 +7,7 @@
 //! headers and body to send, so adapters translate types and nothing else.
 
 pub mod body;
+pub mod metrics;
 pub mod openapi;
 pub mod owner;
 pub mod query;

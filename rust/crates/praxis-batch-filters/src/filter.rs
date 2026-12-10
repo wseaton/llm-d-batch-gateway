@@ -120,13 +120,18 @@ impl BatchGatewayFilter {
                 return unavailable();
             }
         };
+        let trace = if route.operation == Operation::CreateBatch {
+            trace_context(&ctx.extra_request_headers, &headers)
+        } else {
+            None
+        };
         let request = Request {
             api,
             owner: &owner,
             route,
             query: ctx.request.uri.query(),
             headers: &headers,
-            trace: trace_context(&ctx.extra_request_headers, &headers),
+            trace,
             content_type: ctx
                 .request
                 .headers
@@ -259,7 +264,7 @@ impl<'a> Request<'a> {
             Operation::CancelBatch => api.cancel_batch(owner, id).await,
             Operation::CreateBatch => match self.buffered_body(self.limits.max_json_body_bytes) {
                 Ok(body) => {
-                    api.create_batch(owner, body, self.headers, self.trace.clone())
+                    api.create_batch(owner, body, self.headers, self.trace)
                         .await
                 }
                 Err(response) => response,

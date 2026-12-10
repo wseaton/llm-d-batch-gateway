@@ -59,7 +59,10 @@ impl TryFrom<String> for FileId {
     type Error = InvalidFileId;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
+        match value.strip_prefix(FILE_ID_PREFIX) {
+            Some(token) if is_token(token) => Ok(Self(value)),
+            _ => Err(InvalidFileId),
+        }
     }
 }
 

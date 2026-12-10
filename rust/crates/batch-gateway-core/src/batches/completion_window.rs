@@ -38,10 +38,9 @@ impl CompletionWindow {
     }
 }
 
-impl FromStr for CompletionWindow {
-    type Err = CompletionWindowError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
+impl CompletionWindow {
+    /// Parse and validate `text`, returning its total duration in seconds.
+    fn parse_seconds(text: &str) -> Result<u64, CompletionWindowError> {
         if text.is_empty() || text.len() > MAX_COMPLETION_WINDOW_LEN {
             return Err(CompletionWindowError::Malformed);
         }
@@ -67,6 +66,15 @@ impl FromStr for CompletionWindow {
                 .ok_or(CompletionWindowError::Malformed)?;
             rest = units.as_str();
         }
+        Ok(seconds)
+    }
+}
+
+impl FromStr for CompletionWindow {
+    type Err = CompletionWindowError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let seconds = Self::parse_seconds(text)?;
         Ok(Self {
             text: text.to_owned(),
             seconds,
@@ -78,7 +86,11 @@ impl TryFrom<String> for CompletionWindow {
     type Error = CompletionWindowError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
+        let seconds = Self::parse_seconds(&value)?;
+        Ok(Self {
+            text: value,
+            seconds,
+        })
     }
 }
 

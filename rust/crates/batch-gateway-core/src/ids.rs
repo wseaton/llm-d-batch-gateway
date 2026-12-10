@@ -56,15 +56,30 @@ pub fn is_token(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Lowercase hex ASCII byte for a 4-bit nibble (`0..16`).
+#[inline]
+pub(crate) const fn hex_nibble(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + (nibble - 10)
+    }
+}
+
+/// Append `bytes` as lowercase hex characters to `out`.
+pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
+    out.reserve(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(char::from(hex_nibble(byte >> 4)));
+        out.push(char::from(hex_nibble(byte & 0x0f)));
+    }
+}
+
 /// Render bytes as lowercase hex.
-fn hex(bytes: &[u8]) -> String {
-    use fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-            let _infallible = write!(out, "{byte:02x}");
-            out
-        })
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    push_hex(&mut out, bytes);
+    out
 }
 
 #[cfg(test)]

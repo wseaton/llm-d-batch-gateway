@@ -166,7 +166,8 @@ fn applied(row: &AppliedMigration) -> String {
         row.number, row.name, row.applied_at, row.min_compatible
     );
     if let Some(legacy) = &row.adopted_from {
-        line.push_str(&format!(", adopted from {legacy}"));
+        use std::fmt::Write as _;
+        let _ = write!(line, ", adopted from {legacy}");
     }
     if row.number > LATEST_MIGRATION {
         line.push_str(", newer than this binary");

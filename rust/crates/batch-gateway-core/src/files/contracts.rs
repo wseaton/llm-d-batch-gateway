@@ -390,7 +390,7 @@ pub struct CreateFileRequest {
 pub struct ListFilesQuery {
     /// Only return files with this purpose; a plain string in the pinned spec.
     pub purpose: Option<String>,
-    /// Page size, 1..=10000; defaults to 10000.
+    /// Page size, 1..=10000; defaults to [`DEFAULT_LIST_LIMIT`] (20).
     #[serde(default, deserialize_with = "deserialize_limit")]
     pub limit: Option<u32>,
     /// Sort order by creation time.
@@ -410,15 +410,7 @@ impl ListFilesQuery {
 
 /// Reject `limit` values outside the pinned range.
 fn deserialize_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
-    let limit = Option::<u32>::deserialize(deserializer)?;
-    if let Some(value) = limit
-        && !(MIN_LIST_LIMIT..=MAX_LIST_LIMIT).contains(&value)
-    {
-        return Err(serde::de::Error::custom(format!(
-            "limit must be between {MIN_LIST_LIMIT} and {MAX_LIST_LIMIT}"
-        )));
-    }
-    Ok(limit)
+    crate::pagination::deserialize_limit::<MIN_LIST_LIMIT, MAX_LIST_LIMIT, _>(deserializer)
 }
 
 /// The `listFiles` `limit` query schema: integer, default

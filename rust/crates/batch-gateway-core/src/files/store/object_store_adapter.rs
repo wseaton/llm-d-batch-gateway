@@ -131,13 +131,16 @@ fn remove_stale_staging(dir: &FsPath, stale_after: Duration) {
             remove_stale_staging(&path, stale_after);
             continue;
         }
+        if !kind.is_file() || !entry.file_name().to_str().is_some_and(is_staging_file) {
+            continue;
+        }
         let stale = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age > stale_after);
-        if kind.is_file() && stale && entry.file_name().to_str().is_some_and(is_staging_file) {
+        if stale {
             match std::fs::remove_file(&path) {
                 Ok(()) => tracing::info!(path = %path.display(), "removed stale staging file"),
                 Err(error) => {
@@ -160,7 +163,7 @@ async fn clean_failed_commit(store: &dyn ObjectStore, location: &Path) {
 }
 
 /// One upload with its own limit, byte count, and multipart state.
-struct ObjectStoreFileWriter {
+pub(crate) struct ObjectStoreFileWriter {
     /// Store for cleanup after an uncertain commit.
     store: Arc<dyn ObjectStore>,
     /// Object location.
@@ -173,9 +176,12 @@ struct ObjectStoreFileWriter {
     written: u64,
 }
 
-#[async_trait]
-impl FileStoreWriter for ObjectStoreFileWriter {
-    async fn write_chunk(&mut self, mut chunk: Bytes) -> Result<(), FileStoreError> {
+impl ObjectStoreFileWriter {
+    /// Append `chunk` directly without trait-object boxing.
+    pub(crate) async fn write_chunk_inner(
+        &mut self,
+        mut chunk: Bytes,
+    ) -> Result<(), FileStoreError> {
         let written = u64::try_from(chunk.len())
             .ok()
             .and_then(|size| self.written.checked_add(size))
@@ -197,7 +203,8 @@ impl FileStoreWriter for ObjectStoreFileWriter {
         Ok(())
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<u64, FileStoreError> {
+    /// Commit the staged object directly without trait-object boxing.
+    pub(crate) async fn finish_inner(mut self) -> Result<u64, FileStoreError> {
         if let Err(error) = self.writer.shutdown().await {
             clean_failed_commit(self.store.as_ref(), &self.location).await;
             return Err(FileStoreError::Io(error));
@@ -205,11 +212,51 @@ impl FileStoreWriter for ObjectStoreFileWriter {
         Ok(self.written)
     }
 
-    async fn abort(mut self: Box<Self>) -> Result<(), FileStoreError> {
+    /// Abort the staged object directly without trait-object boxing.
+    pub(crate) async fn abort_inner(mut self) -> Result<(), FileStoreError> {
         self.writer
             .abort()
             .await
             .map_err(FileStoreError::ObjectStore)
+    }
+}
+
+#[async_trait]
+impl FileStoreWriter for ObjectStoreFileWriter {
+    async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), FileStoreError> {
+        self.write_chunk_inner(chunk).await
+    }
+
+    async fn finish(self: Box<Self>) -> Result<u64, FileStoreError> {
+        self.finish_inner().await
+    }
+
+    async fn abort(self: Box<Self>) -> Result<(), FileStoreError> {
+        self.abort_inner().await
+    }
+}
+
+impl ObjectStoreFileStore {
+    /// Open a concrete [`ObjectStoreFileWriter`] without trait-object boxing.
+    pub(crate) fn begin_write_concrete(
+        &self,
+        key: &str,
+        reserved_bytes: u64,
+    ) -> Result<ObjectStoreFileWriter, FileStoreError> {
+        let location = Self::location(key)?;
+        let writer = BufWriter::with_capacity(
+            Arc::clone(&self.store),
+            location.clone(),
+            MULTIPART_PART_BYTES,
+        )
+        .with_max_concurrency(1);
+        Ok(ObjectStoreFileWriter {
+            store: Arc::clone(&self.store),
+            location,
+            writer,
+            reserved_bytes,
+            written: 0,
+        })
     }
 }
 
@@ -224,20 +271,7 @@ impl FileStore for ObjectStoreFileStore {
         key: &str,
         reserved_bytes: u64,
     ) -> Result<Box<dyn FileStoreWriter>, FileStoreError> {
-        let location = Self::location(key)?;
-        let writer = BufWriter::with_capacity(
-            Arc::clone(&self.store),
-            location.clone(),
-            MULTIPART_PART_BYTES,
-        )
-        .with_max_concurrency(1);
-        Ok(Box::new(ObjectStoreFileWriter {
-            store: Arc::clone(&self.store),
-            location,
-            writer,
-            reserved_bytes,
-            written: 0,
-        }))
+        Ok(Box::new(self.begin_write_concrete(key, reserved_bytes)?))
     }
 
     async fn read(&self, key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {

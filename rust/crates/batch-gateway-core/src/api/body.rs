@@ -16,6 +16,14 @@ pub const MALFORMED_JSON_MESSAGE: &str = "We could not parse the JSON body of yo
 /// not an object; naming the field for an unrecognized field or a field of
 /// the wrong type.
 pub fn parse_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpError> {
+    if body
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|&b| b == b'{')
+        && let Ok(parsed) = serde_json::from_slice::<T>(body)
+    {
+        return Ok(parsed);
+    }
     let value: Value = serde_json::from_slice(body)
         .map_err(|_malformed| invalid_request(400, MALFORMED_JSON_MESSAGE.to_owned(), None))?;
     let Value::Object(fields) = &value else {

@@ -5,53 +5,39 @@
 
 use std::time::Instant;
 
-use batch_gateway_core::files::store::observed::{
-    StoreComponent, StoreObserver, StoreOperation, StoreStatus,
+use batch_gateway_core::{
+    api::metrics::{
+        DEFAULT_TENANT_REQUESTS_TOTAL, DEFAULT_TENANT_REQUESTS_TOTAL_HELP,
+        FILE_DOWNLOAD_BYTES_TOTAL, FILE_DOWNLOAD_BYTES_TOTAL_HELP, FILE_STORAGE_OPERATIONS_TOTAL,
+        FILE_STORAGE_OPERATIONS_TOTAL_HELP, FILE_UPLOAD_BYTES_TOTAL, FILE_UPLOAD_BYTES_TOTAL_HELP,
+        HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUEST_DURATION_SECONDS_HELP, HTTP_REQUESTS_IN_FLIGHT,
+        HTTP_REQUESTS_IN_FLIGHT_HELP, HTTP_REQUESTS_TOTAL, HTTP_REQUESTS_TOTAL_HELP,
+    },
+    files::store::observed::{StoreComponent, StoreObserver, StoreOperation, StoreStatus},
 };
 use metrics::{
     Gauge, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 
-/// Completed HTTP requests by method, path and status.
-const HTTP_REQUESTS_TOTAL: &str = "http_requests_total";
-/// HTTP request duration by method, path and status.
-const HTTP_REQUEST_DURATION_SECONDS: &str = "http_request_duration_seconds";
-/// HTTP requests in progress by method and path.
-const HTTP_REQUESTS_IN_FLIGHT: &str = "http_requests_in_flight";
-/// Byte store operations by operation, component and status.
-const FILE_STORAGE_OPERATIONS_TOTAL: &str = "file_storage_operations_total";
-/// File bytes received in uploads.
-const FILE_UPLOAD_BYTES_TOTAL: &str = "batch_gateway_file_upload_bytes_total";
-/// File bytes sent in downloads.
-const FILE_DOWNLOAD_BYTES_TOTAL: &str = "batch_gateway_file_download_bytes_total";
-/// Requests served as the configured default tenant.
-const DEFAULT_TENANT_REQUESTS_TOTAL: &str = "batch_gateway_default_tenant_requests_total";
-
 /// Register the help text of every family with the installed recorder and
 /// create the counters without labels at zero, as the standalone binary
 /// exports them.
 pub(crate) fn register() {
-    describe_counter!(
-        HTTP_REQUESTS_TOTAL,
-        "Total number of HTTP requests to the api server"
-    );
+    describe_counter!(HTTP_REQUESTS_TOTAL, HTTP_REQUESTS_TOTAL_HELP);
     describe_histogram!(
         HTTP_REQUEST_DURATION_SECONDS,
-        "HTTP request duration in seconds for the api server"
+        HTTP_REQUEST_DURATION_SECONDS_HELP
     );
-    describe_gauge!(
-        HTTP_REQUESTS_IN_FLIGHT,
-        "Current number of HTTP requests being processed by the api server"
-    );
+    describe_gauge!(HTTP_REQUESTS_IN_FLIGHT, HTTP_REQUESTS_IN_FLIGHT_HELP);
     describe_counter!(
         FILE_STORAGE_OPERATIONS_TOTAL,
-        "Total number of file storage operations by outcome"
+        FILE_STORAGE_OPERATIONS_TOTAL_HELP
     );
-    describe_counter!(FILE_UPLOAD_BYTES_TOTAL, "File bytes received in uploads.");
-    describe_counter!(FILE_DOWNLOAD_BYTES_TOTAL, "File bytes sent in downloads.");
+    describe_counter!(FILE_UPLOAD_BYTES_TOTAL, FILE_UPLOAD_BYTES_TOTAL_HELP);
+    describe_counter!(FILE_DOWNLOAD_BYTES_TOTAL, FILE_DOWNLOAD_BYTES_TOTAL_HELP);
     describe_counter!(
         DEFAULT_TENANT_REQUESTS_TOTAL,
-        "Requests without the tenant header served as the default tenant."
+        DEFAULT_TENANT_REQUESTS_TOTAL_HELP
     );
     for name in [
         FILE_UPLOAD_BYTES_TOTAL,
@@ -103,7 +89,7 @@ impl Drop for RequestGuard {
         let Some(status) = self.status else {
             return;
         };
-        let status = status.to_string();
+        let status = status_label(status);
         counter!(
             HTTP_REQUESTS_TOTAL,
             "method" => self.method,
@@ -118,6 +104,33 @@ impl Drop for RequestGuard {
             "status" => status,
         )
         .record(self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// Static status code label for common HTTP statuses, avoiding heap allocation on the hot path.
+fn status_label(status: u16) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match status {
+        200 => Cow::Borrowed("200"),
+        201 => Cow::Borrowed("201"),
+        202 => Cow::Borrowed("202"),
+        204 => Cow::Borrowed("204"),
+        400 => Cow::Borrowed("400"),
+        401 => Cow::Borrowed("401"),
+        403 => Cow::Borrowed("403"),
+        404 => Cow::Borrowed("404"),
+        405 => Cow::Borrowed("405"),
+        408 => Cow::Borrowed("408"),
+        409 => Cow::Borrowed("409"),
+        413 => Cow::Borrowed("413"),
+        415 => Cow::Borrowed("415"),
+        422 => Cow::Borrowed("422"),
+        429 => Cow::Borrowed("429"),
+        500 => Cow::Borrowed("500"),
+        502 => Cow::Borrowed("502"),
+        503 => Cow::Borrowed("503"),
+        504 => Cow::Borrowed("504"),
+        _ => Cow::Owned(status.to_string()),
     }
 }
 

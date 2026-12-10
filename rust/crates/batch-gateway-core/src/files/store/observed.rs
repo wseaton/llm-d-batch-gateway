@@ -155,11 +155,12 @@ impl<O: StoreObserver + Clone + 'static> FileStore for ObservedFileStore<O> {
         key: &str,
         reserved_bytes: u64,
     ) -> Result<Box<dyn FileStoreWriter>, FileStoreError> {
-        match self.inner.begin_write(key, reserved_bytes).await {
+        match self.inner.begin_write_concrete(key, reserved_bytes) {
             Ok(inner) => Ok(Box::new(ObservedWriter {
                 inner,
                 observer: self.observer.clone(),
                 component: self.component,
+                reported: false,
             })),
             Err(error) => {
                 report(
@@ -210,18 +211,23 @@ impl<O: StoreObserver + Clone + 'static> FileStore for ObservedFileStore<O> {
 /// A writer that reports its commit as one store operation.
 struct ObservedWriter<O> {
     /// The writer doing the work.
-    inner: Box<dyn FileStoreWriter>,
+    inner: super::object_store_adapter::ObjectStoreFileWriter,
     /// Where the operation is reported.
     observer: O,
     /// The role writing.
     component: StoreComponent,
+    /// Whether this writer has already reported an outcome.
+    reported: bool,
 }
 
 #[async_trait]
 impl<O: StoreObserver> FileStoreWriter for ObservedWriter<O> {
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), FileStoreError> {
-        let result = self.inner.write_chunk(chunk).await;
-        if let Err(error) = &result {
+        let result = self.inner.write_chunk_inner(chunk).await;
+        if let Err(error) = &result
+            && !self.reported
+        {
+            self.reported = true;
             report(
                 &self.observer,
                 StoreOperation::Store,
@@ -237,19 +243,22 @@ impl<O: StoreObserver> FileStoreWriter for ObservedWriter<O> {
             inner,
             observer,
             component,
+            reported,
         } = *self;
-        let result = inner.finish().await;
-        report(
-            &observer,
-            StoreOperation::Store,
-            component,
-            result.as_ref().err(),
-        );
+        let result = inner.finish_inner().await;
+        if !reported {
+            report(
+                &observer,
+                StoreOperation::Store,
+                component,
+                result.as_ref().err(),
+            );
+        }
         result
     }
 
     async fn abort(self: Box<Self>) -> Result<(), FileStoreError> {
-        self.inner.abort().await
+        self.inner.abort_inner().await
     }
 }
 

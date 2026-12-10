@@ -279,17 +279,18 @@ pub fn match_route<'a>(method: &str, path: &'a str) -> RouteMatch<'a> {
     let Some((resource, raw_id)) = Resource::parse(path) else {
         return RouteMatch::NotFound;
     };
-    let candidates = Operation::ALL
-        .into_iter()
-        .filter(|operation| operation.resource() == resource);
     let method = HttpMethod::parse(method);
-    let mut allow = Vec::new();
-    for operation in candidates {
-        if Some(operation.method()) == method {
-            return RouteMatch::Matched(MatchedRoute { operation, raw_id });
-        }
-        allow.push(operation.method());
+    if let Some(operation) = Operation::ALL
+        .into_iter()
+        .find(|operation| operation.resource() == resource && Some(operation.method()) == method)
+    {
+        return RouteMatch::Matched(MatchedRoute { operation, raw_id });
     }
+    let allow = Operation::ALL
+        .into_iter()
+        .filter(|operation| operation.resource() == resource)
+        .map(Operation::method)
+        .collect();
     RouteMatch::MethodNotAllowed { allow }
 }
 

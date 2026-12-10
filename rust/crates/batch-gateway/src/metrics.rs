@@ -4,7 +4,10 @@
 //! label values and buckets of the API server and file storage client the
 //! gateway replaces; `rust/docs/metrics.md` maps every family.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
 
 use batch_gateway_core::files::store::observed::{
     StoreComponent, StoreObserver, StoreOperation, StoreStatus,
@@ -21,6 +24,13 @@ pub const UNMATCHED_ROUTE: &str = "/";
 /// Every metric family of the process.
 #[derive(Clone, Debug)]
 pub struct Metrics {
+    /// Shared metric handles, cloned via a single atomic refcount bump.
+    inner: Arc<MetricsInner>,
+}
+
+/// Shared storage for [`Metrics`].
+#[derive(Debug)]
+struct MetricsInner {
     /// Registry the families are registered in.
     registry: Registry,
     /// Completed HTTP requests by method, path and status.
@@ -61,52 +71,50 @@ impl Metrics {
     ///
     /// Returns [`MetricsError`] if a family is invalid or registered twice.
     pub fn new() -> Result<Self, MetricsError> {
+        use batch_gateway_core::api::metrics as names;
         let registry = Registry::new();
         let http_requests = IntCounterVec::new(
-            Opts::new(
-                "http_requests_total",
-                "Total number of HTTP requests to the api server",
-            ),
+            Opts::new(names::HTTP_REQUESTS_TOTAL, names::HTTP_REQUESTS_TOTAL_HELP),
             &["method", "path", "status"],
         )
         .map_err(MetricsError)?;
         let http_duration = HistogramVec::new(
             HistogramOpts::new(
-                "http_request_duration_seconds",
-                "HTTP request duration in seconds for the api server",
+                names::HTTP_REQUEST_DURATION_SECONDS,
+                names::HTTP_REQUEST_DURATION_SECONDS_HELP,
             ),
             &["method", "path", "status"],
         )
         .map_err(MetricsError)?;
         let http_in_flight = IntGaugeVec::new(
             Opts::new(
-                "http_requests_in_flight",
-                "Current number of HTTP requests being processed by the api server",
+                names::HTTP_REQUESTS_IN_FLIGHT,
+                names::HTTP_REQUESTS_IN_FLIGHT_HELP,
             ),
             &["method", "path"],
         )
         .map_err(MetricsError)?;
         let file_storage = IntCounterVec::new(
             Opts::new(
-                "file_storage_operations_total",
-                "Total number of file storage operations by outcome",
+                names::FILE_STORAGE_OPERATIONS_TOTAL,
+                names::FILE_STORAGE_OPERATIONS_TOTAL_HELP,
             ),
             &["operation", "component", "status"],
         )
         .map_err(MetricsError)?;
         let upload_bytes = IntCounter::new(
-            "batch_gateway_file_upload_bytes_total",
-            "File bytes received in uploads.",
+            names::FILE_UPLOAD_BYTES_TOTAL,
+            names::FILE_UPLOAD_BYTES_TOTAL_HELP,
         )
         .map_err(MetricsError)?;
         let download_bytes = IntCounter::new(
-            "batch_gateway_file_download_bytes_total",
-            "File bytes sent in downloads.",
+            names::FILE_DOWNLOAD_BYTES_TOTAL,
+            names::FILE_DOWNLOAD_BYTES_TOTAL_HELP,
         )
         .map_err(MetricsError)?;
         let default_tenant_requests = IntCounter::new(
-            "batch_gateway_default_tenant_requests_total",
-            "Requests without the tenant header served as the default tenant.",
+            names::DEFAULT_TENANT_REQUESTS_TOTAL,
+            names::DEFAULT_TENANT_REQUESTS_TOTAL_HELP,
         )
         .map_err(MetricsError)?;
         let gc_runs = IntCounterVec::new(
@@ -136,30 +144,32 @@ impl Metrics {
             registry.register(collector).map_err(MetricsError)?;
         }
         Ok(Self {
-            registry,
-            http_requests,
-            http_duration,
-            http_in_flight,
-            file_storage,
-            upload_bytes,
-            download_bytes,
-            default_tenant_requests,
-            gc_runs,
-            gc_items,
+            inner: Arc::new(MetricsInner {
+                registry,
+                http_requests,
+                http_duration,
+                http_in_flight,
+                file_storage,
+                upload_bytes,
+                download_bytes,
+                default_tenant_requests,
+                gc_runs,
+                gc_items,
+            }),
         })
     }
 
     /// The registry, for roles that register families of their own.
     #[must_use]
-    pub const fn registry(&self) -> &Registry {
-        &self.registry
+    pub fn registry(&self) -> &Registry {
+        &self.inner.registry
     }
 
     /// Count a request as started; the returned guard counts it as finished
     /// with the status it is given when dropped.
     #[must_use]
     pub fn request_started(&self, method: &'static str, path: &'static str) -> RequestGuard {
-        let in_flight = self.http_in_flight.with_label_values(&[method, path]);
+        let in_flight = self.inner.http_in_flight.with_label_values(&[method, path]);
         in_flight.inc();
         RequestGuard {
             metrics: self.clone(),
@@ -173,37 +183,49 @@ impl Metrics {
 
     /// Record a completed request.
     fn request_finished(&self, method: &str, path: &str, status: u16, elapsed: Duration) {
-        let status = status.to_string();
-        let labels = [method, path, status.as_str()];
-        self.http_requests.with_label_values(&labels).inc();
-        self.http_duration
+        let parsed = StatusCode::from_u16(status);
+        let owned;
+        let status_label = match &parsed {
+            Ok(code) => code.as_str(),
+            Err(_) => {
+                owned = status.to_string();
+                owned.as_str()
+            }
+        };
+        let labels = [method, path, status_label];
+        self.inner.http_requests.with_label_values(&labels).inc();
+        self.inner
+            .http_duration
             .with_label_values(&labels)
             .observe(elapsed.as_secs_f64());
     }
 
     /// Count received upload bytes.
     pub fn uploaded(&self, bytes: usize) {
-        self.upload_bytes
+        self.inner
+            .upload_bytes
             .inc_by(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
     /// Count sent download bytes.
     pub fn downloaded(&self, bytes: usize) {
-        self.download_bytes
+        self.inner
+            .download_bytes
             .inc_by(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
     /// Count a request served as the default tenant.
     pub fn default_tenant_request(&self) {
-        self.default_tenant_requests.inc();
+        self.inner.default_tenant_requests.inc();
     }
 
     /// Record a successful garbage collection pass and the items it
     /// handled, as `(outcome, count)` pairs.
     pub fn gc_succeeded(&self, sweep: &str, items: &[(&'static str, u64)]) {
-        self.gc_runs.with_label_values(&[sweep, "ok"]).inc();
+        self.inner.gc_runs.with_label_values(&[sweep, "ok"]).inc();
         for (outcome, count) in items {
-            self.gc_items
+            self.inner
+                .gc_items
                 .with_label_values(&[sweep, outcome])
                 .inc_by(*count);
         }
@@ -211,7 +233,10 @@ impl Metrics {
 
     /// Record a failed garbage collection pass.
     pub fn gc_failed(&self, sweep: &str) {
-        self.gc_runs.with_label_values(&[sweep, "error"]).inc();
+        self.inner
+            .gc_runs
+            .with_label_values(&[sweep, "error"])
+            .inc();
     }
 
     /// The Prometheus text exposition of every family.
@@ -222,7 +247,7 @@ impl Metrics {
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut buffer = Vec::new();
         TextEncoder::new()
-            .encode(&self.registry.gather(), &mut buffer)
+            .encode(&self.inner.registry.gather(), &mut buffer)
             .map_err(EncodeError)?;
         Ok(buffer)
     }
@@ -235,7 +260,8 @@ impl StoreObserver for Metrics {
         component: StoreComponent,
         status: StoreStatus,
     ) {
-        self.file_storage
+        self.inner
+            .file_storage
             .with_label_values(&[operation.as_str(), component.as_str(), status.as_str()])
             .inc();
     }

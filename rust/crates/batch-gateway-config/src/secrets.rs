@@ -178,13 +178,14 @@ fn secret_value(
         (Some(_), Some(_)) => Err(SecretError::Ambiguous { variable }),
         (Some(value), None) => Ok(Some(value)),
         (None, Some(path)) => {
-            let content = std::fs::read_to_string(&path)
+            let mut content = std::fs::read_to_string(&path)
                 .map_err(|source| SecretError::File { variable, source })?;
-            let trimmed = content
+            let new_len = content
                 .strip_suffix("\r\n")
                 .or_else(|| content.strip_suffix('\n'))
-                .unwrap_or(&content);
-            Ok(Some(trimmed.to_owned()))
+                .map_or(content.len(), str::len);
+            content.truncate(new_len);
+            Ok(Some(content))
         }
         (None, None) => Ok(None),
     }

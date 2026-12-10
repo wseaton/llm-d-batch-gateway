@@ -267,12 +267,7 @@ fn proxy_token_rejected() -> HttpError {
 
 /// Whether `name` is a non-empty RFC 9110 token.
 fn is_token(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(is_token_char)
-}
-
-/// Whether `c` is an RFC 9110 `tchar`.
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+    !name.is_empty() && name.chars().all(crate::batches::headers::is_token_char)
 }
 
 #[cfg(test)]

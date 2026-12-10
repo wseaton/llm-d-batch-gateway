@@ -38,7 +38,10 @@ pub(crate) fn terminal(
         500
     };
     request.respond(status);
-    let mut headers = header_map(response.headers);
+    let mut headers = header_map(
+        response.headers,
+        SECURITY_HEADERS.len() + usize::from(request_id.is_some()),
+    );
     for (name, value) in SECURITY_HEADERS {
         headers.insert(
             HeaderName::from_static(name),
@@ -69,8 +72,8 @@ pub(crate) fn terminal(
 
 /// Response headers as a header map. A value that is not a valid header
 /// value is dropped and logged.
-fn header_map(headers: Vec<(ResponseHeader, String)>) -> HeaderMap {
-    let mut map = HeaderMap::with_capacity(headers.len());
+fn header_map(headers: Vec<(ResponseHeader, String)>, extra_capacity: usize) -> HeaderMap {
+    let mut map = HeaderMap::with_capacity(headers.len() + extra_capacity);
     for (name, value) in headers {
         match HeaderValue::from_str(&value) {
             Ok(value) => {

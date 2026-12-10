@@ -53,12 +53,12 @@ impl BatchRequestId {
         hasher.update(&[0]);
         hasher.update(custom_id.as_bytes());
         let digest = hasher.finish();
-        let hex = digest
-            .iter()
-            .take(16)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        Self(format!("{REQUEST_ID_PREFIX}{hex}"))
+        let mut id = String::with_capacity(REQUEST_ID_PREFIX.len() + 32);
+        id.push_str(REQUEST_ID_PREFIX);
+        if let Some(prefix) = digest.get(..16) {
+            crate::ids::push_hex(&mut id, prefix);
+        }
+        Self(id)
     }
 
     /// The identifier as written in output files and on the dispatch wire.

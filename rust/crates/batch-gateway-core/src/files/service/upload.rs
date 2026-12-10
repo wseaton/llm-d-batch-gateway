@@ -393,15 +393,24 @@ fn new_file<C: FileCatalog, S: FileStore, R: RandomSource>(
 /// object store accepts it in a key.
 fn storage_key(tenant: &str, id: &FileId, filename: &str) -> String {
     let digest = openssl::sha::sha256(tenant.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let folder = hex.get(..61).unwrap_or(&hex);
     let name = filename.rsplit('/').next().unwrap_or(filename);
     let extension = name
         .rfind('.')
         .and_then(|dot| name.get(dot..))
         .filter(|ext| !ext.chars().any(|c| c.is_ascii_control()))
         .unwrap_or(".jsonl");
-    format!("t-{folder}/{id}{extension}")
+    let mut key = String::with_capacity(2 + 61 + 1 + id.as_str().len() + extension.len());
+    key.push_str("t-");
+    if let Some(prefix) = digest.get(..30) {
+        crate::ids::push_hex(&mut key, prefix);
+    }
+    if let Some(&last) = digest.get(30) {
+        key.push(char::from(crate::ids::hex_nibble(last >> 4)));
+    }
+    key.push('/');
+    key.push_str(id.as_str());
+    key.push_str(extension);
+    key
 }
 
 /// Reject an empty filename or one containing NUL.

@@ -271,15 +271,7 @@ impl ListBatchesQuery {
 
 /// Reject `limit` values outside the pinned range.
 fn deserialize_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
-    let limit = Option::<u32>::deserialize(deserializer)?;
-    if let Some(value) = limit
-        && !(MIN_LIST_LIMIT..=MAX_LIST_LIMIT).contains(&value)
-    {
-        return Err(serde::de::Error::custom(format!(
-            "limit must be between {MIN_LIST_LIMIT} and {MAX_LIST_LIMIT}"
-        )));
-    }
-    Ok(limit)
+    crate::pagination::deserialize_limit::<MIN_LIST_LIMIT, MAX_LIST_LIMIT, _>(deserializer)
 }
 
 /// The `listBatches` `limit` query schema: integer, default 20.

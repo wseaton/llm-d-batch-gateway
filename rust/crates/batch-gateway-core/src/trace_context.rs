@@ -10,6 +10,8 @@
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
+use crate::ids::{hex, hex_nibble};
+
 /// Header and field name of the trace parent.
 pub const TRACEPARENT: &str = "traceparent";
 
@@ -140,13 +142,21 @@ impl FromStr for TraceParent {
 
 impl fmt::Display for TraceParent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{VERSION:02x}-{}-{}-{:02x}",
-            hex(&self.trace_id),
-            hex(&self.parent_id),
-            self.flags
-        )
+        use std::fmt::Write as _;
+        fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+            for &byte in bytes {
+                f.write_char(char::from(hex_nibble(byte >> 4)))?;
+                f.write_char(char::from(hex_nibble(byte & 0x0f)))?;
+            }
+            Ok(())
+        }
+        write_hex(f, &[VERSION])?;
+        f.write_char('-')?;
+        write_hex(f, &self.trace_id)?;
+        f.write_char('-')?;
+        write_hex(f, &self.parent_id)?;
+        f.write_char('-')?;
+        write_hex(f, &[self.flags])
     }
 }
 
@@ -379,11 +389,6 @@ fn decode_hex<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
         *byte = (digit(*high)? << 4) | digit(*low)?;
     }
     Some(out)
-}
-
-/// Render bytes as lowercase hex.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

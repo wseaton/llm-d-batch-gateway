@@ -30,10 +30,9 @@ impl Endpoint {
     }
 }
 
-impl FromStr for Endpoint {
-    type Err = EndpointError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+impl Endpoint {
+    /// Validate `value` as a canonical endpoint path.
+    fn validate(value: &str) -> Result<(), EndpointError> {
         let Some(path) = value.strip_prefix('/') else {
             return Err(EndpointError::NotAbsolute);
         };
@@ -46,6 +45,15 @@ impl FromStr for Endpoint {
         {
             return Err(EndpointError::NotCanonical);
         }
+        Ok(())
+    }
+}
+
+impl FromStr for Endpoint {
+    type Err = EndpointError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::validate(value)?;
         Ok(Self(value.to_owned()))
     }
 }
@@ -54,7 +62,8 @@ impl TryFrom<String> for Endpoint {
     type Error = EndpointError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
+        Self::validate(&value)?;
+        Ok(Self(value))
     }
 }
 

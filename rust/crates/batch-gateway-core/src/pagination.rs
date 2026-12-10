@@ -56,6 +56,24 @@ impl<T> Page<T> {
     }
 }
 
+/// Reject optional `limit` query values outside `MIN..=MAX`.
+pub(crate) fn deserialize_limit<'de, const MIN: u32, const MAX: u32, D>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limit = Option::<u32>::deserialize(deserializer)?;
+    if let Some(value) = limit
+        && !(MIN..=MAX).contains(&value)
+    {
+        return Err(serde::de::Error::custom(format!(
+            "limit must be between {MIN} and {MAX}"
+        )));
+    }
+    Ok(limit)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::pagination::{Page, SortOrder};

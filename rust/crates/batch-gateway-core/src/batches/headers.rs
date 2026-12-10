@@ -111,11 +111,13 @@ impl HeaderAllowlist {
 /// `baggage`, and every `x-llm-d-*`, `x-gateway-*` and `x-slo-*` header.
 #[must_use]
 pub fn is_reserved(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    RESERVED.contains(&name.as_str())
-        || RESERVED_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+    RESERVED
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        || RESERVED_PREFIXES.iter().any(|prefix| {
+            name.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }
 
 /// Whether the lowercase header `name` is never captured or forwarded.
@@ -168,18 +170,24 @@ impl PassThroughHeaders {
     ///
     /// Returns [`serde_json::Error`] if serialization fails.
     pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
-        let plain: BTreeMap<&str, &str> = self
+        struct PlainMap<'a>(&'a BTreeMap<String, Secret>);
+        impl serde::Serialize for PlainMap<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map(
+                    self.0
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.expose())),
+                )
+            }
+        }
+        let capacity = self
             .0
             .iter()
-            .map(|(name, value)| (name.as_str(), value.expose()))
-            .collect();
-        let capacity = plain
-            .iter()
-            .map(|(name, value)| name.len() + 2 * value.len() + 6)
+            .map(|(name, value)| name.len() + 2 * value.expose().len() + 6)
             .sum::<usize>()
             + 2;
         let mut encoded = Vec::with_capacity(capacity);
-        serde_json::to_writer(&mut encoded, &plain)?;
+        serde_json::to_writer(&mut encoded, &PlainMap(&self.0))?;
         Ok(encoded)
     }
 
@@ -262,7 +270,7 @@ pub fn sealing_aad(tenant_id: &str, batch: &BatchId) -> Vec<u8> {
 }
 
 /// Whether `c` is an RFC 9110 `tchar`.
-fn is_token_char(c: char) -> bool {
+pub(crate) fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
 }
 
