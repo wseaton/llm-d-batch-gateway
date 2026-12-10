@@ -12,6 +12,7 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
+use batch_gateway_config::services::PostgresApi;
 use batch_gateway_core::{
     api::{
         owner::{OwnerSource, Tenancy},
@@ -19,10 +20,10 @@ use batch_gateway_core::{
         routes::{
             HttpMethod, MatchedRoute, Operation, RouteMatch, match_route, method_label, route_label,
         },
-        service::Api,
         upload::{FormError, FormPart, FormSource},
     },
-    ids::{RandomSource, random_token},
+    files::store::observed::ObservedFileStore,
+    ids::{OpensslRandom, random_token},
     owner::StateOwner,
 };
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -46,13 +47,12 @@ const REQUEST_ID_HEADER: &str = "x-request-id";
 /// Longest request id accepted from a client.
 const MAX_REQUEST_ID_LEN: usize = 128;
 
-/// Everything the API handlers share.
-#[derive(Clone)]
+/// Everything the API handlers share, owned once by the router.
 pub struct ApiState {
     /// The operations.
-    pub api: Arc<Api>,
+    pub api: PostgresApi<ObservedFileStore<Metrics>>,
     /// Owner resolution.
-    pub tenancy: Arc<Tenancy>,
+    pub tenancy: Tenancy,
     /// Metrics.
     pub metrics: Metrics,
     /// Deadline for producing the response head of a non-upload request.
@@ -61,8 +61,6 @@ pub struct ApiState {
     pub max_json_body_bytes: u64,
     /// Largest upload request body in bytes.
     pub upload_body_limit: u64,
-    /// Source of generated request ids.
-    pub random: Arc<dyn RandomSource>,
     /// Upload tasks in progress.
     pub uploads: UploadTasks,
 }
@@ -70,23 +68,23 @@ pub struct ApiState {
 /// Counts upload tasks in progress, so shutdown can wait for those whose
 /// client went away. Cheap to clone; every clone counts the same tasks.
 #[derive(Clone, Debug)]
-pub struct UploadTasks(Arc<watch::Sender<usize>>);
+pub struct UploadTasks(watch::Sender<usize>);
 
 impl Default for UploadTasks {
     fn default() -> Self {
-        Self(Arc::new(watch::Sender::new(0)))
+        Self(watch::Sender::new(0))
     }
 }
 
 /// One counted upload task; uncounts it when dropped.
 #[derive(Debug)]
-struct UploadGuard(Arc<watch::Sender<usize>>);
+struct UploadGuard(watch::Sender<usize>);
 
 impl UploadTasks {
     /// Count a task until the returned guard is dropped.
     fn start(&self) -> UploadGuard {
         self.0.send_modify(|count| *count = count.saturating_add(1));
-        UploadGuard(Arc::clone(&self.0))
+        UploadGuard(self.0.clone())
     }
 
     /// Resolve once no upload task is in progress.
@@ -112,15 +110,14 @@ impl Drop for UploadGuard {
 /// The API router: every request is matched against the core route table.
 pub fn router(state: ApiState) -> Router {
     let limit = usize::try_from(state.upload_body_limit).unwrap_or(usize::MAX);
-    let request_ids = RequestIds(Arc::clone(&state.random));
     let metrics = state.metrics.clone();
     Router::new()
         .fallback(dispatch)
-        .with_state(state)
+        .with_state(Arc::new(state))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(metrics, observe))
         .layer(PropagateRequestIdLayer::x_request_id())
-        .layer(SetRequestIdLayer::x_request_id(request_ids))
+        .layer(SetRequestIdLayer::x_request_id(RequestIds(OpensslRandom)))
         .layer(middleware::from_fn(drop_unusable_request_id))
 }
 
@@ -151,11 +148,11 @@ async fn drop_unusable_request_id(mut request: Request, next: Next) -> Response 
 
 /// Generates 32 hex character request ids for requests without one.
 #[derive(Clone)]
-struct RequestIds(Arc<dyn RandomSource>);
+struct RequestIds(OpensslRandom);
 
 impl MakeRequestId for RequestIds {
     fn make_request_id<B>(&mut self, _request: &axum::http::Request<B>) -> Option<RequestId> {
-        let token = random_token(self.0.as_ref())
+        let token = random_token(&self.0)
             .inspect_err(|error| tracing::warn!(error = %error, "failed to generate a request id"))
             .ok()?;
         HeaderValue::from_str(&token).ok().map(RequestId::new)
@@ -212,7 +209,7 @@ pub async fn observe(State(metrics): State<Metrics>, request: Request, next: Nex
 }
 
 /// Route a request through the core route table.
-async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
+async fn dispatch(State(state): State<Arc<ApiState>>, request: Request) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     if path == HEALTH_PATH {
@@ -256,12 +253,12 @@ async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
 
 /// Serve a matched operation.
 async fn serve(
-    state: &ApiState,
+    state: &Arc<ApiState>,
     owner: StateOwner,
     route: MatchedRoute<'_>,
     request: Request,
 ) -> ApiResponse {
-    let api = state.api.as_ref();
+    let api = &state.api;
     let query = request.uri().query().map(str::to_owned);
     let query = query.as_deref();
     let id = route.raw_id.unwrap_or_default();
@@ -300,7 +297,7 @@ fn health(method: &str) -> ApiResponse {
 /// Stream a multipart upload into the Files service. The upload runs in its
 /// own task, so a client that goes away fails the body read and the
 /// session is aborted rather than dropped.
-async fn create_file(state: &ApiState, owner: StateOwner, request: Request) -> ApiResponse {
+async fn create_file(state: &Arc<ApiState>, owner: StateOwner, request: Request) -> ApiResponse {
     let limit = state.upload_body_limit;
     let size_hint = content_length(request.headers());
     if size_hint.is_some_and(|length| length > limit) {
@@ -312,7 +309,7 @@ async fn create_file(state: &ApiState, owner: StateOwner, request: Request) -> A
             return ApiResponse::error(FormError::Malformed(rejection.body_text()).to_http_error());
         }
     };
-    let api = Arc::clone(&state.api);
+    let state = Arc::clone(state);
     let counted = state.uploads.start();
     let form = AxumForm {
         multipart,
@@ -322,7 +319,7 @@ async fn create_file(state: &ApiState, owner: StateOwner, request: Request) -> A
     let upload = tokio::spawn(
         async move {
             let _counted = counted;
-            api.create_file(&owner, size_hint, form).await
+            state.api.create_file(&owner, size_hint, form).await
         }
         .in_current_span(),
     );

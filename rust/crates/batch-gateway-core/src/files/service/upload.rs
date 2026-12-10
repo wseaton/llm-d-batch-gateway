@@ -6,7 +6,6 @@
 use std::{
     future::{Future, poll_fn},
     pin::pin,
-    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -21,9 +20,9 @@ use crate::{
         contracts::{FilePurpose, InvalidField},
         model::{FileExpiration, FileId, FileInfo, FileUploadMetadata},
         service::{FileServiceError, FileUploadSession, default::DefaultFileService},
-        store::FileStoreWriter,
+        store::{FileStore, FileStoreWriter},
     },
-    ids::random_token,
+    ids::{RandomSource, random_token},
     owner::StateOwner,
 };
 
@@ -83,9 +82,9 @@ impl ByteLimit {
 }
 
 /// State retained from reservation until completion or abandonment.
-pub(crate) struct Upload {
+pub(crate) struct Upload<'a> {
     /// Catalog that owns the pending entry.
-    catalog: Arc<dyn FileCatalog>,
+    catalog: &'a dyn FileCatalog,
     /// Tenant scope of the entry.
     owner: StateOwner,
     /// Identifier of the pending entry.
@@ -108,11 +107,11 @@ pub(crate) struct Upload {
     reconciliation_timeout: Duration,
 }
 
-impl Upload {
+impl<'a> Upload<'a> {
     /// Insert the pending file, reserving tenant capacity for a client
     /// upload, then open the writer.
-    pub(crate) async fn begin(
-        service: &DefaultFileService,
+    pub(crate) async fn begin<C: FileCatalog, S: FileStore, R: RandomSource>(
+        service: &'a DefaultFileService<C, S, R>,
         owner: &StateOwner,
         filename: String,
         kind: UploadKind,
@@ -144,7 +143,7 @@ impl Upload {
         )
         .await?;
         Ok(Self {
-            catalog: Arc::clone(service.catalog()),
+            catalog: service.catalog(),
             owner: pending.owner,
             id: pending.id,
             writer: Some(writer),
@@ -298,7 +297,7 @@ impl Upload {
 }
 
 #[async_trait]
-impl FileUploadSession for Upload {
+impl FileUploadSession for Upload<'_> {
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), FileServiceError> {
         self.write(chunk).await
     }
@@ -332,8 +331,8 @@ pub(crate) fn default_expiration(
 /// Insert the pending entry and open the writer limited by the reservation
 /// or the `declared` size, marking the entry failed if either step fails
 /// after a possible commit.
-async fn reserve_and_open(
-    service: &DefaultFileService,
+async fn reserve_and_open<C: FileCatalog, S: FileStore, R: RandomSource>(
+    service: &DefaultFileService<C, S, R>,
     pending: &NewFile,
     declared: Option<u64>,
     deadline: Instant,
@@ -375,8 +374,8 @@ async fn reserve_and_open(
 }
 
 /// Validate the filename and allocate an identifier and storage key.
-fn new_file(
-    service: &DefaultFileService,
+fn new_file<C: FileCatalog, S: FileStore, R: RandomSource>(
+    service: &DefaultFileService<C, S, R>,
     owner: &StateOwner,
     filename: String,
     charge: FileCharge,

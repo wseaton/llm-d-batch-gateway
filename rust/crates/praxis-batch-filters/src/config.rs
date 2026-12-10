@@ -3,7 +3,7 @@
 //! the same keys, defaults and secret overrides (see
 //! [`batch_gateway_config::secrets`]), validated into [`FilterSettings`].
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use batch_gateway_config::{
     secrets::{self, SHARED_SECRET_OVERRIDES, SecretError},
@@ -11,7 +11,7 @@ use batch_gateway_config::{
 };
 use batch_gateway_core::{
     api::owner::Tenancy,
-    sealing::{Sealer, SealingConfigError},
+    sealing::{SealingConfigError, sealer::EnvelopeSealer},
 };
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value};
@@ -48,7 +48,7 @@ pub(crate) struct FilterSettings {
     /// What the shared services are built from.
     pub(crate) services: ServiceSettings,
     /// The pass-through header sealer.
-    pub(crate) sealer: Arc<dyn Sealer>,
+    pub(crate) sealer: EnvelopeSealer,
 }
 
 /// Request limits of the filter.

@@ -3,16 +3,17 @@
 
 //! Default implementation of the Files service and reaper.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{StreamExt as _, TryStreamExt as _};
+use bytes::Bytes;
+use futures::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use tokio::time::Instant;
 
 use crate::{
     files::{
         catalog::{CleanupClaim, FileCatalog},
-        model::{FileId, FileInfo, FileListQuery, FilePage, FileStream},
+        model::{FileId, FileInfo, FileListQuery, FilePage},
         service::{
             FileDownload, FileReaper, FileService, FileServiceError, FileUploadSession,
             NewFileContent, ReapReport,
@@ -20,7 +21,7 @@ use crate::{
         },
         store::{FileStore, FileStoreError},
     },
-    ids::RandomSource,
+    ids::{OpensslRandom, RandomSource},
     owner::StateOwner,
 };
 
@@ -216,21 +217,22 @@ impl FileServiceConfig {
 }
 
 /// Default implementation of [`FileService`] and [`FileReaper`] over a
-/// [`FileCatalog`] and a [`FileStore`].
-pub struct DefaultFileService {
+/// [`FileCatalog`] `C` and a [`FileStore`] `S`, drawing identifiers from `R`.
+#[derive(Clone, Debug)]
+pub struct DefaultFileService<C, S, R = OpensslRandom> {
     /// Metadata catalog.
-    catalog: Arc<dyn FileCatalog>,
+    catalog: C,
     /// Byte store.
-    store: Arc<dyn FileStore>,
+    store: S,
     /// Source of identifiers and storage keys.
-    random: Arc<dyn RandomSource>,
+    random: R,
     /// Validated configuration.
     config: FileServiceConfig,
     /// Upload limits derived from the configuration.
     limits: UploadLimits,
 }
 
-impl DefaultFileService {
+impl<C: FileCatalog, S: FileStore, R: RandomSource> DefaultFileService<C, S, R> {
     /// Create a service over a catalog, a byte store and a random source.
     /// The catalog must have been opened against the same byte store.
     ///
@@ -239,9 +241,9 @@ impl DefaultFileService {
     /// Returns [`FileServiceConfigError`] for an invalid configuration; see
     /// [`FileServiceConfig::validate`].
     pub fn new(
-        catalog: Arc<dyn FileCatalog>,
-        store: Arc<dyn FileStore>,
-        random: Arc<dyn RandomSource>,
+        catalog: C,
+        store: S,
+        random: R,
         config: FileServiceConfig,
     ) -> Result<Self, FileServiceConfigError> {
         let limits = config.limits()?;
@@ -264,18 +266,18 @@ impl DefaultFileService {
     }
 
     /// The metadata catalog.
-    pub(crate) fn catalog(&self) -> &Arc<dyn FileCatalog> {
+    pub(crate) fn catalog(&self) -> &dyn FileCatalog {
         &self.catalog
     }
 
     /// The byte store.
-    pub(crate) fn store(&self) -> &Arc<dyn FileStore> {
+    pub(crate) fn store(&self) -> &dyn FileStore {
         &self.store
     }
 
     /// The identifier source.
     pub(crate) fn random(&self) -> &dyn RandomSource {
-        self.random.as_ref()
+        &self.random
     }
 
     /// Upload limits.
@@ -302,13 +304,13 @@ impl DefaultFileService {
 }
 
 #[async_trait]
-impl FileService for DefaultFileService {
-    async fn begin_upload(
-        &self,
+impl<C: FileCatalog, S: FileStore, R: RandomSource> FileService for DefaultFileService<C, S, R> {
+    async fn begin_upload<'a>(
+        &'a self,
         owner: &StateOwner,
         filename: String,
         size_hint: Option<u64>,
-    ) -> Result<Box<dyn FileUploadSession>, FileServiceError> {
+    ) -> Result<Box<dyn FileUploadSession + 'a>, FileServiceError> {
         let session =
             Upload::begin(self, owner, filename, UploadKind::Client { size_hint }).await?;
         Ok(Box::new(session))
@@ -318,7 +320,7 @@ impl FileService for DefaultFileService {
         &self,
         owner: &StateOwner,
         file: NewFileContent,
-        mut content: FileStream<std::io::Error>,
+        mut content: BoxStream<'_, Result<Bytes, std::io::Error>>,
     ) -> Result<FileInfo, FileServiceError> {
         let mut upload = Upload::begin(
             self,
@@ -396,7 +398,7 @@ impl FileService for DefaultFileService {
 }
 
 #[async_trait]
-impl FileReaper for DefaultFileService {
+impl<C: FileCatalog, S: FileStore, R: RandomSource> FileReaper for DefaultFileService<C, S, R> {
     async fn reap_once(&self) -> Result<ReapReport, FileServiceError> {
         let batch = self.config.reap_batch_size;
         let expired = self.catalog.mark_expired_for_deletion(batch).await?;

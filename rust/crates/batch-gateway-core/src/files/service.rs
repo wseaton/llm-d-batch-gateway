@@ -8,6 +8,7 @@ mod upload;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::stream::BoxStream;
 
 use crate::{
     files::{
@@ -165,12 +166,12 @@ pub trait FileService: Send + Sync {
     /// reserved, [`FileServiceError::InvalidField`] for an empty filename or
     /// one containing NUL, or another [`FileServiceError`] for a catalog or
     /// store failure.
-    async fn begin_upload(
-        &self,
+    async fn begin_upload<'a>(
+        &'a self,
         owner: &StateOwner,
         filename: String,
         size_hint: Option<u64>,
-    ) -> Result<Box<dyn FileUploadSession>, FileServiceError>;
+    ) -> Result<Box<dyn FileUploadSession + 'a>, FileServiceError>;
 
     /// Create a system file, such as a batch's output or error file, from a
     /// stream of bytes. The batch worker stores its results through this
@@ -192,7 +193,7 @@ pub trait FileService: Send + Sync {
         &self,
         owner: &StateOwner,
         file: NewFileContent,
-        content: FileStream<std::io::Error>,
+        content: BoxStream<'_, Result<Bytes, std::io::Error>>,
     ) -> Result<FileInfo, FileServiceError>;
 
     /// Retrieve a visible file's metadata.

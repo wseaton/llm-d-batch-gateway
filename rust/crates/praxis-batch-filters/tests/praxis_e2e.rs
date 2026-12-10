@@ -14,7 +14,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
     time::Duration,
 };
 
@@ -448,8 +447,7 @@ async fn seed_batch_input(
     };
     let db = settings.connect().await.unwrap();
     let config = FileServiceConfig::default();
-    let store =
-        Arc::new(ObjectStoreFileStore::local(root, config.stale_write_after().unwrap()).unwrap());
+    let store = ObjectStoreFileStore::local(root, config.stale_write_after().unwrap()).unwrap();
     let catalog = PostgresFileCatalog::new(
         db,
         files_table(FILES_TABLE).unwrap(),
@@ -458,8 +456,7 @@ async fn seed_batch_input(
     )
     .await
     .unwrap();
-    let files =
-        DefaultFileService::new(Arc::new(catalog), store, Arc::new(OpensslRandom), config).unwrap();
+    let files = DefaultFileService::new(catalog, store, OpensslRandom, config).unwrap();
     let info = files
         .create_file(
             &owner(tenant),

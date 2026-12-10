@@ -12,7 +12,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use llm_d_async_producer::clock::{OpensslTokens, SystemClock, TokenSource};
@@ -28,23 +27,26 @@ use common::{
     request_due, start_postgres, unix_in,
 };
 
+/// A producer drawing claim owners from [`SequentialTokens`].
+type TestProducer = SqlProducer<SystemClock, SequentialTokens>;
+
 async fn open(
     port: u16,
-    owners: &Arc<SequentialTokens>,
+    owners: &SequentialTokens,
     configure: impl FnOnce(&mut SqlConfig),
-) -> Result<SqlProducer, OpenError> {
+) -> Result<TestProducer, OpenError> {
     let mut config = SqlConfig::new(postgres_url(port), QueueName::new("results").unwrap());
     config.request_queue = QueueName::new("requests").unwrap();
     config.poll_interval = Duration::from_millis(10);
     configure(&mut config);
-    SqlProducer::open(config, Arc::new(SystemClock), owners.clone()).await
+    SqlProducer::open(config, SystemClock, owners.clone()).await
 }
 
-async fn producer(port: u16, owners: &Arc<SequentialTokens>) -> SqlProducer {
+async fn producer(port: u16, owners: &SequentialTokens) -> TestProducer {
     open(port, owners, |_| {}).await.unwrap()
 }
 
-async fn submit(producer: &SqlProducer, requests: &[Request]) {
+async fn submit(producer: &impl Producer, requests: &[Request]) {
     assert_enqueued(&producer.submit_many(requests).await.unwrap());
 }
 
@@ -121,14 +123,14 @@ fn limit(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-async fn receive_now(producer: &SqlProducer, n: usize) -> Vec<Delivery> {
+async fn receive_now(producer: &impl Producer, n: usize) -> Vec<Delivery> {
     let received = producer.receive(limit(n), Duration::from_secs(5)).await;
     assert!(received.error.is_none(), "{:?}", received.error);
     assert!(!received.deliveries.is_empty(), "a result was pending");
     received.deliveries
 }
 
-async fn assert_nothing_to_receive(producer: &SqlProducer) {
+async fn assert_nothing_to_receive(producer: &impl Producer) {
     let received = producer.receive(limit(1), Duration::from_millis(150)).await;
     assert!(received.error.is_none(), "{:?}", received.error);
     assert!(
@@ -824,7 +826,7 @@ async fn openssl_tokens_drive_a_full_round_trip() {
     let mut config = SqlConfig::new(postgres_url(port), QueueName::new("results").unwrap());
     config.request_queue = QueueName::new("requests").unwrap();
     config.poll_interval = Duration::from_millis(10);
-    let producer = SqlProducer::open(config, Arc::new(SystemClock), Arc::new(OpensslTokens))
+    let producer = SqlProducer::open(config, SystemClock, OpensslTokens)
         .await
         .unwrap();
     let mut sent = request("minted", None);

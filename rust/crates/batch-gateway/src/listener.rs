@@ -172,7 +172,7 @@ fn read(path: &Path) -> Result<Vec<u8>, TlsError> {
 #[derive(Clone)]
 pub struct Tls {
     /// The server context.
-    pub acceptor: Arc<SslAcceptor>,
+    pub acceptor: SslAcceptor,
     /// Time a client has to complete the handshake.
     pub handshake_timeout: Duration,
 }

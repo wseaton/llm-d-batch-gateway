@@ -45,7 +45,7 @@ use batch_gateway_core::{
     },
     files::{
         contracts::FilePurpose,
-        model::{FileId, FileInfo, FileListQuery, FilePage, FileStream},
+        model::{FileId, FileInfo, FileListQuery, FilePage},
         service::{FileDownload, FileService, FileServiceError, FileUploadSession, NewFileContent},
     },
     owner::StateOwner,
@@ -53,7 +53,9 @@ use batch_gateway_core::{
 };
 use batch_gateway_postgres::batches::worker::PostgresWorkerCatalog;
 use batch_gateway_worker::{gc::WorkerGc, spill::SpillStore};
-use common::{Gateway, Scenario, Transport, chat, line};
+use bytes::Bytes;
+use common::{Files, Gateway, Scenario, Transport, chat, line};
+use futures::stream::BoxStream;
 use redis::{AsyncCommands as _, aio::MultiplexedConnection};
 use sqlx::AssertSqlSafe;
 use testcontainers::{ContainerAsync, GenericImage};
@@ -290,7 +292,7 @@ impl Gate {
 /// The real worker catalog, with claims, renewals and the return of
 /// terminal transitions passing gates.
 struct GatedOwnership {
-    inner: Arc<PostgresWorkerCatalog>,
+    inner: PostgresWorkerCatalog,
     claim: Gate,
     renew: Gate,
     terminal_written: Gate,
@@ -357,19 +359,19 @@ impl BatchOwnership for GatedOwnership {
 /// The real Files service, with file creation passing a gate before it
 /// starts and another after it returns.
 struct GatedFiles {
-    inner: Arc<dyn FileService>,
+    inner: Files,
     before_create: Gate,
     after_create: Gate,
 }
 
 #[async_trait]
 impl FileService for GatedFiles {
-    async fn begin_upload(
-        &self,
+    async fn begin_upload<'a>(
+        &'a self,
         owner: &StateOwner,
         filename: String,
         size_hint: Option<u64>,
-    ) -> Result<Box<dyn FileUploadSession>, FileServiceError> {
+    ) -> Result<Box<dyn FileUploadSession + 'a>, FileServiceError> {
         self.inner.begin_upload(owner, filename, size_hint).await
     }
 
@@ -377,7 +379,7 @@ impl FileService for GatedFiles {
         &self,
         owner: &StateOwner,
         file: NewFileContent,
-        content: FileStream<std::io::Error>,
+        content: BoxStream<'_, Result<Bytes, std::io::Error>>,
     ) -> Result<FileInfo, FileServiceError> {
         self.before_create.pass().await;
         let created = self.inner.create_file(owner, file, content).await;
@@ -913,14 +915,14 @@ async fn a_stalled_finalizer_deletes_the_file_it_creates_after_losing_the_batch(
     let after_create = Gate::open();
     let stalled = scenario
         .worker_with(|deps| {
-            deps.ownership = Arc::new(GatedOwnership {
-                inner: Arc::clone(&scenario.catalog),
+            deps.ownership = Box::new(GatedOwnership {
+                inner: scenario.catalog.clone(),
                 claim: claim.clone(),
                 renew: renew.clone(),
                 terminal_written: Gate::open(),
             });
-            deps.files = Arc::new(GatedFiles {
-                inner: Arc::clone(&stack.gateway.files) as _,
+            deps.files = Box::new(GatedFiles {
+                inner: stack.gateway.files.clone(),
                 before_create: before_create.clone(),
                 after_create: after_create.clone(),
             });
@@ -945,9 +947,9 @@ async fn a_stalled_finalizer_deletes_the_file_it_creates_after_losing_the_batch(
     assert_eq!(finished.status, BatchStatus::Completed, "{finished:?}");
     assert_eq!(finished.request_counts.completed, 2);
     let gc = WorkerGc::new(
-        Arc::clone(&scenario.catalog) as _,
-        Arc::clone(&scenario.catalog) as _,
-        Arc::clone(&stack.gateway.files) as _,
+        Box::new(scenario.catalog.clone()),
+        Box::new(scenario.catalog.clone()),
+        Box::new(stack.gateway.files.clone()),
         SpillStore::new(Arc::clone(&stack.gateway.spill), "spill-stale").unwrap(),
         Duration::ZERO,
     );
@@ -987,8 +989,8 @@ async fn gc_deletes_the_file_of_a_finalize_interrupted_by_a_crash() {
     let after_create = Gate::closed();
     let crashing = scenario
         .worker_with(|deps| {
-            deps.files = Arc::new(GatedFiles {
-                inner: Arc::clone(&stack.gateway.files) as _,
+            deps.files = Box::new(GatedFiles {
+                inner: stack.gateway.files.clone(),
                 before_create: Gate::open(),
                 after_create: after_create.clone(),
             });
@@ -1016,9 +1018,9 @@ async fn gc_deletes_the_file_of_a_finalize_interrupted_by_a_crash() {
     assert_ne!(orphans[0], referenced);
     assert_eq!(outputs_of(&stack.gateway, &batch.id).await.len(), 2);
     let gc = WorkerGc::new(
-        Arc::clone(&scenario.catalog) as _,
-        Arc::clone(&scenario.catalog) as _,
-        Arc::clone(&stack.gateway.files) as _,
+        Box::new(scenario.catalog.clone()),
+        Box::new(scenario.catalog.clone()),
+        Box::new(stack.gateway.files.clone()),
         SpillStore::new(Arc::clone(&stack.gateway.spill), "spill-orphan").unwrap(),
         Duration::ZERO,
     );
@@ -1044,8 +1046,8 @@ async fn clean_up_runs_when_a_renewal_sees_the_terminal_write_first() {
     let terminal_written = Gate::closed();
     let worker = scenario
         .worker_with(|deps| {
-            deps.ownership = Arc::new(GatedOwnership {
-                inner: Arc::clone(&scenario.catalog),
+            deps.ownership = Box::new(GatedOwnership {
+                inner: scenario.catalog.clone(),
                 claim: Gate::open(),
                 renew: Gate::open(),
                 terminal_written: terminal_written.clone(),

@@ -43,7 +43,7 @@ use batch_gateway_core::{
     sealing::{SealError, SealedBytes},
 };
 use llm_d_async_producer::{
-    producer::ProducerError,
+    producer::{Producer as _, ProducerError},
     wire::{InvalidRequest, InvalidRequestToken, RequestId},
 };
 use tokio::{sync::watch, time::Instant};
@@ -52,7 +52,9 @@ use crate::{
     codes,
     dispatch::{self, DispatchState},
     finalize, ingest,
-    metrics::{CancelPhase, Counter, JobReason, JobResult, TerminalLabel, WorkerMetrics},
+    metrics::{
+        CancelPhase, Counter, Executions, JobReason, JobResult, TerminalLabel, WorkerMetrics,
+    },
     output::OutputLineError,
     spill::SpillError,
     worker::Context,
@@ -156,10 +158,12 @@ enum Headers {
     Unavailable,
 }
 
-/// An owned batch being processed.
-pub(crate) struct BatchRun {
+/// An owned batch being processed, borrowing what its task owns.
+pub(crate) struct BatchRun<'a> {
     /// Shared worker state.
-    pub(crate) context: Arc<Context>,
+    pub(crate) context: &'a Context,
+    /// Times the execution of submitted requests.
+    pub(crate) executions: &'a Executions,
     /// The lease.
     pub(crate) lease: BatchLease,
     /// The batch as last written by this owner.
@@ -176,7 +180,7 @@ pub(crate) struct BatchRun {
     terminated: bool,
     /// A terminal status write is in flight: losing the lease now is the
     /// write's own release, so the lease keeper waits for it.
-    finishing: Arc<AtomicBool>,
+    finishing: &'a AtomicBool,
     /// Dispatch state kept between passes.
     pub(crate) dispatch: DispatchState,
     /// Processing failed for good: the errors the batch fails with.
@@ -215,10 +219,12 @@ impl Retry {
 }
 
 /// Process `owned` until it is terminal, ownership is lost, or `stopped`
-/// turns true, then clean up or release it.
+/// turns true, then clean up or release it. Submissions and the end of the
+/// run are reported to `executions`.
 pub(crate) async fn run(
     context: Arc<Context>,
     owned: OwnedBatch,
+    executions: Executions,
     mut stopped: watch::Receiver<bool>,
 ) {
     let (renewed, observed) = watch::channel(LeaseStatus {
@@ -226,8 +232,10 @@ pub(crate) async fn run(
         clock: owned.clock,
     });
     let lease = owned.lease.clone();
+    let finishing = AtomicBool::new(false);
     let mut batch = BatchRun {
-        context: Arc::clone(&context),
+        context: &context,
+        executions: &executions,
         lease: owned.lease,
         info: owned.info,
         owner: owned.owner,
@@ -235,11 +243,10 @@ pub(crate) async fn run(
         observed,
         created_files: Vec::new(),
         terminated: false,
-        finishing: Arc::new(AtomicBool::new(false)),
+        finishing: &finishing,
         dispatch: DispatchState::default(),
         aborting: None,
     };
-    let finishing = Arc::clone(&batch.finishing);
     let started = Instant::now();
     tracing::info!(status = %batch.info.status, "batch claimed");
     let ended = tokio::select! {
@@ -286,7 +293,7 @@ pub(crate) async fn run(
             }
         }
     }
-    metrics.run_ended(&lease.batch, std::time::Instant::now());
+    executions.run_ended(&lease.batch, std::time::Instant::now());
 }
 
 /// Renew `lease` until ownership is lost, publishing every renewal. While
@@ -329,7 +336,7 @@ async fn lose_lease(context: &Context, lease: &BatchLease, renewed: watch::Sende
     }
 }
 
-impl BatchRun {
+impl BatchRun<'_> {
     /// Run steps until the batch is terminal or cannot continue. Transient
     /// failures are retried with backoff for up to the retry budget; a
     /// permanent failure, or the budget running out, fails the batch.
@@ -476,11 +483,11 @@ impl BatchRun {
     /// retried, and the headers stay sealed until then.
     pub(crate) fn headers(&mut self) -> Result<Option<&PassThroughHeaders>, StepError> {
         if let Headers::Sealed(sealed) = &self.headers {
-            let context = &self.context;
+            let context = self.context;
             self.headers = match sealed {
                 Some(sealed) => opened(
                     PassThroughHeaders::open(
-                        context.sealer.as_ref(),
+                        &context.sealer,
                         self.owner.tenant_id(),
                         &self.lease.batch,
                         sealed,
@@ -595,7 +602,7 @@ impl BatchRun {
             self.info.status = BatchStatus::Cancelling;
             return Ok(());
         }
-        let ledger = Arc::clone(&self.context.ledger);
+        let ledger = &self.context.ledger;
         if self.expired() {
             self.stop_unfinished(BATCH_EXPIRED, codes::BATCH_EXPIRED_MESSAGE)
                 .await?;
@@ -657,7 +664,7 @@ impl BatchRun {
     /// ledger after the lines are marked, so a step repeated after a crash
     /// between the two repeats them.
     async fn stop_unfinished(&mut self, code: &str, message: &str) -> Result<(), StepError> {
-        let ledger = Arc::clone(&self.context.ledger);
+        let ledger = &self.context.ledger;
         let failed = ledger.fail_unfinished(self.id(), code, message).await?;
         self.dispatch = DispatchState::default();
         let mut cancelled = 0_usize;
@@ -686,7 +693,7 @@ impl BatchRun {
     /// that the batch does not reference, then forget its finalization
     /// attempt. Left-overs are swept by the gc role.
     async fn clean_up(&self) {
-        let context = &self.context;
+        let context = self.context;
         if let Err(error) = context.spill.delete_batch(self.id()).await {
             tracing::warn!(error = %chain(&error), "deleting spilled bodies failed");
             return;
@@ -767,7 +774,7 @@ mod tests {
             headers::{HeaderAllowlist, InvalidHeader, OpenHeadersError, PassThroughHeaders},
             model::BatchId,
         },
-        sealing::{SealError, Sealer, SealingSettings},
+        sealing::{SealError, SealingSettings, sealer::EnvelopeSealer},
     };
     use openssl::{
         ec::{EcGroup, EcKey},
@@ -831,7 +838,7 @@ mod tests {
         }
     }
 
-    fn kem_sealer(id: &str, key_field: &str, path: &PathBuf) -> Arc<dyn Sealer> {
+    fn kem_sealer(id: &str, key_field: &str, path: &PathBuf) -> EnvelopeSealer {
         let settings: SealingSettings = serde_json::from_value(serde_json::json!({
             "scheme": "kem",
             "kem": {"active_key": id, "keys": [{"id": id, "algorithm": "ecdh-p384", key_field: path}]},
@@ -842,7 +849,7 @@ mod tests {
 
     /// An API sealer holding only the public key and a worker sealer
     /// holding the private key.
-    fn kem_pair() -> (Arc<dyn Sealer>, Arc<dyn Sealer>, KeyFiles) {
+    fn kem_pair() -> (EnvelopeSealer, EnvelopeSealer, KeyFiles) {
         let key = PKey::from_ec_key(
             EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
         )
@@ -884,7 +891,7 @@ mod tests {
         ] {
             forged.insert(name, value).unwrap();
         }
-        let sealed = forged.seal(public_only.as_ref(), "t1", &batch).unwrap();
+        let sealed = forged.seal(&public_only, "t1", &batch).unwrap();
         let allowlist =
             HeaderAllowlist::new(["Authorization", "Host", "Proxy-Authorization"]).unwrap();
         let registry = prometheus::Registry::new();
@@ -892,7 +899,7 @@ mod tests {
 
         let (logs, _guard) = Logs::capture();
         let headers = opened(
-            PassThroughHeaders::open(worker.as_ref(), "t1", &batch, &sealed),
+            PassThroughHeaders::open(&worker, "t1", &batch, &sealed),
             &allowlist,
             &metrics,
         )
@@ -926,9 +933,9 @@ mod tests {
         let (logs, _guard) = Logs::capture();
         let mut clean = PassThroughHeaders::default();
         clean.insert("authorization", "Bearer x").unwrap();
-        let sealed = clean.seal(public_only.as_ref(), "t1", &batch).unwrap();
+        let sealed = clean.seal(&public_only, "t1", &batch).unwrap();
         let headers = opened(
-            PassThroughHeaders::open(worker.as_ref(), "t1", &batch, &sealed),
+            PassThroughHeaders::open(&worker, "t1", &batch, &sealed),
             &allowlist,
             &metrics,
         )

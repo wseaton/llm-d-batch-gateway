@@ -32,7 +32,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -41,7 +40,7 @@ use batch_gateway_core::{
     files::service::FileServiceError,
 };
 use llm_d_async_producer::{
-    producer::{ProducerError, SubmitOutcome},
+    producer::{Producer as _, ProducerError, SubmitOutcome},
     wire::{Request, RequestId, RequestToken, UnixSeconds},
 };
 use serde_json::value::RawValue;
@@ -150,7 +149,7 @@ impl Failures {
     }
 
     /// Record every failure and count it as a request error of its model.
-    async fn record(self, run: &mut BatchRun) -> Result<(), StepError> {
+    async fn record(self, run: &mut BatchRun<'_>) -> Result<(), StepError> {
         for ((code, message), lines) in self.0 {
             let ordinals: Vec<u64> = lines.iter().map(|line| line.ordinal).collect();
             run.context
@@ -217,7 +216,7 @@ enum Next {
 /// Submit every undispatched line once, in ordinal chunks. Returns early
 /// when the batch is cancelled or past its deadline, or after a chunk with
 /// an unknown outcome; does nothing while paused after one.
-pub(crate) async fn pass(run: &mut BatchRun) -> Result<(), StepError> {
+pub(crate) async fn pass(run: &mut BatchRun<'_>) -> Result<(), StepError> {
     if run.dispatch.resume_at.is_some_and(|at| Instant::now() < at) {
         return Ok(());
     }
@@ -250,7 +249,7 @@ pub(crate) async fn pass(run: &mut BatchRun) -> Result<(), StepError> {
 }
 
 /// Open the input file for reading bodies.
-async fn open(run: &BatchRun) -> Result<Bodies, StepError> {
+async fn open(run: &BatchRun<'_>) -> Result<Bodies, StepError> {
     match run
         .context
         .files
@@ -275,7 +274,7 @@ async fn open(run: &BatchRun) -> Result<Bodies, StepError> {
 /// The body of line `ordinal`: kept from an earlier pass, or read from the
 /// input file, opening it on first use.
 async fn line_body(
-    run: &mut BatchRun,
+    run: &mut BatchRun<'_>,
     bodies: &mut Option<Bodies>,
     ordinal: u64,
 ) -> Result<Option<Box<RawValue>>, StepError> {
@@ -291,11 +290,11 @@ async fn line_body(
 
 /// Submit one chunk of `lines`, up to the chunk byte budget.
 async fn chunk(
-    run: &mut BatchRun,
+    run: &mut BatchRun<'_>,
     bodies: &mut Option<Bodies>,
     lines: Vec<DispatchLine>,
 ) -> Result<Next, StepError> {
-    let context = Arc::clone(&run.context);
+    let context = run.context;
     let settings = &context.settings;
     let mut failures = Failures::default();
     let Some(mut last) = lines.last().map(|line| line.ordinal) else {
@@ -361,7 +360,7 @@ async fn chunk(
                 continue;
             }
             current => {
-                let next = DispatchToken::generate(context.random.as_ref())?;
+                let next = DispatchToken::generate(&context.random)?;
                 assignments.push(TokenAssignment {
                     ordinal: line.ordinal,
                     current: current.clone(),
@@ -445,8 +444,8 @@ struct QueueChunk {
 
 /// Submit `ready`, one call per queue, and record the outcomes. `last` is
 /// the last ordinal the chunk handled.
-async fn submit(run: &mut BatchRun, ready: Vec<Ready>, last: u64) -> Result<Next, StepError> {
-    let context = Arc::clone(&run.context);
+async fn submit(run: &mut BatchRun<'_>, ready: Vec<Ready>, last: u64) -> Result<Next, StepError> {
+    let context = run.context;
     let mut queues: BTreeMap<usize, QueueChunk> = BTreeMap::new();
     for line in ready {
         let queue = queues.entry(line.queue).or_default();
@@ -498,8 +497,7 @@ async fn submit(run: &mut BatchRun, ready: Vec<Ready>, last: u64) -> Result<Next
             } = line;
             match outcomes.next() {
                 Some(SubmitOutcome::Enqueued) => {
-                    context
-                        .metrics
+                    run.executions
                         .submitted(run.id(), request_id, model, submitted_at);
                     enqueued.push(Enqueued { ordinal, token });
                     continue;

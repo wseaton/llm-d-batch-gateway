@@ -12,7 +12,6 @@ use batch_gateway_core::{
             ApiFamily, MatchedRoute, Operation, RouteMatch, match_route, method_label,
             route_family, route_label,
         },
-        service::Api,
     },
     error::{ErrorResponse, ErrorType, HttpError},
     owner::StateOwner,
@@ -28,7 +27,7 @@ use crate::{
     config::{FilterSettings, RequestLimits},
     instrumentation::{RequestGuard, default_tenant_request},
     response::terminal,
-    services::{Services, SharedServices},
+    services::{FilterApi, Services, SharedServices},
     upload::BufferedForm,
 };
 
@@ -222,7 +221,7 @@ impl HttpFilter for BatchGatewayFilter {
 /// One matched request and what serving it needs.
 struct Request<'a> {
     /// The operations.
-    api: &'a Arc<Api>,
+    api: &'a Arc<FilterApi>,
     /// The resolved owner.
     owner: &'a StateOwner,
     /// The matched operation and path identifier.
@@ -294,7 +293,7 @@ impl<'a> Request<'a> {
 /// service. The upload runs in its own task, so it completes or aborts its
 /// session even if praxis drops the request.
 async fn create_file(
-    api: Arc<Api>,
+    api: Arc<FilterApi>,
     owner: StateOwner,
     content_type: Option<&str>,
     body: Bytes,

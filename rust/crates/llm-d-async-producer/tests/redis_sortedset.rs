@@ -12,7 +12,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use llm_d_async_producer::clock::{OpensslTokens, SystemClock, TokenSource};
@@ -31,11 +30,14 @@ use common::{
 
 const SEQ_CAP: i64 = 2_097_151;
 
-async fn producer(
+/// A producer drawing claim owners from [`SequentialTokens`].
+type TestProducer = RedisProducer<SystemClock, SequentialTokens>;
+
+async fn producer<T: TokenSource>(
     port: u16,
-    owners: Arc<dyn TokenSource>,
+    owners: T,
     configure: impl FnOnce(&mut RedisConfig),
-) -> RedisProducer {
+) -> RedisProducer<SystemClock, T> {
     let mut config = RedisConfig::new(
         format!("redis://127.0.0.1:{port}/0"),
         QueueName::new("results").unwrap(),
@@ -44,16 +46,16 @@ async fn producer(
     config.lease_ttl = Duration::from_secs(60);
     config.reclaim_interval = Duration::from_millis(5);
     configure(&mut config);
-    RedisProducer::open(config, Arc::new(SystemClock), owners)
+    RedisProducer::open(config, SystemClock, owners)
         .await
         .unwrap()
 }
 
-async fn default_producer(port: u16, prefix: u64) -> RedisProducer {
+async fn default_producer(port: u16, prefix: u64) -> TestProducer {
     producer(port, SequentialTokens::shared(prefix), |_| {}).await
 }
 
-async fn submit(producer: &RedisProducer, requests: &[Request]) {
+async fn submit(producer: &impl Producer, requests: &[Request]) {
     assert_enqueued(&producer.submit_many(requests).await.unwrap());
 }
 
@@ -98,14 +100,14 @@ fn limit(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-async fn receive_now(producer: &RedisProducer, n: usize) -> Vec<Delivery> {
+async fn receive_now(producer: &impl Producer, n: usize) -> Vec<Delivery> {
     let received = producer.receive(limit(n), Duration::from_secs(5)).await;
     assert!(received.error.is_none(), "{:?}", received.error);
     assert!(!received.deliveries.is_empty(), "a result was pending");
     received.deliveries
 }
 
-async fn assert_nothing_to_receive(producer: &RedisProducer) {
+async fn assert_nothing_to_receive(producer: &impl Producer) {
     let received = producer.receive(limit(1), Duration::from_millis(200)).await;
     assert!(received.error.is_none(), "{:?}", received.error);
     assert!(
@@ -779,7 +781,7 @@ async fn payload_keys_store_the_payload_apart() {
 #[tokio::test]
 async fn openssl_tokens_drive_a_full_round_trip() {
     let (_redis, port) = start_redis(&[]).await;
-    let producer = producer(port, Arc::new(OpensslTokens), |_| {}).await;
+    let producer = producer(port, OpensslTokens, |_| {}).await;
     let mut conn = common::redis_client(port).await;
     let mut sent = request("minted", None);
     sent.token = OpensslTokens.token().unwrap();
@@ -1312,7 +1314,7 @@ async fn open_checks_config_and_credentials() {
     let open = |url: String, configure: fn(&mut RedisConfig)| {
         let mut config = RedisConfig::new(url, QueueName::new("results").unwrap());
         configure(&mut config);
-        RedisProducer::open(config, Arc::new(SystemClock), owners.clone())
+        RedisProducer::open(config, SystemClock, owners.clone())
     };
 
     let unauthenticated = open(format!("redis://127.0.0.1:{port}/0"), |_| {}).await;

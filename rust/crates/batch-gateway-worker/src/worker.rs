@@ -10,8 +10,8 @@ use batch_gateway_core::{
         ownership::{BatchOwnership, WorkerId},
     },
     files::service::FileService,
-    ids::{RandomError, RandomSource},
-    sealing::Sealer,
+    ids::{OpensslRandom, RandomError},
+    sealing::sealer::EnvelopeSealer,
 };
 use object_store::ObjectStore;
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -20,29 +20,26 @@ use tracing::Instrument as _;
 use crate::{
     batch, collector,
     config::{ConfigError, Settings, WorkerConfig},
-    metrics::{Counter, WorkerMetrics},
+    metrics::{Counter, Executions, WorkerMetrics},
     routing::Router,
     spill::SpillStore,
     transport::{TransportError, Transports},
 };
 
-/// What a worker is built on.
-#[derive(Clone)]
+/// What a worker is built on. The worker owns every part.
 pub struct WorkerDeps {
     /// Batch ownership.
-    pub ownership: Arc<dyn BatchOwnership>,
+    pub ownership: Box<dyn BatchOwnership>,
     /// The request ledger.
-    pub ledger: Arc<dyn BatchLedger>,
+    pub ledger: Box<dyn BatchLedger>,
     /// Files, for input and output files.
-    pub files: Arc<dyn FileService>,
+    pub files: Box<dyn FileService>,
     /// Opens pass-through headers.
-    pub sealer: Arc<dyn Sealer>,
+    pub sealer: EnvelopeSealer,
     /// Headers forwarded on dispatch; every other opened header is dropped.
     pub pass_through_headers: HeaderAllowlist,
     /// Byte store of spilled response bodies.
     pub spill_store: Arc<dyn ObjectStore>,
-    /// Source of worker IDs, dispatch tokens and spill keys.
-    pub random: Arc<dyn RandomSource>,
     /// Where the worker records its metrics.
     pub metrics: WorkerMetrics,
 }
@@ -66,19 +63,19 @@ pub(crate) struct Context {
     /// This worker.
     pub(crate) worker: WorkerId,
     /// Batch ownership.
-    pub(crate) ownership: Arc<dyn BatchOwnership>,
+    pub(crate) ownership: Box<dyn BatchOwnership>,
     /// The request ledger.
-    pub(crate) ledger: Arc<dyn BatchLedger>,
+    pub(crate) ledger: Box<dyn BatchLedger>,
     /// Files.
-    pub(crate) files: Arc<dyn FileService>,
+    pub(crate) files: Box<dyn FileService>,
     /// Opens pass-through headers.
-    pub(crate) sealer: Arc<dyn Sealer>,
+    pub(crate) sealer: EnvelopeSealer,
     /// Headers forwarded on dispatch.
     pub(crate) pass_through_headers: HeaderAllowlist,
     /// Spilled bodies.
     pub(crate) spill: SpillStore,
-    /// Randomness.
-    pub(crate) random: Arc<dyn RandomSource>,
+    /// Source of worker IDs, dispatch tokens and spill keys.
+    pub(crate) random: OpensslRandom,
     /// Producers.
     pub(crate) transports: Transports,
     /// Model routing.
@@ -115,7 +112,8 @@ impl Worker {
         let router = Router::new(&config.routing);
         let spill = SpillStore::new(deps.spill_store, &config.results.spill_prefix)?;
         let transports = Transports::open(&config.transport, router.queues()).await?;
-        let worker = WorkerId::generate(deps.random.as_ref())?;
+        let random = OpensslRandom;
+        let worker = WorkerId::generate(&random)?;
         tracing::info!(worker_id = %worker, queues = router.queues().len(), "batch worker started");
         deps.metrics
             .set_capacity(settings.max_concurrent_batches.get());
@@ -128,7 +126,7 @@ impl Worker {
                 sealer: deps.sealer,
                 pass_through_headers: deps.pass_through_headers,
                 spill,
-                random: deps.random,
+                random,
                 transports,
                 router,
                 settings,
@@ -150,10 +148,13 @@ impl Worker {
         let span = tracing::info_span!("batch_worker", worker_id = %context.worker);
         async move {
             let (stop, stopped) = watch::channel(false);
+            let (executions, timer) = context.metrics.execution_timer();
+            let mut timers = JoinSet::new();
+            timers.spawn(timer);
             let mut collectors = JoinSet::new();
             for index in 0..context.settings.collectors {
                 collectors.spawn(
-                    collector::run(Arc::clone(&context), stopped.clone())
+                    collector::run(Arc::clone(&context), executions.clone(), stopped.clone())
                         .instrument(tracing::info_span!("collector", index)),
                 );
             }
@@ -173,7 +174,7 @@ impl Worker {
                     }
                     () = tokio::time::sleep_until(next_claim), if room > 0 => {
                         next_claim = Instant::now() + context.settings.claim_interval;
-                        claim(&context, room, &mut batches, &stopped).await;
+                        claim(&context, room, &mut batches, &executions, &stopped).await;
                         context.metrics.set_active(batches.len());
                     }
                 }
@@ -190,6 +191,12 @@ impl Worker {
                     tracing::error!(error = %error, "collector task failed");
                 }
             }
+            drop(executions);
+            while let Some(joined) = timers.join_next().await {
+                if let Err(error) = joined {
+                    tracing::error!(error = %error, "execution timer task failed");
+                }
+            }
             context.transports.close().await;
             tracing::info!("batch worker stopped");
         }
@@ -203,6 +210,7 @@ async fn claim(
     context: &Arc<Context>,
     room: usize,
     batches: &mut JoinSet<()>,
+    executions: &Executions,
     stopped: &watch::Receiver<bool>,
 ) {
     let limit = u32::try_from(room).unwrap_or(u32::MAX);
@@ -229,6 +237,14 @@ async fn claim(
             worker_id = %context.worker,
             epoch = owned.lease.epoch,
         );
-        batches.spawn(batch::run(Arc::clone(context), owned, stopped.clone()).instrument(span));
+        batches.spawn(
+            batch::run(
+                Arc::clone(context),
+                owned,
+                executions.clone(),
+                stopped.clone(),
+            )
+            .instrument(span),
+        );
     }
 }

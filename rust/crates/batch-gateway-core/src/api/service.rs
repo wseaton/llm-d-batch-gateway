@@ -1,7 +1,7 @@
 //! The nine operations over the Files and Batch services, each returning a
 //! complete [`ApiResponse`].
 
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{fmt::Write as _, time::Duration};
 
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -64,12 +64,14 @@ pub enum ApiSettingsError {
     ZeroUploadTimeout,
 }
 
-/// The HTTP semantics of the Files and Batch operations over their services.
-pub struct Api {
+/// The HTTP semantics of the Files and Batch operations over the Files
+/// service `F` and the Batch service `B`.
+#[derive(Debug)]
+pub struct Api<F, B> {
     /// Files service.
-    files: Arc<dyn FileService>,
+    files: F,
     /// Batch service.
-    batches: Arc<dyn BatchService>,
+    batches: B,
     /// Headers captured at batch creation.
     pass_through_headers: HeaderAllowlist,
     /// Expiration of uploads without `expires_after`.
@@ -78,18 +80,14 @@ pub struct Api {
     upload_timeout: Duration,
 }
 
-impl Api {
+impl<F: FileService, B: BatchService> Api<F, B> {
     /// Serve the operations over `files` and `batches`.
     ///
     /// # Errors
     ///
     /// Returns [`ApiSettingsError`] for an invalid header name or a zero
     /// upload timeout.
-    pub fn new(
-        files: Arc<dyn FileService>,
-        batches: Arc<dyn BatchService>,
-        settings: ApiSettings,
-    ) -> Result<Self, ApiSettingsError> {
+    pub fn new(files: F, batches: B, settings: ApiSettings) -> Result<Self, ApiSettingsError> {
         if settings.upload_timeout.is_zero() {
             return Err(ApiSettingsError::ZeroUploadTimeout);
         }
@@ -133,7 +131,7 @@ impl Api {
             return ApiResponse::internal_error();
         };
         let mut upload = Upload {
-            files: self.files.as_ref(),
+            files: &self.files,
             owner,
             size_hint,
             deadline,
@@ -298,7 +296,7 @@ struct Upload<'a> {
     /// Fields seen so far.
     form: UploadForm,
     /// The session, from the start of the file part until it closes.
-    session: Option<Box<dyn FileUploadSession>>,
+    session: Option<Box<dyn FileUploadSession + 'a>>,
 }
 
 impl Upload<'_> {

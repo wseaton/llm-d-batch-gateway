@@ -2,7 +2,7 @@
 //! behind: ledger lines and spilled bodies of terminal batches, and output
 //! files that no batch references.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use batch_gateway_core::{
     batches::{
@@ -55,14 +55,13 @@ pub struct OrphanSweep {
 }
 
 /// The worker's gc entry points, run by the gc role.
-#[derive(Clone)]
 pub struct WorkerGc {
     /// Batch ownership and finalization attempts.
-    ownership: Arc<dyn BatchOwnership>,
+    ownership: Box<dyn BatchOwnership>,
     /// The request ledger.
-    ledger: Arc<dyn BatchLedger>,
+    ledger: Box<dyn BatchLedger>,
     /// Files.
-    files: Arc<dyn FileService>,
+    files: Box<dyn FileService>,
     /// Spilled bodies.
     spill: SpillStore,
     /// Age of a finalization attempt before its files are examined; longer
@@ -83,9 +82,9 @@ impl WorkerGc {
     /// service's system write timeout.
     #[must_use]
     pub fn new(
-        ownership: Arc<dyn BatchOwnership>,
-        ledger: Arc<dyn BatchLedger>,
-        files: Arc<dyn FileService>,
+        ownership: Box<dyn BatchOwnership>,
+        ledger: Box<dyn BatchLedger>,
+        files: Box<dyn FileService>,
         spill: SpillStore,
         grace: Duration,
     ) -> Self {

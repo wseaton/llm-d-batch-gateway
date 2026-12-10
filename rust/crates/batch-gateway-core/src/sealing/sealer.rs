@@ -14,7 +14,7 @@ use crate::sealing::{
 const SYMMETRIC_INFO: &[u8] = b"batch-gateway sealing v1 symmetric";
 
 /// What new envelopes are sealed with.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum SealTarget {
     Plaintext,
     Symmetric {
@@ -23,16 +23,17 @@ enum SealTarget {
     },
     Kem {
         key_id: KeyId,
-        recipient: KemRecipient,
+        recipient: Arc<KemRecipient>,
     },
 }
 
-/// A [`Sealer`] that writes one configured scheme and opens every configured key.
-#[derive(Debug)]
-pub(crate) struct EnvelopeSealer {
+/// A [`Sealer`] that writes one configured scheme and opens every configured key. Clones share
+/// the loaded key material.
+#[derive(Clone, Debug)]
+pub struct EnvelopeSealer {
     target: SealTarget,
     symmetric: BTreeMap<KeyId, Arc<SymmetricKey>>,
-    kem: BTreeMap<KeyId, KemOpener>,
+    kem: BTreeMap<KeyId, Arc<KemOpener>>,
     accept_plaintext: bool,
 }
 
@@ -161,7 +162,7 @@ pub(crate) fn build(
         }
         let loaded = kem::load(key, env)?;
         if let Some(opener) = loaded.opener {
-            kem_openers.insert(key.id.clone(), opener);
+            kem_openers.insert(key.id.clone(), Arc::new(opener));
         }
         kem_recipients.insert(key.id.clone(), loaded.recipient);
     }
@@ -206,7 +207,10 @@ pub(crate) fn build(
                         key_id: key_id.clone(),
                     }
                 })?;
-                SealTarget::Kem { key_id, recipient }
+                SealTarget::Kem {
+                    key_id,
+                    recipient: Arc::new(recipient),
+                }
             }
         }
     } else {

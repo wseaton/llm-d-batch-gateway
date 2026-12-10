@@ -443,7 +443,7 @@ async fn redis_sortedset_round_trip_through_the_go_worker() {
         config.request_queue = QueueName::new(REQUEST_QUEUE).unwrap();
         config.reclaim_interval = Duration::from_millis(50);
         config.payload_keys = payload_keys;
-        RedisProducer::open(config, Arc::new(SystemClock), Arc::new(OpensslTokens))
+        RedisProducer::open(config, SystemClock, OpensslTokens)
     };
     let inline = open(false).await.unwrap();
     let apart = open(true).await.unwrap();
@@ -478,13 +478,7 @@ async fn sql_round_trip_through_the_go_worker() {
     config.poll_interval = Duration::from_millis(50);
     let mut attempts = 0;
     let producer = loop {
-        match SqlProducer::open(
-            config.clone(),
-            Arc::new(SystemClock),
-            Arc::new(OpensslTokens),
-        )
-        .await
-        {
+        match SqlProducer::open(config.clone(), SystemClock, OpensslTokens).await {
             Err(OpenError::SchemaMissing | OpenError::SchemaBehind { .. }) if attempts < 100 => {
                 attempts += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -492,7 +486,7 @@ async fn sql_round_trip_through_the_go_worker() {
             other => break other.unwrap(),
         }
     };
-    let second = SqlProducer::open(config, Arc::new(SystemClock), Arc::new(OpensslTokens))
+    let second = SqlProducer::open(config, SystemClock, OpensslTokens)
         .await
         .unwrap();
     exercise(&[&producer, &second], &recorder).await;

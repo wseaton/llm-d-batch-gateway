@@ -24,14 +24,29 @@ use tokio::sync::watch;
 
 use crate::{
     batch::{StepError, chain},
-    metrics::{Counter, TokenUsage},
+    metrics::{Counter, Executions, TokenUsage},
     results::{INVALID_RESPONSE, outcome},
     worker::Context,
 };
 
-/// Receive and record results until `stopped` turns true.
-pub(crate) async fn run(context: Arc<Context>, mut stopped: watch::Receiver<bool>) {
-    let producer = Arc::clone(context.transports.results());
+/// When the results of one receive arrived, and where the execution times
+/// of the requests they answer are reported.
+#[derive(Clone, Copy)]
+struct Arrival<'a> {
+    /// Arrival instant.
+    at: Instant,
+    /// Times the execution of answered requests.
+    executions: &'a Executions,
+}
+
+/// Receive and record results until `stopped` turns true, reporting the
+/// requests they answer to `executions`.
+pub(crate) async fn run(
+    context: Arc<Context>,
+    executions: Executions,
+    mut stopped: watch::Receiver<bool>,
+) {
+    let producer = context.transports.results();
     loop {
         let received = tokio::select! {
             biased;
@@ -48,14 +63,17 @@ pub(crate) async fn run(context: Arc<Context>, mut stopped: watch::Receiver<bool
             continue;
         }
         let deliveries = received.deliveries;
-        let received_at = Instant::now();
+        let arrival = Arrival {
+            at: Instant::now(),
+            executions: &executions,
+        };
         context.metrics.add(
             Counter::ResultsReceived,
             u64::try_from(deliveries.len()).unwrap_or(u64::MAX),
         );
         let recorded = tokio::select! {
-            recorded = record(&context, &deliveries, received_at) => recorded,
-            never = renew_leases(&context, producer.as_ref(), &deliveries) => match never {},
+            recorded = record(&context, &deliveries, arrival) => recorded,
+            never = renew_leases(&context, producer, &deliveries) => match never {},
         };
         match recorded {
             Ok(acks) => {
@@ -64,7 +82,7 @@ pub(crate) async fn run(context: Arc<Context>, mut stopped: watch::Receiver<bool
                     .zip(acks)
                     .filter_map(|(delivery, ack)| ack.then_some(delivery))
                     .collect();
-                acknowledge(producer.as_ref(), &acked).await;
+                acknowledge(producer, &acked).await;
             }
             Err(error) => {
                 tracing::warn!(error = %chain(&error), deliveries = deliveries.len(), "recording results failed, leaving them for redelivery");
@@ -146,7 +164,7 @@ fn deterministic(error: &LedgerError) -> bool {
 async fn record(
     context: &Context,
     deliveries: &[Delivery],
-    received_at: Instant,
+    arrival: Arrival<'_>,
 ) -> Result<Vec<bool>, StepError> {
     let mut acks = vec![true; deliveries.len()];
     let mut parsed = Vec::with_capacity(deliveries.len());
@@ -211,7 +229,7 @@ async fn record(
     let results: Vec<LineResult> = parsed.iter().map(|parsed| parsed.result.clone()).collect();
     match context.ledger.checkpoint(&results).await {
         Ok(recorded) => {
-            settle(context, &parsed, &recorded, received_at).await;
+            settle(context, &parsed, &recorded, arrival).await;
             Ok(acks)
         }
         Err(error) if deterministic(&error) => {
@@ -220,9 +238,9 @@ async fn record(
             for one in parsed {
                 let index = one.delivery;
                 let acked = if alone {
-                    record_substitute(context, one, &error, received_at).await
+                    record_substitute(context, one, &error, arrival).await
                 } else {
-                    record_one(context, one, received_at).await
+                    record_one(context, one, arrival).await
                 };
                 if !acked && let Some(ack) = acks.get_mut(index) {
                     *ack = false;
@@ -238,13 +256,13 @@ async fn record(
 }
 
 /// Count the outcome of a checkpoint, record the per-model metrics of the
-/// results it recorded, which arrived at `received_at`, and delete the
+/// results it recorded, which arrived at `arrival`, and delete the
 /// spilled bodies of results it did not record.
 async fn settle(
     context: &Context,
     parsed: &[Parsed],
     recorded: &[Option<RecordedLine>],
-    received_at: Instant,
+    arrival: Arrival<'_>,
 ) {
     let metrics = &context.metrics;
     let mut kept = 0_u64;
@@ -253,7 +271,9 @@ async fn settle(
         if let Some(line) = recorded {
             kept = kept.saturating_add(1);
             let model = line.model.as_deref();
-            metrics.answered(&line.batch, &parsed.result.request_id, received_at);
+            arrival
+                .executions
+                .answered(&line.batch, &parsed.result.request_id, arrival.at);
             if !parsed.result.outcome.is_completed() {
                 metrics.request_errors(model, 1);
             } else if let Some(usage) = parsed.usage {
@@ -275,18 +295,18 @@ async fn settle(
 }
 
 /// Record one result on its own. Returns whether to acknowledge it.
-async fn record_one(context: &Context, one: Parsed, received_at: Instant) -> bool {
+async fn record_one(context: &Context, one: Parsed, arrival: Arrival<'_>) -> bool {
     match context
         .ledger
         .checkpoint(std::slice::from_ref(&one.result))
         .await
     {
         Ok(recorded) => {
-            settle(context, std::slice::from_ref(&one), &recorded, received_at).await;
+            settle(context, std::slice::from_ref(&one), &recorded, arrival).await;
             true
         }
         Err(error) if deterministic(&error) => {
-            record_substitute(context, one, &error, received_at).await
+            record_substitute(context, one, &error, arrival).await
         }
         Err(error) => {
             tracing::warn!(request_id = %one.result.request_id, error = %chain(&error), "recording a result failed, leaving it for redelivery");
@@ -302,7 +322,7 @@ async fn record_substitute(
     context: &Context,
     one: Parsed,
     refusal: &LedgerError,
-    received_at: Instant,
+    arrival: Arrival<'_>,
 ) -> bool {
     tracing::warn!(request_id = %one.result.request_id, error = %chain(refusal), "result refused by the ledger, recording it as invalid_response");
     discard_spills(context, one.spilled.as_deref().into_iter()).await;
@@ -326,7 +346,7 @@ async fn record_substitute(
                 context,
                 std::slice::from_ref(&substitute),
                 &recorded,
-                received_at,
+                arrival,
             )
             .await;
             true
@@ -385,7 +405,7 @@ async fn spill(context: &Context, parsed: &mut [Parsed]) -> Result<(), StepError
                 &batch,
                 &entry.result.request_id,
                 bytes.clone(),
-                context.random.as_ref(),
+                &context.random,
             )
             .await
         {

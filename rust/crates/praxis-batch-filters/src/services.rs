@@ -9,12 +9,11 @@ use std::{
 
 use batch_gateway_config::{
     sections::ServiceSettings,
-    services::{ServiceSet, ServiceSetError},
+    services::{PostgresApi, ServiceSet, ServiceSetError},
 };
 use batch_gateway_core::{
-    api::service::Api,
     files::store::observed::{ObservedFileStore, StoreComponent},
-    sealing::Sealer,
+    sealing::sealer::EnvelopeSealer,
 };
 use tokio::sync::OnceCell;
 
@@ -35,21 +34,25 @@ pub(crate) enum StartError {
     Services(ServiceSetError),
 }
 
+/// The operations behind the filters, over a byte store counting its
+/// operations through the `metrics` facade.
+pub(crate) type FilterApi = PostgresApi<ObservedFileStore<FacadeStoreObserver>>;
+
 /// One set of services, started on first use.
 pub(crate) struct Services {
     /// What the services are built from.
     settings: ServiceSettings,
     /// The pass-through header sealer.
-    sealer: Arc<dyn Sealer>,
+    sealer: EnvelopeSealer,
     /// The operations, once started.
-    api: OnceCell<Arc<Api>>,
+    api: OnceCell<Arc<FilterApi>>,
     /// When the last start failed.
     failed_at: Mutex<Option<Instant>>,
 }
 
 impl Services {
     /// Services built from `settings` once first used.
-    fn new(settings: ServiceSettings, sealer: Arc<dyn Sealer>) -> Self {
+    fn new(settings: ServiceSettings, sealer: EnvelopeSealer) -> Self {
         Self {
             settings,
             sealer,
@@ -65,7 +68,7 @@ impl Services {
     ///
     /// Returns [`StartError`] when the services are not running and could
     /// not be started.
-    pub(crate) async fn api(&self) -> Result<&Arc<Api>, StartError> {
+    pub(crate) async fn api(&self) -> Result<&Arc<FilterApi>, StartError> {
         self.api
             .get_or_try_init(|| async {
                 if self.cooling_down() {
@@ -95,19 +98,19 @@ impl Services {
     /// operations over a byte store counting its operations and register
     /// the metric families with the praxis recorder, which is installed by
     /// the time a request arrives.
-    async fn start(&self) -> Result<Arc<Api>, StartError> {
+    async fn start(&self) -> Result<Arc<FilterApi>, StartError> {
         let services = ServiceSet::start(&self.settings)
             .await
             .map_err(StartError::Services)?;
         let files = services
-            .files_over(Arc::new(ObservedFileStore::new(
-                Arc::clone(&services.store) as _,
-                Arc::new(FacadeStoreObserver),
+            .files_over(ObservedFileStore::new(
+                services.store.clone(),
+                FacadeStoreObserver,
                 StoreComponent::Apiserver,
-            )))
+            ))
             .map_err(StartError::Services)?;
         let api = services
-            .api_over(Arc::clone(&self.sealer), files)
+            .api_over(self.sealer.clone(), files)
             .map_err(StartError::Services)?;
         tracing::info!(
             files = %self.settings.files_table,
@@ -130,7 +133,7 @@ pub(crate) struct SharedServices {
 impl SharedServices {
     /// The services for `settings`: the live ones built from equal settings,
     /// or new ones using `sealer`.
-    pub(crate) fn get(&self, settings: ServiceSettings, sealer: Arc<dyn Sealer>) -> Arc<Services> {
+    pub(crate) fn get(&self, settings: ServiceSettings, sealer: EnvelopeSealer) -> Arc<Services> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|services| services.strong_count() > 0);
         if let Some(services) = entries

@@ -160,7 +160,7 @@ pub(crate) fn default_tenant_request() {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::collections::BTreeMap;
 
     use batch_gateway_core::{
         api::{
@@ -620,11 +620,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let local =
             ObjectStoreFileStore::local(&dir, std::time::Duration::from_secs(3600)).unwrap();
-        let observed = ObservedFileStore::new(
-            Arc::new(local),
-            Arc::new(FacadeStoreObserver),
-            StoreComponent::Apiserver,
-        );
+        let observed =
+            ObservedFileStore::new(local, FacadeStoreObserver, StoreComponent::Apiserver);
         let recorder = DebuggingRecorder::new();
         let mut recorded = Recorded::new(&recorder);
         let runtime = tokio::runtime::Builder::new_current_thread()

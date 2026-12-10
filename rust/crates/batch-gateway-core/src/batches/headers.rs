@@ -295,8 +295,6 @@ impl OpenHeadersError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use crate::{
         batches::{
             headers::{
@@ -305,7 +303,7 @@ mod tests {
             },
             model::BatchId,
         },
-        sealing::{SealError, Sealer, SealingSettings},
+        sealing::{SealError, Sealer, SealingSettings, sealer::EnvelopeSealer},
         test_logs::Logs,
     };
 
@@ -313,7 +311,7 @@ mod tests {
         format!("batch_{n:032x}").parse().unwrap()
     }
 
-    fn symmetric_sealer() -> Arc<dyn Sealer> {
+    fn symmetric_sealer() -> EnvelopeSealer {
         let mut name = [0u8; 8];
         openssl::rand::rand_bytes(&mut name).unwrap();
         let path = std::env::temp_dir().join(format!(
@@ -348,16 +346,16 @@ mod tests {
         .build()
         .unwrap();
         for sealer in [symmetric_sealer(), disabled] {
-            let sealed = sample().seal(sealer.as_ref(), "t1", &batch(1)).unwrap();
+            let sealed = sample().seal(&sealer, "t1", &batch(1)).unwrap();
             assert_eq!(
-                PassThroughHeaders::open(sealer.as_ref(), "t1", &batch(1), &sealed).unwrap(),
+                PassThroughHeaders::open(&sealer, "t1", &batch(1), &sealed).unwrap(),
                 sample()
             );
             let direct = sealer.open(&sealing_aad("t1", &batch(1)), &sealed).unwrap();
             assert_eq!(PassThroughHeaders::decode(&direct).unwrap(), sample());
         }
         let sealer = symmetric_sealer();
-        let sealed = sample().seal(sealer.as_ref(), "t1", &batch(1)).unwrap();
+        let sealed = sample().seal(&sealer, "t1", &batch(1)).unwrap();
         assert!(
             !sealed
                 .as_bytes()
@@ -365,8 +363,7 @@ mod tests {
                 .any(|window| window == b"SECRET")
         );
         for (tenant, id) in [("t2", batch(1)), ("t1", batch(2))] {
-            let error =
-                PassThroughHeaders::open(sealer.as_ref(), tenant, &id, &sealed).unwrap_err();
+            let error = PassThroughHeaders::open(&sealer, tenant, &id, &sealed).unwrap_err();
             assert!(
                 matches!(
                     error,
@@ -394,8 +391,7 @@ mod tests {
             let sealed = sealer
                 .seal(&sealing_aad("t1", &batch(1)), contents)
                 .unwrap();
-            let error =
-                PassThroughHeaders::open(sealer.as_ref(), "t1", &batch(1), &sealed).unwrap_err();
+            let error = PassThroughHeaders::open(&sealer, "t1", &batch(1), &sealed).unwrap_err();
             assert!(
                 matches!(&error, OpenHeadersError::Decoding(invalid) if *invalid == expected),
                 "{error:?}"

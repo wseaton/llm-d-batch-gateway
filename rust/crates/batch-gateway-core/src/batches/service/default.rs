@@ -1,7 +1,5 @@
 //! Default implementation of the Batch service.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 
 use crate::{
@@ -20,9 +18,9 @@ use crate::{
         model::{FileExpiration, FileId, MAX_EXPIRATION_SECONDS, MIN_EXPIRATION_SECONDS},
         service::{FileService, FileServiceError},
     },
-    ids::RandomSource,
+    ids::{OpensslRandom, RandomSource},
     owner::StateOwner,
-    sealing::Sealer,
+    sealing::sealer::EnvelopeSealer,
 };
 
 /// Request limits of [`DefaultBatchService`].
@@ -101,30 +99,32 @@ fn output_expiration(requested: BatchFileExpirationAfter) -> Result<FileExpirati
         })
 }
 
-/// Default implementation of [`BatchService`] over a [`BatchCatalog`] and the
-/// [`FileService`] that holds input files.
-pub struct DefaultBatchService {
+/// Default implementation of [`BatchService`] over a [`BatchCatalog`] `C`
+/// and the [`FileService`] `F` that holds input files, drawing identifiers
+/// from `R`.
+#[derive(Clone, Debug)]
+pub struct DefaultBatchService<C, F, R = OpensslRandom> {
     /// Batch records.
-    catalog: Arc<dyn BatchCatalog>,
+    catalog: C,
     /// Input file lookups.
-    files: Arc<dyn FileService>,
+    files: F,
     /// Source of batch identifiers.
-    random: Arc<dyn RandomSource>,
+    random: R,
     /// Seals pass-through headers before they are stored.
-    sealer: Arc<dyn Sealer>,
+    sealer: EnvelopeSealer,
     /// Request limits.
     config: BatchServiceConfig,
 }
 
-impl DefaultBatchService {
+impl<C: BatchCatalog, F: FileService, R: RandomSource> DefaultBatchService<C, F, R> {
     /// Create a service over a catalog, the Files service, a random source
     /// and the sealer of pass-through headers.
     #[must_use]
-    pub fn new(
-        catalog: Arc<dyn BatchCatalog>,
-        files: Arc<dyn FileService>,
-        random: Arc<dyn RandomSource>,
-        sealer: Arc<dyn Sealer>,
+    pub const fn new(
+        catalog: C,
+        files: F,
+        random: R,
+        sealer: EnvelopeSealer,
         config: BatchServiceConfig,
     ) -> Self {
         Self {
@@ -163,7 +163,9 @@ impl DefaultBatchService {
 }
 
 #[async_trait]
-impl BatchService for DefaultBatchService {
+impl<C: BatchCatalog, F: FileService, R: RandomSource> BatchService
+    for DefaultBatchService<C, F, R>
+{
     async fn create(
         &self,
         owner: &StateOwner,
@@ -175,10 +177,9 @@ impl BatchService for DefaultBatchService {
             .validate(request)
             .map_err(BatchServiceError::InvalidField)?;
         let input_file_id = self.input_file(owner, request.input_file_id).await?;
-        let id =
-            BatchId::generate(self.random.as_ref()).map_err(BatchServiceError::IdGeneration)?;
+        let id = BatchId::generate(&self.random).map_err(BatchServiceError::IdGeneration)?;
         let sealed_headers = pass_through_headers
-            .seal(self.sealer.as_ref(), owner.tenant_id(), &id)
+            .seal(&self.sealer, owner.tenant_id(), &id)
             .map_err(|error| match error {
                 SealHeadersError::Encoding(error) => BatchServiceError::HeaderEncoding(error),
                 SealHeadersError::Sealing(error) => BatchServiceError::Sealing(error),

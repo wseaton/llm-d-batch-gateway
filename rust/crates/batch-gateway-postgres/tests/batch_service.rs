@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use batch_gateway_core::{
     batches::{
@@ -37,7 +37,7 @@ use batch_gateway_core::{
     },
     ids::OpensslRandom,
     owner::StateOwner,
-    sealing::{SealedBytes, Sealer, SealingSettings},
+    sealing::{SealedBytes, Sealer, SealingSettings, sealer::EnvelopeSealer},
 };
 use batch_gateway_postgres::{
     batches::{PostgresBatchCatalog, schema::batches_table},
@@ -50,17 +50,20 @@ use sqlx::AssertSqlSafe;
 /// The services, their catalogs, the sealer and the byte-store directory.
 struct Harness {
     pg: Postgres,
-    file_catalog: Arc<PostgresFileCatalog>,
-    batch_catalog: Arc<PostgresBatchCatalog>,
-    files: Arc<DefaultFileService>,
-    sealer: Arc<dyn Sealer>,
-    service: DefaultBatchService,
+    file_catalog: PostgresFileCatalog,
+    batch_catalog: PostgresBatchCatalog,
+    files: Files,
+    sealer: EnvelopeSealer,
+    service: DefaultBatchService<PostgresBatchCatalog, Files>,
     _dir: TempDir,
     _keys: TempDir,
 }
 
+/// The Files service over the Postgres catalog and a local directory.
+type Files = DefaultFileService<PostgresFileCatalog, ObjectStoreFileStore>;
+
 /// A symmetric sealer with a fresh key file in `keys`.
-fn sealer(keys: &TempDir) -> Arc<dyn Sealer> {
+fn sealer(keys: &TempDir) -> EnvelopeSealer {
     let key = keys.path().join("sealing.key");
     std::fs::write(&key, format!("{}\n", "a0b1".repeat(16))).unwrap();
     {
@@ -85,32 +88,27 @@ impl Harness {
 
     async fn with_config(config: BatchServiceConfig) -> Self {
         let pg = Postgres::start().await;
-        let file_catalog = Arc::new(pg.catalog(1 << 20).await);
+        let file_catalog = pg.catalog(1 << 20).await;
         let dir = TempDir::new();
-        let store =
-            Arc::new(ObjectStoreFileStore::local(dir.path(), Duration::from_secs(3_600)).unwrap());
-        let files = Arc::new(
-            DefaultFileService::new(
-                Arc::clone(&file_catalog) as _,
-                store,
-                Arc::new(OpensslRandom),
-                FileServiceConfig::default(),
-            )
-            .unwrap(),
-        );
+        let store = ObjectStoreFileStore::local(dir.path(), Duration::from_secs(3_600)).unwrap();
+        let files = DefaultFileService::new(
+            file_catalog.clone(),
+            store,
+            OpensslRandom,
+            FileServiceConfig::default(),
+        )
+        .unwrap();
         let table = batches_table(&pg.table_name("batches")).unwrap();
-        let batch_catalog = Arc::new(
-            PostgresBatchCatalog::new(pg.db.clone(), table)
-                .await
-                .unwrap(),
-        );
+        let batch_catalog = PostgresBatchCatalog::new(pg.db.clone(), table)
+            .await
+            .unwrap();
         let keys = TempDir::new();
         let sealer = sealer(&keys);
         let service = DefaultBatchService::new(
-            Arc::clone(&batch_catalog) as _,
-            Arc::clone(&files) as _,
-            Arc::new(OpensslRandom),
-            Arc::clone(&sealer),
+            batch_catalog.clone(),
+            files.clone(),
+            OpensslRandom,
+            sealer.clone(),
             config,
         );
         Self {

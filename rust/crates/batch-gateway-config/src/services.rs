@@ -1,8 +1,6 @@
 //! [`ServiceSet`]: the Postgres pool, byte store, catalogs and services
 //! both adapters serve, built from validated [`ServiceSettings`].
 
-use std::sync::Arc;
-
 use batch_gateway_core::{
     api::service::{Api, ApiSettings, ApiSettingsError},
     batches::service::default::{BatchServiceConfig, DefaultBatchService},
@@ -14,8 +12,8 @@ use batch_gateway_core::{
             object_store_adapter::{LocalStoreError, ObjectStoreFileStore},
         },
     },
-    ids::{OpensslRandom, RandomSource},
-    sealing::Sealer,
+    ids::OpensslRandom,
+    sealing::sealer::EnvelopeSealer,
 };
 use batch_gateway_postgres::{
     batches::PostgresBatchCatalog,
@@ -52,21 +50,29 @@ pub enum ServiceSetError {
     Api(#[source] ApiSettingsError),
 }
 
+/// The Files service over the Postgres file catalog, keeping contents in
+/// the byte store `S`.
+pub type PostgresFiles<S> = DefaultFileService<PostgresFileCatalog, S>;
+
+/// The Batch service over the Postgres batch catalog and [`PostgresFiles`].
+pub type PostgresBatches<S> = DefaultBatchService<PostgresBatchCatalog, PostgresFiles<S>>;
+
+/// The operations over [`PostgresFiles`] and [`PostgresBatches`].
+pub type PostgresApi<S> = Api<PostgresFiles<S>, PostgresBatches<S>>;
+
 /// A connected Postgres pool, the byte store, the initialized file and
 /// batch catalogs, and the Files service.
 pub struct ServiceSet {
     /// The metadata database.
     pub db: Database,
     /// The byte store of file contents.
-    pub store: Arc<ObjectStoreFileStore>,
-    /// Source of identifiers.
-    pub random: Arc<dyn RandomSource>,
+    pub store: ObjectStoreFileStore,
     /// The Files service.
-    pub files: Arc<DefaultFileService>,
+    pub files: PostgresFiles<ObjectStoreFileStore>,
     /// The batch catalog.
-    pub batch_catalog: Arc<PostgresBatchCatalog>,
+    pub batch_catalog: PostgresBatchCatalog,
     /// The file catalog behind [`Self::files`].
-    file_catalog: Arc<PostgresFileCatalog>,
+    file_catalog: PostgresFileCatalog,
     /// Limits of [`Self::files`].
     file_service: FileServiceConfig,
     /// Batch service limits.
@@ -83,13 +89,12 @@ impl ServiceSet {
     ///
     /// Returns [`ServiceSetError`] for the first step that fails.
     pub async fn start(settings: &ServiceSettings) -> Result<Self, ServiceSetError> {
-        let random: Arc<dyn RandomSource> = Arc::new(OpensslRandom);
         let db = settings
             .postgres
             .connect()
             .await
             .map_err(ServiceSetError::Postgres)?;
-        let store = Arc::new(open_store(settings)?);
+        let store = open_store(settings)?;
         let file_catalog = PostgresFileCatalog::new(
             db.clone(),
             settings.files_table.clone(),
@@ -101,22 +106,18 @@ impl ServiceSet {
         let batch_catalog = PostgresBatchCatalog::new(db.clone(), settings.batches_table.clone())
             .await
             .map_err(ServiceSetError::BatchCatalog)?;
-        let file_catalog = Arc::new(file_catalog);
-        let files = Arc::new(
-            DefaultFileService::new(
-                Arc::clone(&file_catalog) as _,
-                Arc::clone(&store) as _,
-                Arc::clone(&random),
-                settings.file_service,
-            )
-            .map_err(ServiceSetError::FileService)?,
-        );
+        let files = DefaultFileService::new(
+            file_catalog.clone(),
+            store.clone(),
+            OpensslRandom,
+            settings.file_service,
+        )
+        .map_err(ServiceSetError::FileService)?;
         Ok(Self {
             db,
             store,
-            random,
             files,
-            batch_catalog: Arc::new(batch_catalog),
+            batch_catalog,
             file_catalog,
             file_service: settings.file_service,
             batch_service: settings.batch_service.clone(),
@@ -130,8 +131,11 @@ impl ServiceSet {
     /// # Errors
     ///
     /// Returns [`ServiceSetError::Api`] when the API settings are invalid.
-    pub fn api(&self, sealer: Arc<dyn Sealer>) -> Result<Api, ServiceSetError> {
-        self.api_over(sealer, Arc::clone(&self.files))
+    pub fn api(
+        &self,
+        sealer: EnvelopeSealer,
+    ) -> Result<PostgresApi<ObjectStoreFileStore>, ServiceSetError> {
+        self.api_over(sealer, self.files.clone())
     }
 
     /// [`Self::api`] over `files` instead of [`Self::files`].
@@ -139,19 +143,19 @@ impl ServiceSet {
     /// # Errors
     ///
     /// Returns [`ServiceSetError::Api`] when the API settings are invalid.
-    pub fn api_over(
+    pub fn api_over<S: FileStore + Clone>(
         &self,
-        sealer: Arc<dyn Sealer>,
-        files: Arc<DefaultFileService>,
-    ) -> Result<Api, ServiceSetError> {
-        let batches = Arc::new(DefaultBatchService::new(
-            Arc::clone(&self.batch_catalog) as _,
-            Arc::clone(&files) as _,
-            Arc::clone(&self.random),
+        sealer: EnvelopeSealer,
+        files: PostgresFiles<S>,
+    ) -> Result<PostgresApi<S>, ServiceSetError> {
+        let batches = DefaultBatchService::new(
+            self.batch_catalog.clone(),
+            files.clone(),
+            OpensslRandom,
             sealer,
             self.batch_service.clone(),
-        ));
-        Api::new(files as _, batches, self.api.clone()).map_err(ServiceSetError::Api)
+        );
+        Api::new(files, batches, self.api.clone()).map_err(ServiceSetError::Api)
     }
 
     /// A Files service over the file catalog of [`Self::files`] that keeps
@@ -161,17 +165,13 @@ impl ServiceSet {
     ///
     /// Returns [`ServiceSetError::FileService`] when the file service
     /// settings are invalid.
-    pub fn files_over(
-        &self,
-        store: Arc<dyn FileStore>,
-    ) -> Result<Arc<DefaultFileService>, ServiceSetError> {
+    pub fn files_over<S: FileStore>(&self, store: S) -> Result<PostgresFiles<S>, ServiceSetError> {
         DefaultFileService::new(
-            Arc::clone(&self.file_catalog) as _,
+            self.file_catalog.clone(),
             store,
-            Arc::clone(&self.random),
+            OpensslRandom,
             self.file_service,
         )
-        .map(Arc::new)
         .map_err(ServiceSetError::FileService)
     }
 }

@@ -3,14 +3,15 @@
 //! `file_storage_operations_total`. Recording is left to the observer, so
 //! this module depends on no metrics library.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::files::{
     model::FileStream,
-    store::{FileStore, FileStoreError, FileStoreWriter, StoreIdentity},
+    store::{
+        FileStore, FileStoreError, FileStoreWriter, StoreIdentity,
+        object_store_adapter::ObjectStoreFileStore,
+    },
 };
 
 /// The `operation` label of a byte store operation.
@@ -108,23 +109,20 @@ pub trait StoreObserver: Send + Sync {
 /// Reports the operations `component` performs on the store it wraps. A
 /// write counts once, when it finishes or first fails; an abort is not
 /// counted.
-pub struct ObservedFileStore {
+#[derive(Clone, Debug)]
+pub struct ObservedFileStore<O> {
     /// The store doing the work.
-    inner: Arc<dyn FileStore>,
+    inner: ObjectStoreFileStore,
     /// Where operations are reported.
-    observer: Arc<dyn StoreObserver>,
+    observer: O,
     /// The role using this store.
     component: StoreComponent,
 }
 
-impl ObservedFileStore {
+impl<O> ObservedFileStore<O> {
     /// Report the operations `component` performs on `inner` to `observer`.
     #[must_use]
-    pub fn new(
-        inner: Arc<dyn FileStore>,
-        observer: Arc<dyn StoreObserver>,
-        component: StoreComponent,
-    ) -> Self {
+    pub const fn new(inner: ObjectStoreFileStore, observer: O, component: StoreComponent) -> Self {
         Self {
             inner,
             observer,
@@ -147,7 +145,7 @@ fn report(
 }
 
 #[async_trait]
-impl FileStore for ObservedFileStore {
+impl<O: StoreObserver + Clone + 'static> FileStore for ObservedFileStore<O> {
     fn identity(&self) -> &StoreIdentity {
         self.inner.identity()
     }
@@ -160,12 +158,12 @@ impl FileStore for ObservedFileStore {
         match self.inner.begin_write(key, reserved_bytes).await {
             Ok(inner) => Ok(Box::new(ObservedWriter {
                 inner,
-                observer: Arc::clone(&self.observer),
+                observer: self.observer.clone(),
                 component: self.component,
             })),
             Err(error) => {
                 report(
-                    self.observer.as_ref(),
+                    &self.observer,
                     StoreOperation::Store,
                     self.component,
                     Some(&error),
@@ -178,7 +176,7 @@ impl FileStore for ObservedFileStore {
     async fn read(&self, key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {
         let result = self.inner.read(key).await;
         report(
-            self.observer.as_ref(),
+            &self.observer,
             StoreOperation::Retrieve,
             self.component,
             result.as_ref().err(),
@@ -189,7 +187,7 @@ impl FileStore for ObservedFileStore {
     async fn delete(&self, key: &str) -> Result<(), FileStoreError> {
         let result = self.inner.delete(key).await;
         report(
-            self.observer.as_ref(),
+            &self.observer,
             StoreOperation::Delete,
             self.component,
             result.as_ref().err(),
@@ -199,22 +197,22 @@ impl FileStore for ObservedFileStore {
 }
 
 /// A writer that reports its commit as one store operation.
-struct ObservedWriter {
+struct ObservedWriter<O> {
     /// The writer doing the work.
     inner: Box<dyn FileStoreWriter>,
     /// Where the operation is reported.
-    observer: Arc<dyn StoreObserver>,
+    observer: O,
     /// The role writing.
     component: StoreComponent,
 }
 
 #[async_trait]
-impl FileStoreWriter for ObservedWriter {
+impl<O: StoreObserver> FileStoreWriter for ObservedWriter<O> {
     async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), FileStoreError> {
         let result = self.inner.write_chunk(chunk).await;
         if let Err(error) = &result {
             report(
-                self.observer.as_ref(),
+                &self.observer,
                 StoreOperation::Store,
                 self.component,
                 Some(error),
@@ -231,7 +229,7 @@ impl FileStoreWriter for ObservedWriter {
         } = *self;
         let result = inner.finish().await;
         report(
-            observer.as_ref(),
+            &observer,
             StoreOperation::Store,
             component,
             result.as_ref().err(),

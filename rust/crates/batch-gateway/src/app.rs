@@ -6,7 +6,7 @@ use axum::Router;
 use batch_gateway_config::services::{ServiceSet, ServiceSetError};
 use batch_gateway_core::{
     files::store::observed::{ObservedFileStore, StoreComponent},
-    sealing::{Sealer, SealingConfigError},
+    sealing::{SealingConfigError, sealer::EnvelopeSealer},
 };
 use batch_gateway_postgres::{
     batches::{
@@ -114,7 +114,7 @@ pub enum RunError {
 /// What [`preflight`] loads from files.
 pub struct Preflight {
     /// The header sealer; only the api and worker roles have one.
-    pub sealer: Option<Arc<dyn Sealer>>,
+    pub sealer: Option<EnvelopeSealer>,
     /// TLS of the API listener, when the api role runs with TLS.
     pub api_tls: Option<Tls>,
     /// TLS of the observability listener.
@@ -165,7 +165,7 @@ fn load_tls(name: &'static str, tls: &TlsConfig) -> Result<Tls, StartupError> {
         source,
     })?;
     Ok(Tls {
-        acceptor: Arc::new(acceptor),
+        acceptor,
         handshake_timeout: tls.handshake_timeout,
     })
 }
@@ -215,21 +215,21 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
     let object_store = services.store.object_store();
     let tables = &validated.shared.services;
     let worker_catalog = if validated.worker.is_some() || validated.worker_gc.is_some() {
-        Some(Arc::new(
+        Some(
             PostgresWorkerCatalog::new(services.db.clone(), tables.batches_table.clone())
                 .await
                 .map_err(StartupError::WorkerCatalog)?,
-        ))
+        )
     } else {
         None
     };
     let files_of = |component| {
         services
-            .files_over(Arc::new(ObservedFileStore::new(
-                Arc::clone(&services.store) as _,
-                Arc::new(metrics.clone()),
+            .files_over(ObservedFileStore::new(
+                services.store.clone(),
+                metrics.clone(),
                 component,
-            )))
+            ))
             .map_err(StartupError::Services)
     };
     let worker = match (&validated.worker, &worker_catalog, &sealer) {
@@ -239,13 +239,12 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
             let worker = Worker::start(
                 worker_config,
                 WorkerDeps {
-                    ownership: Arc::clone(catalog) as _,
-                    ledger: Arc::clone(catalog) as _,
-                    files: files_of(StoreComponent::Processor)? as _,
-                    sealer: Arc::clone(sealer),
+                    ownership: Box::new(catalog.clone()),
+                    ledger: Box::new(catalog.clone()),
+                    files: Box::new(files_of(StoreComponent::Processor)?),
+                    sealer: sealer.clone(),
                     pass_through_headers: validated.shared.pass_through_headers.clone(),
                     spill_store: Arc::clone(&object_store),
-                    random: Arc::clone(&services.random),
                     metrics: worker_metrics,
                 },
             )
@@ -295,13 +294,12 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         let listener = bind("api", config.api.listen, &config.api.connections, api_tls).await?;
         api_address = Some(local_address(&listener, config.api.listen)?);
         let router = http::router(ApiState {
-            api: Arc::new(api),
-            tenancy: Arc::new(validated.shared.tenancy.clone()),
+            api,
+            tenancy: validated.shared.tenancy.clone(),
             metrics: metrics.clone(),
             request_timeout: validated.shared.limits.request_timeout,
             max_json_body_bytes: validated.shared.limits.max_json_body_bytes,
             upload_body_limit: validated.shared.limits.upload_body_limit,
-            random: Arc::clone(&services.random),
             uploads: uploads.clone(),
         });
         let shutdown = shutdown.clone();
@@ -323,19 +321,21 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         if let (Some(settings), Some(catalog)) = (&validated.worker_gc, &worker_catalog) {
             let spill = SpillStore::new(object_store, &settings.spill_prefix)
                 .map_err(StartupError::SpillStore)?;
-            let worker_gc = WorkerGc::new(
-                Arc::clone(catalog) as _,
-                Arc::clone(catalog) as _,
-                files as _,
-                spill,
-                settings.orphaned_output_grace,
-            );
+            let worker_gc = || {
+                WorkerGc::new(
+                    Box::new(catalog.clone()),
+                    Box::new(catalog.clone()),
+                    Box::new(files.clone()),
+                    spill.clone(),
+                    settings.orphaned_output_grace,
+                )
+            };
             gc.register(Box::new(StrandedLedgerSweep {
-                gc: worker_gc.clone(),
+                gc: worker_gc(),
                 limit: settings.limit,
             }));
             gc.register(Box::new(OrphanedOutputSweep {
-                gc: worker_gc,
+                gc: worker_gc(),
                 limit: settings.limit,
             }));
         }

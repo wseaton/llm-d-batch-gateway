@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{RedisError, Script, ScriptInvocation, Value};
 
-use crate::clock::{Clock, TokenSource};
+use crate::clock::{Clock, OpensslTokens, SystemClock, TokenSource};
 use crate::producer::{
     Attempt, ConfigError, Delivery, Depth, Lease, LeaseKind, Producer, ProducerError, Received,
     SubmitOutcome, UnparsableReason, UnparsableResult, poll, validate_all,
@@ -128,7 +128,7 @@ struct Scripts {
 /// lease that has lapsed can neither be renewed nor acknowledged, even if no other receiver took
 /// the result yet. [`Producer::close`] is a no-op: connections close when the producer is
 /// dropped.
-pub struct RedisProducer {
+pub struct RedisProducer<C = SystemClock, T = OpensslTokens> {
     conn: ConnectionManager,
     request_queue: QueueName,
     result_keys: ResultKeys,
@@ -136,11 +136,11 @@ pub struct RedisProducer {
     reclaim_interval: Duration,
     payload_keys: bool,
     scripts: Scripts,
-    clock: Arc<dyn Clock>,
-    owners: Arc<dyn TokenSource>,
+    clock: C,
+    owners: T,
 }
 
-impl fmt::Debug for RedisProducer {
+impl<C, T> fmt::Debug for RedisProducer<C, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedisProducer")
             .field("request_queue", &self.request_queue)
@@ -150,7 +150,7 @@ impl fmt::Debug for RedisProducer {
     }
 }
 
-impl RedisProducer {
+impl<C: Clock, T: TokenSource> RedisProducer<C, T> {
     /// Connects to Redis and checks the connection with `PING`. `owners` draws the claim-owner
     /// token of every receive-script call.
     ///
@@ -158,11 +158,7 @@ impl RedisProducer {
     ///
     /// [`OpenError::Config`] for a zero duration, [`OpenError::Redis`] for an invalid URL or an
     /// unreachable server.
-    pub async fn open(
-        config: RedisConfig,
-        clock: Arc<dyn Clock>,
-        owners: Arc<dyn TokenSource>,
-    ) -> Result<Self, OpenError> {
+    pub async fn open(config: RedisConfig, clock: C, owners: T) -> Result<Self, OpenError> {
         for (name, value) in [
             ("lease_ttl", config.lease_ttl),
             ("reclaim_interval", config.reclaim_interval),
@@ -275,7 +271,7 @@ impl RedisProducer {
 }
 
 #[async_trait]
-impl Producer for RedisProducer {
+impl<C: Clock, T: TokenSource> Producer for RedisProducer<C, T> {
     async fn submit_many(&self, requests: &[Request]) -> Result<Vec<SubmitOutcome>, ProducerError> {
         let now = self.clock.now();
         validate_all(requests, now)?;

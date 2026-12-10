@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    future::Future,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,6 +16,7 @@ use prometheus::{
     CounterVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
     core::Collector,
 };
+use tokio::sync::mpsc;
 
 /// Buckets of the job processing and per-request execution durations:
 /// 0.1 s doubling 15 times.
@@ -318,8 +319,6 @@ pub struct WorkerMetrics {
     generation_tokens: CounterVec,
     /// The worker's own counters, in [`Counter`] declaration order.
     counters: Vec<IntCounter>,
-    /// Submission instants, for the execution duration.
-    dispatched: Arc<Mutex<Dispatched>>,
 }
 
 /// Histogram options with exponential buckets.
@@ -447,7 +446,6 @@ impl WorkerMetrics {
             prompt_tokens,
             generation_tokens,
             counters,
-            dispatched: Arc::default(),
         })
     }
 
@@ -524,6 +522,59 @@ impl WorkerMetrics {
             .inc_by(usage.generation);
     }
 
+    /// A handle that times the execution of submitted requests, and the
+    /// future that records the times until every clone of the handle is
+    /// dropped.
+    pub(crate) fn execution_timer(&self) -> (Executions, impl Future<Output = ()> + use<>) {
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let mut times = ExecutionTimes::new(self.execution.clone());
+        let timer = async move {
+            while let Some(event) = events.recv().await {
+                times.record(event);
+            }
+        };
+        (Executions(sender), timer)
+    }
+}
+
+/// A change to the submissions [`ExecutionTimes`] tracks.
+#[derive(Debug)]
+enum Execution {
+    /// A request was submitted.
+    Submitted {
+        /// Its batch.
+        batch: BatchId,
+        /// The request.
+        request: BatchRequestId,
+        /// The `model` label.
+        model: Option<String>,
+        /// Submission instant.
+        at: Instant,
+    },
+    /// A result of a request arrived.
+    Answered {
+        /// Its batch.
+        batch: BatchId,
+        /// The request.
+        request: BatchRequestId,
+        /// Arrival instant.
+        at: Instant,
+    },
+    /// The run of a batch ended.
+    RunEnded {
+        /// The batch.
+        batch: BatchId,
+        /// End instant.
+        at: Instant,
+    },
+}
+
+/// Reports submissions and results to the task owning [`ExecutionTimes`].
+/// Clones report to the same task.
+#[derive(Clone, Debug)]
+pub(crate) struct Executions(mpsc::UnboundedSender<Execution>);
+
+impl Executions {
     /// Remember that `request` of `batch`, naming `model`, was submitted at
     /// `at`.
     pub(crate) fn submitted(
@@ -533,49 +584,114 @@ impl WorkerMetrics {
         model: Option<String>,
         at: Instant,
     ) {
-        self.dispatched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(batch.clone())
-            .or_default()
-            .insert(
+        self.send(Execution::Submitted {
+            batch: batch.clone(),
+            request,
+            model,
+            at,
+        });
+    }
+
+    /// A result of `request` of `batch` arrived at `at`.
+    pub(crate) fn answered(&self, batch: &BatchId, request: &BatchRequestId, at: Instant) {
+        self.send(Execution::Answered {
+            batch: batch.clone(),
+            request: request.clone(),
+            at,
+        });
+    }
+
+    /// The run of `batch` ended at `at`.
+    pub(crate) fn run_ended(&self, batch: &BatchId, at: Instant) {
+        self.send(Execution::RunEnded {
+            batch: batch.clone(),
+            at,
+        });
+    }
+
+    /// Hand `event` to the timer.
+    fn send(&self, event: Execution) {
+        if self.0.send(event).is_err() {
+            tracing::debug!("execution timer stopped");
+        }
+    }
+}
+
+/// Submission instants of the requests this worker dispatched, observed
+/// into `model_request_execution_duration_seconds` exactly once each.
+#[derive(Debug)]
+struct ExecutionTimes {
+    /// `model_request_execution_duration_seconds{model}`.
+    execution: HistogramVec,
+    /// Submissions without a result yet.
+    dispatched: Dispatched,
+}
+
+impl ExecutionTimes {
+    /// No submissions, observed into `execution`.
+    fn new(execution: HistogramVec) -> Self {
+        Self {
+            execution,
+            dispatched: Dispatched::new(),
+        }
+    }
+
+    /// Apply `event`.
+    fn record(&mut self, event: Execution) {
+        match event {
+            Execution::Submitted {
+                batch,
                 request,
-                Submission {
-                    at,
-                    model: model.unwrap_or_default(),
-                },
-            );
+                model,
+                at,
+            } => self.submitted(batch, request, model, at),
+            Execution::Answered { batch, request, at } => self.answered(&batch, &request, at),
+            Execution::RunEnded { batch, at } => self.run_ended(&batch, at),
+        }
+    }
+
+    /// Remember that `request` of `batch`, naming `model`, was submitted at
+    /// `at`.
+    fn submitted(
+        &mut self,
+        batch: BatchId,
+        request: BatchRequestId,
+        model: Option<String>,
+        at: Instant,
+    ) {
+        self.dispatched.entry(batch).or_default().insert(
+            request,
+            Submission {
+                at,
+                model: model.unwrap_or_default(),
+            },
+        );
     }
 
     /// A result of `request` of `batch` arrived at `at`: record its
     /// execution time when this worker submitted it and has not yet.
-    pub(crate) fn answered(&self, batch: &BatchId, request: &BatchRequestId, at: Instant) {
+    fn answered(&mut self, batch: &BatchId, request: &BatchRequestId, at: Instant) {
         let submitted = self
             .dispatched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .get_mut(batch)
             .and_then(|requests| requests.remove(request));
         if let Some(submitted) = submitted {
-            self.observe_execution(&submitted, at);
+            self.observe(&submitted, at);
         }
     }
 
     /// The run of `batch` ended at `at`: record the execution time of every
     /// submission still without a result as cut off at `at`, so each
     /// submission is observed exactly once.
-    pub(crate) fn run_ended(&self, batch: &BatchId, at: Instant) {
-        let outstanding = self
-            .dispatched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(batch);
+    fn run_ended(&mut self, batch: &BatchId, at: Instant) {
+        let outstanding = self.dispatched.remove(batch);
         for submitted in outstanding.into_iter().flat_map(HashMap::into_values) {
-            self.observe_execution(&submitted, at);
+            self.observe(&submitted, at);
         }
     }
 
-    fn observe_execution(&self, submitted: &Submission, at: Instant) {
+    /// Observe the time from `submitted` to `at`.
+    fn observe(&self, submitted: &Submission, at: Instant) {
         self.execution
             .with_label_values(&[submitted.model.as_str()])
             .observe(at.saturating_duration_since(submitted.at).as_secs_f64());
@@ -590,8 +706,8 @@ mod tests {
     use prometheus::{Encoder as _, Registry, TextEncoder};
 
     use crate::metrics::{
-        CancelPhase, Counter, JobReason, JobResult, TerminalLabel, TokenUsage, WorkerMetrics,
-        size_bucket,
+        CancelPhase, Counter, ExecutionTimes, JobReason, JobResult, TerminalLabel, TokenUsage,
+        WorkerMetrics, size_bucket,
     };
 
     fn exposition(registry: &Registry) -> String {
@@ -746,16 +862,22 @@ mod tests {
     fn every_submission_is_timed_exactly_once() {
         let registry = Registry::new();
         let metrics = WorkerMetrics::new(&registry).unwrap();
+        let mut times = ExecutionTimes::new(metrics.execution.clone());
         let batch: BatchId = "batch_0123456789abcdef0123456789abcdef".parse().unwrap();
         let request = BatchRequestId::derive(&batch, "c1");
         let other = BatchRequestId::derive(&batch, "c2");
         let unsubmitted = BatchRequestId::derive(&batch, "c3");
         let submitted = Instant::now();
-        metrics.submitted(&batch, request.clone(), Some("m1".to_owned()), submitted);
+        times.submitted(
+            batch.clone(),
+            request.clone(),
+            Some("m1".to_owned()),
+            submitted,
+        );
         let answered = submitted + Duration::from_millis(300);
-        metrics.answered(&batch, &unsubmitted, answered);
-        metrics.answered(&batch, &request, answered);
-        metrics.answered(&batch, &request, answered);
+        times.answered(&batch, &unsubmitted, answered);
+        times.answered(&batch, &request, answered);
+        times.answered(&batch, &request, answered);
         let text = exposition(&registry);
         assert!(
             text.contains("model_request_execution_duration_seconds_count{model=\"m1\"} 1"),
@@ -774,10 +896,10 @@ mod tests {
             "{text}"
         );
 
-        metrics.submitted(&batch, other.clone(), None, submitted);
-        metrics.run_ended(&batch, submitted + Duration::from_secs(2));
-        metrics.answered(&batch, &other, answered);
-        metrics.run_ended(&batch, submitted + Duration::from_secs(3));
+        times.submitted(batch.clone(), other.clone(), None, submitted);
+        times.run_ended(&batch, submitted + Duration::from_secs(2));
+        times.answered(&batch, &other, answered);
+        times.run_ended(&batch, submitted + Duration::from_secs(3));
         let text = exposition(&registry);
         assert!(
             text.contains("model_request_execution_duration_seconds_count{model=\"m1\"} 1"),
@@ -799,5 +921,40 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_timer_records_reports_from_every_handle_until_they_are_dropped() {
+        let registry = Registry::new();
+        let metrics = WorkerMetrics::new(&registry).unwrap();
+        let (executions, timer) = metrics.execution_timer();
+        let timer = tokio::spawn(timer);
+        let collector = executions.clone();
+        let batch: BatchId = "batch_0123456789abcdef0123456789abcdef".parse().unwrap();
+        let answered = BatchRequestId::derive(&batch, "c1");
+        let cut_off = BatchRequestId::derive(&batch, "c2");
+        let submitted = Instant::now();
+        executions.submitted(&batch, answered.clone(), Some("m1".to_owned()), submitted);
+        executions.submitted(&batch, cut_off.clone(), Some("m1".to_owned()), submitted);
+        collector.answered(&batch, &answered, submitted + Duration::from_millis(300));
+        executions.run_ended(&batch, submitted + Duration::from_secs(2));
+        collector.answered(&batch, &cut_off, submitted + Duration::from_secs(3));
+        drop(executions);
+        assert!(!timer.is_finished(), "a handle is still alive");
+        drop(collector);
+        tokio::time::timeout(Duration::from_secs(5), timer)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = exposition(&registry);
+        for line in [
+            "model_request_execution_duration_seconds_count{model=\"m1\"} 2",
+            "model_request_execution_duration_seconds_bucket{model=\"m1\",le=\"0.2\"} 0",
+            "model_request_execution_duration_seconds_bucket{model=\"m1\",le=\"0.4\"} 1",
+            "model_request_execution_duration_seconds_bucket{model=\"m1\",le=\"1.6\"} 1",
+            "model_request_execution_duration_seconds_bucket{model=\"m1\",le=\"3.2\"} 2",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
     }
 }

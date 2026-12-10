@@ -804,9 +804,9 @@ async fn gc_sweeps_what_crashes_leave(gateway: &Gateway, transport: &Transport) 
     .unwrap();
 
     let gc = WorkerGc::new(
-        Arc::clone(&scenario.catalog) as _,
-        Arc::clone(&scenario.catalog) as _,
-        Arc::clone(&gateway.files) as _,
+        Box::new(scenario.catalog.clone()),
+        Box::new(scenario.catalog.clone()),
+        Box::new(gateway.files.clone()),
         SpillStore::new(Arc::clone(&gateway.spill), "spill-gc").unwrap(),
         Duration::from_secs(30),
     );

@@ -41,7 +41,7 @@ use batch_gateway_core::{
     },
     ids::{OpensslRandom, random_token},
     owner::StateOwner,
-    sealing::{Sealer, SealingSettings},
+    sealing::{SealingSettings, sealer::EnvelopeSealer},
     secret::Secret,
 };
 use batch_gateway_postgres::{
@@ -423,14 +423,17 @@ impl Transport {
     }
 }
 
+/// The Files service over the Postgres catalog and a local directory.
+pub type Files = DefaultFileService<PostgresFileCatalog, ObjectStoreFileStore>;
+
 /// The gateway services shared by every scenario: one Postgres database,
 /// the Files service over a local directory, a sealer, and a directory for
 /// spilled bodies.
 pub struct Gateway {
     pub pool: PgPool,
     pub db: Database,
-    pub files: Arc<DefaultFileService>,
-    pub sealer: Arc<dyn Sealer>,
+    pub files: Files,
+    pub sealer: EnvelopeSealer,
     pub spill: Arc<dyn ObjectStore>,
     pub spill_dir: TempDir,
     pub owner: StateOwner,
@@ -457,9 +460,8 @@ impl Gateway {
         }
         let db = connected.unwrap();
         let files_dir = TempDir::new();
-        let store = Arc::new(
-            ObjectStoreFileStore::local(files_dir.path(), Duration::from_secs(3_600)).unwrap(),
-        );
+        let store =
+            ObjectStoreFileStore::local(files_dir.path(), Duration::from_secs(3_600)).unwrap();
         let file_catalog = PostgresFileCatalog::new(
             db.clone(),
             files_table("files").unwrap(),
@@ -468,15 +470,13 @@ impl Gateway {
         )
         .await
         .unwrap();
-        let files = Arc::new(
-            DefaultFileService::new(
-                Arc::new(file_catalog),
-                store,
-                Arc::new(OpensslRandom),
-                FileServiceConfig::default(),
-            )
-            .unwrap(),
-        );
+        let files = DefaultFileService::new(
+            file_catalog,
+            store,
+            OpensslRandom,
+            FileServiceConfig::default(),
+        )
+        .unwrap();
         let keys = TempDir::new();
         let key = keys.path().join("sealing.key");
         std::fs::write(
@@ -512,21 +512,17 @@ impl Gateway {
     pub async fn scenario(&self, name: &str, transport: &Transport) -> Scenario<'_> {
         let n = self.tables.fetch_add(1, Ordering::Relaxed);
         let table = batches_table(&format!("batches_{name}_{n}")).unwrap();
-        let batches = Arc::new(
-            PostgresBatchCatalog::new(self.db.clone(), table.clone())
-                .await
-                .unwrap(),
-        );
-        let catalog = Arc::new(
-            PostgresWorkerCatalog::new(self.db.clone(), table)
-                .await
-                .unwrap(),
-        );
+        let batches = PostgresBatchCatalog::new(self.db.clone(), table.clone())
+            .await
+            .unwrap();
+        let catalog = PostgresWorkerCatalog::new(self.db.clone(), table)
+            .await
+            .unwrap();
         let service = DefaultBatchService::new(
-            Arc::clone(&batches) as _,
-            Arc::clone(&self.files) as _,
-            Arc::new(OpensslRandom),
-            Arc::clone(&self.sealer),
+            batches.clone(),
+            self.files.clone(),
+            OpensslRandom,
+            self.sealer.clone(),
             BatchServiceConfig {
                 endpoints: EndpointAllowlist::default(),
                 completion_window: CompletionWindowBounds::new(
@@ -609,9 +605,9 @@ pub struct OutputError {
 pub struct Scenario<'a> {
     pub gateway: &'a Gateway,
     pub name: String,
-    pub batches: Arc<PostgresBatchCatalog>,
-    pub catalog: Arc<PostgresWorkerCatalog>,
-    pub service: DefaultBatchService,
+    pub batches: PostgresBatchCatalog,
+    pub catalog: PostgresWorkerCatalog,
+    pub service: DefaultBatchService<PostgresBatchCatalog, Files>,
     pub config: serde_json::Value,
 }
 
@@ -675,24 +671,27 @@ impl Scenario<'_> {
     }
 
     /// Start a worker with the scenario's configuration over dependencies
-    /// adjusted by `adjust`.
-    pub async fn worker_with(&self, adjust: impl FnOnce(&mut WorkerDeps)) -> RunningWorker {
+    /// adjusted by `adjust`, which runs again on every start attempt.
+    pub async fn worker_with(&self, adjust: impl Fn(&mut WorkerDeps)) -> RunningWorker {
         let config: WorkerConfig = serde_json::from_value(self.config.clone()).unwrap();
         let registry = prometheus::Registry::new();
-        let mut deps = WorkerDeps {
-            ownership: Arc::clone(&self.catalog) as _,
-            ledger: Arc::clone(&self.catalog) as _,
-            files: Arc::clone(&self.gateway.files) as _,
-            sealer: Arc::clone(&self.gateway.sealer),
-            pass_through_headers: HeaderAllowlist::new(["X-Batch-Pass"]).unwrap(),
-            spill_store: Arc::clone(&self.gateway.spill),
-            random: Arc::new(OpensslRandom),
-            metrics: WorkerMetrics::new(&registry).unwrap(),
+        let metrics = WorkerMetrics::new(&registry).unwrap();
+        let deps = || {
+            let mut deps = WorkerDeps {
+                ownership: Box::new(self.catalog.clone()),
+                ledger: Box::new(self.catalog.clone()),
+                files: Box::new(self.gateway.files.clone()),
+                sealer: self.gateway.sealer.clone(),
+                pass_through_headers: HeaderAllowlist::new(["X-Batch-Pass"]).unwrap(),
+                spill_store: Arc::clone(&self.gateway.spill),
+                metrics: metrics.clone(),
+            };
+            adjust(&mut deps);
+            deps
         };
-        adjust(&mut deps);
         let mut attempts = 0;
         let worker = loop {
-            match Worker::start(&config, deps.clone()).await {
+            match Worker::start(&config, deps()).await {
                 Err(WorkerError::Transport(TransportError::Sql(
                     OpenError::SchemaMissing | OpenError::SchemaBehind { .. },
                 ))) if attempts < 100 && matches!(config.transport, TransportConfig::Sql(_)) => {

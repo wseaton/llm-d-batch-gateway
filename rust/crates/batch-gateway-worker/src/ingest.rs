@@ -42,7 +42,7 @@ fn entry(code: &str, message: String, param: Option<&str>, line: Option<u64>) ->
 
 /// Validate the input file and record its lines. Recording is idempotent,
 /// so an interrupted ingest is simply repeated.
-pub(crate) async fn ingest(run: &BatchRun) -> Result<Ingested, StepError> {
+pub(crate) async fn ingest(run: &BatchRun<'_>) -> Result<Ingested, StepError> {
     let context = &run.context;
     let limits = &context.settings.ingest;
     let download = match context
@@ -144,7 +144,7 @@ pub(crate) async fn ingest(run: &BatchRun) -> Result<Ingested, StepError> {
 }
 
 /// Record and clear `pending`.
-async fn record(run: &BatchRun, pending: &mut Vec<NewLine>) -> Result<(), StepError> {
+async fn record(run: &BatchRun<'_>, pending: &mut Vec<NewLine>) -> Result<(), StepError> {
     if pending.is_empty() {
         return Ok(());
     }

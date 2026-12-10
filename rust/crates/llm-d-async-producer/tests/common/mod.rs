@@ -18,18 +18,18 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 /// Hands out distinct claim-owner tokens in sequence, so leases are predictable without
 /// randomness.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SequentialTokens {
     prefix: u64,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
 }
 
 impl SequentialTokens {
-    pub fn shared(prefix: u64) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn shared(prefix: u64) -> Self {
+        Self {
             prefix,
-            next: AtomicU64::new(1),
-        })
+            next: Arc::new(AtomicU64::new(1)),
+        }
     }
 }
 

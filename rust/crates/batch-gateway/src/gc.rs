@@ -1,6 +1,6 @@
 //! The `gc` role: periodic garbage collection sweeps.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use batch_gateway_core::files::service::{FileReaper, FileServiceError};
@@ -35,11 +35,11 @@ pub enum SweepError {
     Worker(#[source] GcError),
 }
 
-/// Expired, deleted, failed and abandoned files.
-pub struct FileSweep(pub Arc<dyn FileReaper>);
+/// Expired, deleted, failed and abandoned files, reaped by `R`.
+pub struct FileSweep<R>(pub R);
 
 #[async_trait]
-impl Sweep for FileSweep {
+impl<R: FileReaper> Sweep for FileSweep<R> {
     fn name(&self) -> &'static str {
         "files"
     }

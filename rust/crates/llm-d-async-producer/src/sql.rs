@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::clock::{Clock, TokenSource};
+use crate::clock::{Clock, OpensslTokens, SystemClock, TokenSource};
 use crate::producer::{
     Attempt, ConfigError, Delivery, Depth, Lease, LeaseKind, Producer, ProducerError, Received,
     SubmitOutcome, UnparsableReason, UnparsableResult, poll, validate_all,
@@ -126,17 +126,17 @@ pub enum OpenError {
 /// be acked as long as nobody reclaimed the result. `receive` leases through one statement; if
 /// its reply is lost, the leases it took are stranded until their TTL lapses. An unparsable
 /// record carries the row's id and token.
-pub struct SqlProducer {
+pub struct SqlProducer<C = SystemClock, T = OpensslTokens> {
     pool: PgPool,
     request_queue: QueueName,
     result_queue: QueueName,
     poll_interval: Duration,
     lease_ttl_millis: i64,
-    clock: Arc<dyn Clock>,
-    owners: Arc<dyn TokenSource>,
+    clock: C,
+    owners: T,
 }
 
-impl fmt::Debug for SqlProducer {
+impl<C, T> fmt::Debug for SqlProducer<C, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SqlProducer")
             .field("request_queue", &self.request_queue)
@@ -145,7 +145,7 @@ impl fmt::Debug for SqlProducer {
     }
 }
 
-impl SqlProducer {
+impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
     /// Connects and verifies the schema version without changing it. A schema newer than
     /// [`EXPECTED_SCHEMA_VERSION`] is accepted so workers can be rolled back after a migration.
     /// `owners` draws the claim-owner token of every receive.
@@ -154,11 +154,7 @@ impl SqlProducer {
     ///
     /// [`OpenError::SchemaMissing`] or [`OpenError::SchemaBehind`] when no worker has migrated
     /// the database far enough, [`OpenError::Config`] for a zero setting, or [`OpenError::Sql`].
-    pub async fn open(
-        config: SqlConfig,
-        clock: Arc<dyn Clock>,
-        owners: Arc<dyn TokenSource>,
-    ) -> Result<Self, OpenError> {
+    pub async fn open(config: SqlConfig, clock: C, owners: T) -> Result<Self, OpenError> {
         for (name, value) in [
             ("poll_interval", config.poll_interval),
             ("lease_ttl", config.lease_ttl),
@@ -287,7 +283,7 @@ impl SqlProducer {
 }
 
 #[async_trait]
-impl Producer for SqlProducer {
+impl<C: Clock, T: TokenSource> Producer for SqlProducer<C, T> {
     async fn submit_many(&self, requests: &[Request]) -> Result<Vec<SubmitOutcome>, ProducerError> {
         let rows = self.rows(requests)?;
         if rows.is_empty() {

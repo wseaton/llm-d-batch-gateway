@@ -13,10 +13,7 @@
 
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use batch_gateway_core::{
@@ -27,14 +24,10 @@ use batch_gateway_core::{
         model::{BatchId, RequestCounts},
         ownership::BatchResults,
     },
-    files::{
-        contracts::FilePurpose,
-        model::{FileId, FileStream},
-        service::NewFileContent,
-    },
+    files::{contracts::FilePurpose, model::FileId, service::NewFileContent},
 };
 use bytes::Bytes;
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 
 use crate::{
     batch::{BatchRun, StepError, chain},
@@ -62,11 +55,13 @@ pub(crate) fn error_filename(batch: &BatchId) -> String {
 
 /// Record the attempt, then create the output and error files of a batch
 /// whose lines are all done. A file with no lines is not created.
-pub(crate) async fn write(run: &mut BatchRun) -> Result<(BatchResults, LedgerSummary), StepError> {
-    let context = Arc::clone(&run.context);
+pub(crate) async fn write(
+    run: &mut BatchRun<'_>,
+) -> Result<(BatchResults, LedgerSummary), StepError> {
+    let context = run.context;
     context.ownership.begin_finalize_attempt(&run.lease).await?;
     let summary = context.ledger.summary(run.id()).await?;
-    let lost = Arc::new(AtomicU64::new(0));
+    let lost = AtomicU64::new(0);
     let output_file_id = if summary.responses > 0 {
         Some(create(run, FinishedKind::Responses, &lost).await?)
     } else {
@@ -77,7 +72,7 @@ pub(crate) async fn write(run: &mut BatchRun) -> Result<(BatchResults, LedgerSum
     } else {
         None
     };
-    let lost = lost.load(Ordering::Acquire).min(summary.completed);
+    let lost = lost.into_inner().min(summary.completed);
     let results = BatchResults {
         output_file_id,
         error_file_id,
@@ -95,23 +90,23 @@ pub(crate) async fn write(run: &mut BatchRun) -> Result<(BatchResults, LedgerSum
 /// checked before and after; a file created by an owner that lost the
 /// batch meanwhile is deleted again.
 async fn create(
-    run: &mut BatchRun,
+    run: &mut BatchRun<'_>,
     kind: FinishedKind,
-    lost: &Arc<AtomicU64>,
+    lost: &AtomicU64,
 ) -> Result<FileId, StepError> {
-    let context = Arc::clone(&run.context);
+    let context = run.context;
     context.ownership.begin_finalize_attempt(&run.lease).await?;
     let filename = match kind {
         FinishedKind::Responses => output_filename(run.id()),
         FinishedKind::Errors => error_filename(run.id()),
     };
     let content = lines(
-        Arc::clone(&context.ledger),
-        context.spill.clone(),
-        run.id().clone(),
+        context.ledger.as_ref(),
+        &context.spill,
+        run.id(),
         kind,
         (context.settings.page_size, context.settings.page_bytes),
-        Arc::clone(lost),
+        lost,
     );
     let file = context
         .files
@@ -147,35 +142,31 @@ async fn create(
 /// The finished lines of `kind` as file content, one chunk per line. Pages
 /// of up to `page.0` lines and about `page.1` inline bytes are read one at
 /// a time; spilled bodies are fetched [`SPILL_FETCH_CONCURRENCY`] at a time.
-fn lines(
-    ledger: Arc<dyn BatchLedger>,
-    spill: SpillStore,
-    batch: BatchId,
+fn lines<'a>(
+    ledger: &'a dyn BatchLedger,
+    spill: &'a SpillStore,
+    batch: &'a BatchId,
     kind: FinishedKind,
     page: (u32, u64),
-    lost: Arc<AtomicU64>,
-) -> FileStream<io::Error> {
+    lost: &'a AtomicU64,
+) -> BoxStream<'a, Result<Bytes, io::Error>> {
     let (page_size, page_bytes) = page;
-    futures::stream::try_unfold(Some(None), move |cursor: Option<Option<u64>>| {
-        let ledger = Arc::clone(&ledger);
-        let batch = batch.clone();
-        async move {
-            let Some(after) = cursor else {
-                return Ok::<_, io::Error>(None);
-            };
-            let page = ledger
-                .finished(&batch, kind, after, page_size, page_bytes)
-                .await
-                .map_err(io::Error::other)?;
-            let next = page.last().map(|line| Some(line.ordinal));
-            Ok(Some((
-                futures::stream::iter(page.into_iter().map(Ok::<_, io::Error>)),
-                next,
-            )))
-        }
+    futures::stream::try_unfold(Some(None), move |cursor: Option<Option<u64>>| async move {
+        let Some(after) = cursor else {
+            return Ok::<_, io::Error>(None);
+        };
+        let page = ledger
+            .finished(batch, kind, after, page_size, page_bytes)
+            .await
+            .map_err(io::Error::other)?;
+        let next = page.last().map(|line| Some(line.ordinal));
+        Ok(Some((
+            futures::stream::iter(page.into_iter().map(Ok::<_, io::Error>)),
+            next,
+        )))
     })
     .try_flatten()
-    .map_ok(move |line| render(spill.clone(), line, Arc::clone(&lost)))
+    .map_ok(move |line| render(spill, line, lost))
     .try_buffered(SPILL_FETCH_CONCURRENCY)
     .boxed()
 }
@@ -184,9 +175,9 @@ fn lines(
 /// gone makes it an `invalid_response` error line, counted in `lost` when
 /// the response had completed.
 async fn render(
-    spill: SpillStore,
+    spill: &SpillStore,
     mut line: FinishedLine,
-    lost: Arc<AtomicU64>,
+    lost: &AtomicU64,
 ) -> Result<Bytes, io::Error> {
     let spilled = match &line.outcome {
         LineOutcome::Response {

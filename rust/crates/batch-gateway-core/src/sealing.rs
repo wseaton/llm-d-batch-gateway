@@ -101,15 +101,15 @@ mod content;
 mod envelope;
 mod kem;
 pub(crate) mod keys;
-mod sealer;
-
-use std::borrow::Borrow;
-use std::fmt;
-use std::path::PathBuf;
-use std::sync::Arc;
+pub mod sealer;
 
 use openssl::error::ErrorStack;
 use serde::Deserialize;
+use std::borrow::Borrow;
+use std::fmt;
+use std::path::PathBuf;
+
+use crate::sealing::sealer::EnvelopeSealer;
 
 /// Longest accepted key id, in bytes.
 const MAX_KEY_ID_LEN: usize = 64;
@@ -563,10 +563,8 @@ impl SealingSettings {
     ///
     /// A [`SealingConfigError`] when sealing is enabled without a usable active key, when a key
     /// cannot be read, decoded or parsed, or when a configured KEM algorithm is unavailable.
-    pub fn build(&self) -> Result<Arc<dyn Sealer>, SealingConfigError> {
-        Ok(Arc::new(sealer::build(self, &|name| {
-            std::env::var_os(name)
-        })?))
+    pub fn build(&self) -> Result<EnvelopeSealer, SealingConfigError> {
+        sealer::build(self, &|name| std::env::var_os(name))
     }
 }
 
@@ -1678,8 +1676,8 @@ mod tests {
         let mut settings = symmetric_settings(&[("key-a", &a)], "key-a");
         settings["kem"] = json!({"keys": [{"id": "w1", "algorithm": "ecdh-p384", "private_key_file": pair.private}]});
         let parsed = parse(settings.clone());
-        let symmetric: std::sync::Arc<dyn Sealer> = std::sync::Arc::new(build(settings).unwrap());
-        let kem: std::sync::Arc<dyn Sealer> = std::sync::Arc::new(kem_sealer(&dir));
+        let symmetric = build(settings).unwrap();
+        let kem = kem_sealer(&dir);
         let sealed = symmetric.seal(AAD, PLAINTEXT).unwrap();
         let rendered = [
             format!("{symmetric:?}"),

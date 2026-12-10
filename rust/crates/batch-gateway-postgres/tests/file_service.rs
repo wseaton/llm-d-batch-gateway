@@ -55,18 +55,17 @@ fn config(max_file_bytes: u64) -> FileServiceConfig {
 /// A service, its catalog and its byte store.
 struct Harness {
     pg: Postgres,
-    catalog: Arc<PostgresFileCatalog>,
+    catalog: PostgresFileCatalog,
     dir: TempDir,
-    store: Arc<dyn FileStore>,
-    service: Arc<DefaultFileService>,
+    store: ObjectStoreFileStore,
+    service: Arc<DefaultFileService<PostgresFileCatalog, ObjectStoreFileStore>>,
 }
 
 impl Harness {
     /// A service over a local filesystem store in a fresh directory.
     async fn new(tenant_limit: u64, config: FileServiceConfig) -> Self {
         let dir = TempDir::new();
-        let store =
-            Arc::new(ObjectStoreFileStore::local(dir.path(), Duration::from_secs(3_600)).unwrap());
+        let store = ObjectStoreFileStore::local(dir.path(), Duration::from_secs(3_600)).unwrap();
         Self::with_store(tenant_limit, config, dir, store).await
     }
 
@@ -75,18 +74,12 @@ impl Harness {
         tenant_limit: u64,
         config: FileServiceConfig,
         dir: TempDir,
-        store: Arc<dyn FileStore>,
+        store: ObjectStoreFileStore,
     ) -> Self {
         let pg = Postgres::start().await;
-        let catalog = Arc::new(pg.catalog_for(tenant_limit, store.identity()).await);
+        let catalog = pg.catalog_for(tenant_limit, store.identity()).await;
         let service = Arc::new(
-            DefaultFileService::new(
-                Arc::clone(&catalog) as _,
-                Arc::clone(&store),
-                Arc::new(OpensslRandom),
-                config,
-            )
-            .unwrap(),
+            DefaultFileService::new(catalog.clone(), store.clone(), OpensslRandom, config).unwrap(),
         );
         Self {
             pg,
@@ -724,7 +717,7 @@ async fn an_upload_past_its_deadline_times_out() {
     )
     .await;
     let alice = owner("t1", "alice");
-    let mut session: Box<dyn FileUploadSession> = h
+    let mut session: Box<dyn FileUploadSession + '_> = h
         .service
         .begin_upload(&alice, "slow".to_owned(), None)
         .await
@@ -1050,8 +1043,8 @@ async fn concurrent_reapers_purge_each_file_once() {
 #[tokio::test]
 async fn service_and_reaper_round_trip_on_s3() {
     let (_seaweed, settings) = seaweedfs().await;
-    let store: Arc<dyn FileStore> = Arc::new(settings.build().unwrap());
-    let h = Harness::with_store(1 << 30, config(1 << 30), TempDir::new(), Arc::clone(&store)).await;
+    let store = settings.build().unwrap();
+    let h = Harness::with_store(1 << 30, config(1 << 30), TempDir::new(), store.clone()).await;
     let alice = owner("t1", "alice");
     let big = vec![b'z'; 12 << 20];
     let info = h
@@ -1092,7 +1085,7 @@ async fn service_and_reaper_round_trip_on_s3() {
 #[tokio::test]
 async fn a_download_that_breaks_midway_ends_in_an_error() {
     let (seaweed, settings) = seaweedfs().await;
-    let store: Arc<dyn FileStore> = Arc::new(settings.build().unwrap());
+    let store = settings.build().unwrap();
     let h = Harness::with_store(1 << 30, config(1 << 30), TempDir::new(), store).await;
     let alice = owner("t1", "alice");
     let size = 64 << 20;
