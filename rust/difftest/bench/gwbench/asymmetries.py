@@ -151,8 +151,18 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
         "topic": "Dispatch concurrency",
         "detail": (
             "The Go processor caps in-flight requests per endpoint at 10 and globally at 100 (shipped defaults, "
-            "AIMD off); the Rust worker enqueues lines in chunks of 500 with no in-flight cap. llm-d-async "
-            "(--concurrency=32) bounds both at the backend. Against the real model this cap alone can explain a gap."
+            "AIMD off); the Rust worker enqueues lines in chunks of 500 with no in-flight cap, ordered by model, "
+            "then system prompt hash, then line, so lines sharing a prompt prefix reach the queue together. "
+            "llm-d-async (--concurrency=32) bounds both at the backend. Against the real model this cap alone can "
+            "explain a gap."
+        ),
+    },
+    {
+        "topic": "Claim wake-ups",
+        "detail": (
+            "Rust workers wake on Postgres LISTEN/NOTIFY when a batch is created or a cancellation is requested "
+            "(worker.batch_notifications, on by default) and still poll every 500 ms. The Go processor only polls "
+            "(pollInterval 2s, taskWaitTime 500ms). Short batches measure this difference as much as dispatch."
         ),
     },
     {

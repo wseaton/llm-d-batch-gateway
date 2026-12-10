@@ -185,7 +185,32 @@ def build_cluster(doc: Document, results: J) -> None:
         key="real_model",
         title="Real model (separate measurement)",
         note="Backend: vLLM serving the real model on GPUs. Inference dominates wall time here; read this as a check that neither gateway is in the way, not as a gateway comparison."
-        + vllm_placement(results),
+        + vllm_placement(results)
+        + real_model_origin(results),
+    )
+
+
+def with_real_model(results: J, source: J) -> J:
+    """`results` with the real-model measurement of `source` when it has none, marked with the run it came from."""
+    if results["real_model"].present or not isinstance(results.value, dict) or not isinstance(source["real_model"].value, dict):
+        return results
+    origin = {
+        "id": source["run"]["id"].value,
+        "started_at": source["run"]["started_at"].value,
+        "rust_image": source["environment"]["images"]["rust"].value,
+        "placement": source["environment"]["placement"].value,
+    }
+    return J({**results.value, "real_model": {**source["real_model"].value, "from_run": origin}})
+
+
+def real_model_origin(results: J) -> str:
+    """For a real-model measurement taken from another run, which run and Rust image."""
+    origin = results["real_model"]["from_run"]
+    if not origin.present:
+        return ""
+    return (
+        f" Not repeated in this run: measured in cluster run {origin['id'].text()} (started {origin['started_at'].text()}) "
+        f"with Rust image {origin['rust_image'].text()}; every other cluster section is from this run."
     )
 
 
@@ -194,7 +219,8 @@ def vllm_placement(results: J) -> str:
     nodes = [node.text() for node in results["real_model"]["vllm_nodes"].arr()]
     if not nodes:
         return ""
-    placement = results["environment"]["placement"]
+    origin = results["real_model"]["from_run"]
+    placement = origin["placement"] if origin.present else results["environment"]["placement"]
     shared = [role for role in ("gateway", "loadgen") if placement[role].text() in nodes]
     where = f" vLLM ran on {', '.join(nodes)}"
     if "gateway" in shared:

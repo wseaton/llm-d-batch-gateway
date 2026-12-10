@@ -305,23 +305,36 @@ class Cluster:
             text = sh(["helm", "template", *self.helm_args(side), "--namespace", self.kube.namespace], timeout=120)
             write(f"{30 + index}-{side.release}.yaml", text)
         write("40-loadgen.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": self.placed(K8S_DIR / "manifests" / "loadgen.yaml")}, indent=2))
-        pods: list[Json] = []
+        write("50-startup-pods.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": self.startup_pods()}, indent=2))
+        return files
+
+    def startup_pods(self) -> list[dict[str, Json]]:
+        """One dry-run startup pod per side, from the API pod template the chart renders."""
+        pods: list[dict[str, Json]] = []
         for side in SIDES.values():
-            items = self.local_objects(
-                sh(self.kube.kubectl("create", "--dry-run=client", "-o", "json", "-f", str(out / f"{30 + list(SIDES).index(side.name)}-{side.release}.yaml")), timeout=120)
-            )
+            text = sh(["helm", "template", *self.helm_args(side), "--namespace", self.kube.namespace], timeout=120)
+            items = self.local_objects(sh(self.kube.kubectl("create", "--dry-run=client", "-o", "json", "-f", "-"), stdin=text, timeout=120))
             workload = side.workloads[Role.API]
             template = next(i["spec"]["template"]["spec"] for i in items if i["kind"].lower() == workload.kind and i["metadata"]["name"] == workload.name)
             pods.append(startup_pod(side, template, f"bench-startup-{side.name.value}-dryrun"))
-        write("50-startup-pods.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": pods}, indent=2))
-        return files
+        return pods
 
     def validate(self, files: list[Path]) -> None:
-        """`kubectl apply --dry-run=client` of every rendered file; the startup pods also server-side, which persists nothing."""
+        """`kubectl apply --dry-run=client` of every rendered file.
+
+        The startup pods are also validated server-side, which persists nothing, once the releases' service
+        accounts exist; before that the server rejects them, and `deploy` runs that check after the installs.
+        """
+        installed = self.service_accounts_exist()
         for path in files:
-            mode = "server" if path.name.startswith("50-") else "client"
+            mode = "server" if path.name.startswith("50-") and installed else "client"
             out = sh(self.kube.kubectl("apply", f"--dry-run={mode}", "-f", str(path)), timeout=120)
             log(f"dry run ({mode}) {path.name}: {len(out.splitlines())} objects valid")
+
+    def service_accounts_exist(self) -> bool:
+        """Whether every startup pod's service account exists in the namespace."""
+        names = {str(spec.get("serviceAccountName", "default")) for pod in self.startup_pods() if isinstance(spec := pod["spec"], dict)}
+        return all(self.kube.read("get", "serviceaccount", name, "--ignore-not-found", "-o", "name").strip() for name in names)
 
     def gateway_needs(self) -> Capacity:
         """CPU, memory and pods both releases request, plus one startup pod."""
@@ -375,6 +388,8 @@ class Cluster:
         self.kube.mutate("wait", "--for=condition=complete", "job/bench-buckets", "--timeout=5m", timeout=330)
         for side in SIDES.values():
             self.kube.helm("upgrade", "--install", *self.helm_args(side), "--wait", "--timeout", "10m")
+        out = sh(self.kube.kubectl("apply", "--dry-run=server", "-f", "-"), stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": self.startup_pods()}), timeout=120)
+        log(f"dry run (server) startup pods: {len(out.splitlines())} objects valid")
         self.kube.apply(self.placed(K8S_DIR / "manifests" / "loadgen.yaml"), what="load generator and registry reader (loadgen.yaml with node placement)")
         self.kube.mutate("wait", "--for=condition=Ready", "pod/bench-loadgen", "pod/bench-registry", "--timeout=5m", timeout=330)
 

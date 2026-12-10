@@ -50,7 +50,9 @@ Phases:
 CoreWeave, linux/amd64). Every kubectl and helm call that
 changes the cluster is printed before it runs; reads and `kubectl exec` of the load generator are
 the only other cluster traffic. `--dry-run` renders every manifest into `<out>/k8s/rendered/`
-(Secrets with placeholder values) and validates each file with `kubectl apply --dry-run=client`.
+(Secrets with placeholder values) and validates each file with `kubectl apply --dry-run=client`;
+the startup pods are also validated with `--dry-run=server` when the releases' service accounts
+exist, and `deploy` runs that server check right after installing the releases.
 
 ```sh
 R=quay.io/wseaton/batch-gateway-rs@sha256:...
@@ -186,6 +188,9 @@ the metrics mapping (`rust/docs/metrics.md`) and the real-hardware acceptance re
 `--e2e` repeats as `LABEL=PATH`, one subsection per run, for example
 `--e2e "Redis transport, image 859f6f5f=deploy/e2e/acceptance/target/e2e/report-redis.json"`.
 `--cluster K8S_RESULTS_JSON` adds the cluster run as its own part; no chart or table mixes the two.
+`--real-model K8S_RESULTS_JSON` reports the real-model measurement of an earlier cluster run when the
+`--cluster` run skipped that phase; the section names the run and Rust image it came from, and
+`{{cluster.real_model...}}` references resolve to it.
 
 ### Conclusions
 

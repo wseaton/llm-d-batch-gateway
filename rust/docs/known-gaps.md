@@ -64,8 +64,8 @@ would close some of them.
 - **Dashboards.** The Grafana dashboards are rendered by `helm unittest` and have not been
   loaded into a running Grafana.
 - **The gateway variant of the GPU end to end.** Every scenario of `--variant gateway` passed
-  twice in a row on one CoreWeave cluster (Qwen2.5-32B-Instruct on two GPUs, 8 slots) with the
-  redis transport; the sql transport has not run in this variant. Batch sizes follow the throughput
+  on one CoreWeave cluster (Qwen2.5-32B-Instruct on two GPUs, 8 slots) with the redis and the sql
+  transport; it has not run on any other cluster or model. Batch sizes follow the throughput
   measured at the start of each run, but the pass thresholds (round-robin share 0.5,
   global-strict share 0.25, priority p95 at most 3x the idle median) come from that one pool.
 - **Benchmark numbers.** Local results come from containers in one podman VM on a laptop;

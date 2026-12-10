@@ -9,7 +9,7 @@ from html import escape
 from pathlib import Path
 
 from gwbench.common import public_name
-from report.cluster import build_cluster
+from report.cluster import build_cluster, with_real_model
 from report.conclusions import ConclusionsError, conclusions_section
 from report.doc import Document, Heading, J, Para, to_html_blocks, to_markdown
 from report.sections import (
@@ -108,12 +108,16 @@ def build(
     allowlist: Path,
     metrics: Path,
     e2e: list[tuple[str, Path]],
+    real_model: Path | None = None,
 ) -> Document:
     """The whole report: conclusions, the local run, then the cluster run, never mixed in one chart or table."""
     doc = Document("Batch gateway: Go vs Rust")
     paths = [path for path in (results_path, cluster_path) if path is not None]
     local = J.load(results_path) if results_path is not None else J(None)
     cluster = J.load(cluster_path) if cluster_path is not None else J(None)
+    if real_model is not None:
+        cluster = with_real_model(cluster, J.load(real_model))
+        paths.append(real_model)
     if results_path is None:
         conclusions_section(doc, conclusions, local, cluster)
     else:
@@ -176,6 +180,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--cluster", type=Path, help="results.json of a k8s run, reported in its own part")
     parser.add_argument("--html", type=Path, help="default: report.html next to results.json")
     parser.add_argument("--md", type=Path, help="default: report.md next to results.json")
+    parser.add_argument("--real-model", type=Path, help="results.json of an earlier k8s run whose real-model measurement is reported when the --cluster run has none")
     parser.add_argument("--conclusions", type=Path, default=RUST_DIR / "docs" / "conclusions.md")
     parser.add_argument("--difftest", type=Path, default=RUST_DIR / "target" / "difftest" / "report.json")
     parser.add_argument("--allowlist", type=Path, default=RUST_DIR / "difftest" / "allowlist.json")
@@ -195,7 +200,8 @@ def main(argv: list[str]) -> int:
         local, cluster = None, results
     try:
         e2e = args.e2e or [("", RUST_DIR / "target" / "e2e" / "report.json")]
-        doc = build(local, cluster, args.conclusions, args.difftest, args.allowlist, args.metrics_doc, e2e)
+        real_model: Path | None = args.real_model.resolve() if args.real_model else None
+        doc = build(local, cluster, args.conclusions, args.difftest, args.allowlist, args.metrics_doc, e2e, real_model)
     except ConclusionsError as error:
         print(f"report: {error}", file=sys.stderr)
         return 1
