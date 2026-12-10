@@ -52,6 +52,8 @@ enum ByteLimit {
         /// Capacity granted by the catalog.
         reserved: u64,
     },
+    /// A client upload charged on completion, limited to the largest file.
+    Capped(u64),
     /// A system file of a declared exact size.
     Declared(u64),
     /// A system file of unknown size.
@@ -63,7 +65,7 @@ impl ByteLimit {
     const fn writer_limit(self) -> u64 {
         match self {
             Self::Reserved { reserved, .. } => reserved,
-            Self::Declared(size) => size,
+            Self::Capped(size) | Self::Declared(size) => size,
             Self::Unbounded => u64::MAX,
         }
     }
@@ -72,7 +74,9 @@ impl ByteLimit {
     fn exceeded(self) -> FileServiceError {
         match self {
             Self::Reserved { ask, reserved } if reserved < ask => FileServiceError::QuotaExceeded,
-            Self::Reserved { .. } | Self::Unbounded => FileServiceError::UploadTooLarge,
+            Self::Reserved { .. } | Self::Capped(_) | Self::Unbounded => {
+                FileServiceError::UploadTooLarge
+            }
             Self::Declared(_) => FileServiceError::Content(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "content is longer than its declared size",
@@ -118,17 +122,23 @@ impl<'a> Upload<'a> {
     ) -> Result<Self, FileServiceError> {
         let started = Instant::now();
         let limits = service.limits();
-        let (write, charge, declared) = match kind {
-            UploadKind::Client { size_hint } => (
-                limits.client,
-                FileCharge::Reserve {
-                    max_bytes: size_hint
-                        .unwrap_or(limits.max_file_bytes)
-                        .min(limits.max_file_bytes),
-                },
-                None,
+        let (write, charge, unreserved) = match kind {
+            UploadKind::Client { size_hint } => {
+                let max_bytes = size_hint
+                    .unwrap_or(limits.max_file_bytes)
+                    .min(limits.max_file_bytes);
+                let charge = if limits.enforce_tenant_quota {
+                    FileCharge::Reserve { max_bytes }
+                } else {
+                    FileCharge::OnCompletion
+                };
+                (limits.client, charge, ByteLimit::Capped(max_bytes))
+            }
+            UploadKind::System { size } => (
+                limits.system,
+                FileCharge::OnCompletion,
+                size.map_or(ByteLimit::Unbounded, ByteLimit::Declared),
             ),
-            UploadKind::System { size } => (limits.system, FileCharge::OnCompletion, size),
         };
         let deadline = deadline_after(started, write.write_timeout)?;
         let reconciliation_deadline = deadline_after(deadline, write.reconciliation_timeout)?;
@@ -136,7 +146,7 @@ impl<'a> Upload<'a> {
         let (limit, writer) = reserve_and_open(
             service,
             &pending,
-            declared,
+            unreserved,
             deadline,
             reconciliation_deadline,
             write.reconciliation_timeout,
@@ -313,13 +323,13 @@ impl FileUploadSession for Upload<'_> {
     }
 }
 
-/// Insert the pending entry and open the writer limited by the reservation
-/// or the `declared` size, marking the entry failed if either step fails
-/// after a possible commit.
+/// Insert the pending entry and open the writer limited by the reservation,
+/// or by `unreserved` when the charge reserves nothing, marking the entry
+/// failed if either step fails after a possible commit.
 async fn reserve_and_open<C: FileCatalog, S: FileStore, R: RandomSource>(
     service: &DefaultFileService<C, S, R>,
     pending: &NewFile,
-    declared: Option<u64>,
+    unreserved: ByteLimit,
     deadline: Instant,
     reconciliation_deadline: Instant,
     reconciliation_timeout: Duration,
@@ -331,9 +341,7 @@ async fn reserve_and_open<C: FileCatalog, S: FileStore, R: RandomSource>(
                     ask: max_bytes,
                     reserved,
                 },
-                FileCharge::OnCompletion => {
-                    declared.map_or(ByteLimit::Unbounded, ByteLimit::Declared)
-                }
+                FileCharge::OnCompletion => unreserved,
             };
             before_deadline(
                 deadline,

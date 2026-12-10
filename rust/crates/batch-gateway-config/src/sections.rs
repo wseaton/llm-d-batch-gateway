@@ -14,6 +14,7 @@ use batch_gateway_core::{
         headers::HeaderAllowlist,
         service::default::BatchServiceConfig,
     },
+    compat::Compat,
     files::{
         model::{DEFAULT_FILE_LIFETIME_SECONDS, configured_lifetime},
         service::default::{FileServiceConfig, FileServiceConfigError, MIN_ABANDON_MARGIN},
@@ -37,6 +38,9 @@ use crate::secrets::SecretValue;
 /// fields; on its own it ignores the keys of other sections.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct SharedConfig {
+    /// Which gateway the compat-dependent options left unset follow.
+    #[serde(default)]
+    pub compat: Compat,
     /// Owner resolution.
     #[serde(default)]
     pub tenancy: TenancyConfig,
@@ -140,6 +144,9 @@ pub struct FilesConfig {
     pub max_file_bytes: u64,
     /// Bytes every tenant may store.
     pub tenant_quota_bytes: u64,
+    /// Whether uploads reserve capacity against the tenant quota under a
+    /// per-tenant lock; unset follows `compat`.
+    pub enforce_tenant_quota: Option<bool>,
     /// Bytes an upload request may carry beyond the file: multipart
     /// framing and text fields.
     pub max_form_overhead_bytes: u64,
@@ -175,6 +182,7 @@ impl Default for FilesConfig {
             table: DEFAULT_FILES_TABLE.to_owned(),
             max_file_bytes: service.max_file_bytes,
             tenant_quota_bytes: 10 * 1024 * 1024 * 1024,
+            enforce_tenant_quota: None,
             max_form_overhead_bytes: 64 * 1024,
             upload_timeout: service.upload_timeout,
             reconciliation_timeout: service.reconciliation_timeout,
@@ -205,6 +213,9 @@ pub struct BatchesConfig {
     /// Request headers captured at batch creation and forwarded on every
     /// request dispatched for the batch.
     pub pass_through_headers: Vec<String>,
+    /// Whether creating a batch and requesting its cancellation send
+    /// Postgres `NOTIFY` to wake workers; unset follows `compat`.
+    pub notifications: Option<bool>,
 }
 
 impl Default for BatchesConfig {
@@ -215,6 +226,34 @@ impl Default for BatchesConfig {
             min_completion_window: CompletionWindowBounds::DEFAULT_MIN,
             max_completion_window: CompletionWindowBounds::DEFAULT_MAX,
             pass_through_headers: Vec::new(),
+            notifications: None,
+        }
+    }
+}
+
+/// The shared options whose value follows [`Compat`] when the
+/// configuration leaves them unset, resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SharedCompatOptions {
+    /// `files.enforce_tenant_quota`.
+    pub enforce_tenant_quota: bool,
+    /// `batches.notifications`.
+    pub batch_notifications: bool,
+}
+
+impl SharedCompatOptions {
+    /// The value every option takes under `compat` when it is unset.
+    #[must_use]
+    pub const fn preset(compat: Compat) -> Self {
+        match compat {
+            Compat::Native => Self {
+                enforce_tenant_quota: true,
+                batch_notifications: true,
+            },
+            Compat::Go => Self {
+                enforce_tenant_quota: false,
+                batch_notifications: false,
+            },
         }
     }
 }
@@ -237,6 +276,10 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error>
 /// it.
 #[derive(Clone, Debug)]
 pub struct SharedSettings {
+    /// The configured compat mode.
+    pub compat: Compat,
+    /// The compat-dependent shared options, resolved.
+    pub compat_options: SharedCompatOptions,
     /// Request limits of the HTTP adapters.
     pub limits: RequestLimits,
     /// Headers captured at batch creation that the worker forwards.
@@ -268,6 +311,9 @@ pub struct ServiceSettings {
     pub tables: SchemaTables,
     /// Bytes every tenant may store; fits an `i64`.
     pub tenant_quota_bytes: u64,
+    /// Whether the batch catalog sends `NOTIFY` on creates and
+    /// cancellation requests.
+    pub batch_notifications: bool,
     /// Files service limits.
     pub file_service: FileServiceConfig,
     /// Batch service limits.
@@ -333,6 +379,23 @@ impl SharedConfig {
         })
     }
 
+    /// The compat-dependent shared options: each one's configured value, or
+    /// the [`Self::compat`] preset when it is unset.
+    #[must_use]
+    pub fn compat_options(&self) -> SharedCompatOptions {
+        let preset = SharedCompatOptions::preset(self.compat);
+        SharedCompatOptions {
+            enforce_tenant_quota: self
+                .files
+                .enforce_tenant_quota
+                .unwrap_or(preset.enforce_tenant_quota),
+            batch_notifications: self
+                .batches
+                .notifications
+                .unwrap_or(preset.batch_notifications),
+        }
+    }
+
     /// Check the shared sections and the `api` request limits, and derive
     /// the typed settings.
     ///
@@ -352,7 +415,10 @@ impl SharedConfig {
             StoreConfig::Gcs(settings) => settings.validate().map_err(SharedConfigError::Store)?,
         }
         let tables = self.tables()?;
-        let file_service = self.files.service_config();
+        let compat_options = self.compat_options();
+        let file_service = self
+            .files
+            .service_config(compat_options.enforce_tenant_quota);
         file_service.validate().map_err(SharedConfigError::Files)?;
         if i64::try_from(self.files.tenant_quota_bytes).is_err() {
             return Err(SharedConfigError::TenantQuotaTooLarge(
@@ -375,6 +441,8 @@ impl SharedConfig {
         };
         let pass_through_headers = validate_api_settings(&api_settings)?;
         Ok(SharedSettings {
+            compat: self.compat,
+            compat_options,
             limits: RequestLimits {
                 request_timeout: api.request_timeout,
                 max_json_body_bytes: api.max_json_body_bytes,
@@ -389,6 +457,7 @@ impl SharedConfig {
                 store: self.store.clone(),
                 tables,
                 tenant_quota_bytes: self.files.tenant_quota_bytes,
+                batch_notifications: compat_options.batch_notifications,
                 file_service,
                 batch_service,
                 api: api_settings,
@@ -430,8 +499,9 @@ impl TenancyConfig {
 }
 
 impl FilesConfig {
-    /// The Files service limits.
-    fn service_config(&self) -> FileServiceConfig {
+    /// The Files service limits, reserving tenant quota on upload when
+    /// `enforce_tenant_quota` is true.
+    fn service_config(&self, enforce_tenant_quota: bool) -> FileServiceConfig {
         FileServiceConfig {
             max_file_bytes: self.max_file_bytes,
             upload_timeout: self.upload_timeout,
@@ -441,6 +511,7 @@ impl FilesConfig {
             system_write_timeout: self.system_write_timeout,
             cleanup_lease: self.cleanup_lease,
             reap_batch_size: self.reap_batch_size,
+            enforce_tenant_quota,
         }
     }
 }
@@ -465,6 +536,7 @@ mod tests {
             service::ApiSettingsError,
         },
         batches::headers::AllowlistError,
+        compat::Compat,
         files::{service::default::FileServiceConfig, store::cloud::CloudStoreError},
         sealing::SealingSettings,
     };
@@ -475,8 +547,8 @@ mod tests {
     use crate::{
         secrets::SecretValue,
         sections::{
-            ApiLimits, BatchesConfig, FilesConfig, SharedConfig, SharedConfigError, SharedSettings,
-            StoreConfig, TenancyConfig, from_str,
+            ApiLimits, BatchesConfig, FilesConfig, SharedCompatOptions, SharedConfig,
+            SharedConfigError, SharedSettings, StoreConfig, TenancyConfig, from_str,
         },
     };
 
@@ -573,6 +645,9 @@ store: {filesystem: {root: /var/lib/bg}}
         );
         assert_eq!(shared.sealing, SealingSettings::default());
         assert!(shared.sealing.enabled);
+        assert_eq!(shared.compat, Compat::Native);
+        assert_eq!(shared.files.enforce_tenant_quota, None);
+        assert_eq!(shared.batches.notifications, None);
         assert_eq!(shared.postgres.ssl_mode, SslMode::VerifyFull);
         assert_eq!(shared.postgres.max_connections, 10);
 
@@ -609,8 +684,18 @@ store: {filesystem: {root: /var/lib/bg}}
                 .is_ok()
         );
         assert!(!settings.pass_through_headers.allows("authorization"));
+        assert_eq!(settings.compat, Compat::Native);
+        assert_eq!(
+            settings.compat_options,
+            SharedCompatOptions {
+                enforce_tenant_quota: true,
+                batch_notifications: true,
+            }
+        );
         let services = &settings.services;
         assert_eq!(services.file_service, FileServiceConfig::default());
+        assert!(services.file_service.enforce_tenant_quota);
+        assert!(services.batch_notifications);
         assert_eq!(services.tables.files.as_str(), "batch_gateway_files");
         assert_eq!(services.tables.batches.as_str(), "batch_gateway_batches");
         assert_eq!(services.tenant_quota_bytes, 10 * 1024 * 1024 * 1024);
@@ -633,6 +718,7 @@ store: {filesystem: {root: /var/lib/bg}}
         let (settings, tenancy) = validate(
             "
 api: {request_timeout: 5, max_json_body_bytes: 2048}
+compat: go
 tenancy: {header: X-MaaS-Username, default_tenant: anonymous}
 postgres:
   url: postgres://u:p@db/batch
@@ -651,6 +737,7 @@ files:
   table: f_table
   max_file_bytes: 1048576
   tenant_quota_bytes: 2097152
+  enforce_tenant_quota: true
   max_form_overhead_bytes: 1024
   upload_timeout: 10
   reconciliation_timeout: 0
@@ -666,6 +753,7 @@ batches:
   min_completion_window: 60
   max_completion_window: 86400
   pass_through_headers: [Authorization]
+  notifications: true
 sealing: {enabled: false, accept_plaintext: true}
 ",
         )
@@ -691,6 +779,11 @@ sealing: {enabled: false, accept_plaintext: true}
         assert_eq!(services.tables.files.as_str(), "f_table");
         assert_eq!(services.tables.batches.as_str(), "b_table");
         assert_eq!(services.tenant_quota_bytes, 2_097_152);
+        assert_eq!(settings.compat, Compat::Go);
+        assert!(
+            services.batch_notifications,
+            "set explicitly under compat go"
+        );
         assert_eq!(
             services.file_service,
             FileServiceConfig {
@@ -702,6 +795,7 @@ sealing: {enabled: false, accept_plaintext: true}
                 system_write_timeout: Duration::from_secs(30),
                 cleanup_lease: Duration::from_secs(40),
                 reap_batch_size: 50,
+                enforce_tenant_quota: true,
             }
         );
         assert_eq!(
@@ -744,8 +838,95 @@ sealing: {enabled: false, accept_plaintext: true}
     }
 
     #[test]
+    fn compat_presets_the_unset_options_and_explicit_values_win() {
+        let native = SharedCompatOptions {
+            enforce_tenant_quota: true,
+            batch_notifications: true,
+        };
+        let go = SharedCompatOptions {
+            enforce_tenant_quota: false,
+            batch_notifications: false,
+        };
+        assert_eq!(SharedCompatOptions::preset(Compat::Native), native);
+        assert_eq!(SharedCompatOptions::preset(Compat::Go), go);
+        let cases = [
+            ("", Compat::Native, native),
+            ("compat: native\n", Compat::Native, native),
+            ("compat: go\n", Compat::Go, go),
+            (
+                "files: {enforce_tenant_quota: false}\n",
+                Compat::Native,
+                SharedCompatOptions {
+                    enforce_tenant_quota: false,
+                    ..native
+                },
+            ),
+            (
+                "batches: {notifications: false}\n",
+                Compat::Native,
+                SharedCompatOptions {
+                    batch_notifications: false,
+                    ..native
+                },
+            ),
+            (
+                "compat: go\nfiles: {enforce_tenant_quota: true}\n",
+                Compat::Go,
+                SharedCompatOptions {
+                    enforce_tenant_quota: true,
+                    ..go
+                },
+            ),
+            (
+                "compat: go\nbatches: {notifications: true}\n",
+                Compat::Go,
+                SharedCompatOptions {
+                    batch_notifications: true,
+                    ..go
+                },
+            ),
+            (
+                "compat: go\nfiles: {enforce_tenant_quota: false}\nbatches: {notifications: false}\n",
+                Compat::Go,
+                go,
+            ),
+            (
+                "compat: native\nfiles: {enforce_tenant_quota: true}\nbatches: {notifications: true}\n",
+                Compat::Native,
+                native,
+            ),
+        ];
+        for (extra, compat, expected) in cases {
+            let document = parse(&format!("{MINIMAL}{extra}")).unwrap();
+            assert_eq!(document.shared.compat, compat, "{extra}");
+            assert_eq!(document.shared.compat_options(), expected, "{extra}");
+            let settings = document.shared.validate(&document.api).unwrap();
+            assert_eq!(settings.compat, compat, "{extra}");
+            assert_eq!(settings.compat_options, expected, "{extra}");
+            assert_eq!(
+                settings.services.file_service.enforce_tenant_quota, expected.enforce_tenant_quota,
+                "{extra}"
+            );
+            assert_eq!(
+                settings.services.batch_notifications, expected.batch_notifications,
+                "{extra}"
+            );
+            assert_eq!(
+                settings.services.tenant_quota_bytes,
+                10 * 1024 * 1024 * 1024,
+                "the limit is kept when the quota is not enforced: {extra}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_keys_and_bad_shapes_are_rejected() {
         for yaml in [
+            format!("{MINIMAL}compat: Go\n"),
+            format!("{MINIMAL}compat: rust\n"),
+            format!("{MINIMAL}compat: {{mode: go}}\n"),
+            format!("{MINIMAL}files: {{enforce_tenant_quota: sometimes}}\n"),
+            format!("{MINIMAL}batches: {{notifications: 1}}\n"),
             format!("{MINIMAL}typo: 1\n"),
             format!("{MINIMAL}api: {{bogus: 1}}\n"),
             format!("{MINIMAL}tenancy: {{bogus: 1}}\n"),

@@ -13,7 +13,7 @@ from enum import StrEnum
 from gwbench.common import BENCH_DIR, CommandError, Json, log, sh, summarize
 from gwbench.env import K6_IMAGE
 from gwbench.plan import Plan
-from gwbench.stack import NETWORK, SIDES, Role, Side, SideName, Stack
+from gwbench.stack import IMAGE_SIDES, NETWORK, SIDES, Role, Side, SideName, Stack
 
 START_TIMEOUT_S = 120
 POLLER_READY_TIMEOUT_S = 60.0
@@ -133,7 +133,7 @@ def start_once(stack: Stack, side: Side, mode: Mode, rep: int) -> StartSample:
 def measure(stack: Stack, plan: Plan) -> dict[str, Json]:
     """Startup section of results.json."""
     samples: list[StartSample] = []
-    order = list(SIDES.values())
+    order = [SIDES[name] for name in IMAGE_SIDES]
     for rep in range(plan.startup_starts):
         sides = order if rep % 2 == 0 else list(reversed(order))
         for side in sides:
@@ -145,7 +145,7 @@ def measure(stack: Stack, plan: Plan) -> dict[str, Json]:
                     f"health {sample.health_ms:.0f} ms, ready {sample.ready_ms:.0f} ms ({sample.polls} polls)"
                 )
     results: dict[str, Json] = {}
-    for name in SIDES:
+    for name in IMAGE_SIDES:
         per_mode: dict[str, Json] = {}
         for mode in Mode:
             mine = [s for s in samples if s.side is name and s.mode is mode]

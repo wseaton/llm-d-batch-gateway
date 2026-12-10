@@ -28,6 +28,7 @@ use batch_gateway_core::{
         model::{BatchInfo, BatchStatus, RequestCounts},
         service::BatchService as _,
     },
+    compat::Compat,
     files::{
         contracts::FilePurpose,
         service::{FileService as _, FileServiceError, NewFileContent},
@@ -494,6 +495,56 @@ async fn invalid_input_fails(gateway: &Gateway, transport: &Transport, recorder:
     assert!(recorder.for_body(control_body.as_bytes()).is_empty());
     assert_eq!(worker.terminal("failed"), 4);
     worker.stop().await;
+}
+
+async fn invalid_input_stops_at_the_first_error_under_compat_go(
+    gateway: &Gateway,
+    transport: &Transport,
+    recorder: &Recorder,
+) {
+    let valid = chat("invalid go scenario valid line", 4);
+    let text = [
+        line("ok", &valid),
+        "{not json".to_owned(),
+        line("ok", &chat("invalid go scenario duplicate", 4)),
+        line("get", &valid).replace("\"POST\"", "\"GET\""),
+    ]
+    .join("\n");
+    for (name, recorded, expected) in [
+        ("invalid_go", None, vec![("invalid_json_line", Some(2))]),
+        (
+            "invalid_go_two",
+            Some(2),
+            vec![
+                ("invalid_json_line", Some(2)),
+                ("duplicate_custom_id", Some(3)),
+            ],
+        ),
+    ] {
+        let mut scenario = gateway.scenario(name, transport).await;
+        scenario.compat = Compat::Go;
+        if let Some(recorded) = recorded {
+            scenario.config["ingest"] = serde_json::json!({"max_recorded_errors": recorded});
+        }
+        let created = scenario
+            .create(&text, "24h", PassThroughHeaders::default())
+            .await;
+        let worker = scenario.worker().await;
+        let batch = scenario.terminal(&created.id, WAIT).await;
+        assert_eq!(batch.status, BatchStatus::Failed, "{name}");
+        assert_eq!(
+            batch
+                .errors
+                .iter()
+                .map(|e| (e.code.as_str(), e.line))
+                .collect::<Vec<_>>(),
+            expected,
+            "{name}: {:?}",
+            batch.errors
+        );
+        worker.stop().await;
+    }
+    assert!(recorder.for_body(valid.as_bytes()).is_empty());
 }
 
 async fn unknown_models_go_to_the_error_file(
@@ -1078,6 +1129,7 @@ async fn batches_run_end_to_end_on_both_transports() {
     tokio::join!(
         happy_path(&gateway, &redis, &recorder, "redis"),
         invalid_input_fails(&gateway, &redis, &recorder),
+        invalid_input_stops_at_the_first_error_under_compat_go(&gateway, &redis, &recorder),
         unknown_models_go_to_the_error_file(&gateway, &redis, &recorder, "redis"),
         cancel_mid_flight(&gateway, &redis, &recorder, "redis"),
         short_windows_expire(&gateway, &redis),

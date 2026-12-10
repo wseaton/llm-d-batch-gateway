@@ -31,13 +31,13 @@ from gwbench.common import REPO_DIR, CommandError, Json, log, sh, summarize, wri
 from gwbench.env import K6_IMAGE
 from gwbench.kube import Reading, public_context
 from gwbench.plan import LARGE_FILE_BYTES, SMALL_FILE_BYTES, Plan
-from gwbench.stack import Role, SideName
+from gwbench.stack import IMAGE_SIDES, Role, SideName, rotated
 from gwbench.startup import Mode
 
 LOADGEN = ("bench-loadgen", "k6")
 CAVEAT = (
     "Shared multi-tenant cluster: other tenants' workloads run on the same nodes and network, so expect noise. "
-    "The gateways of both sides share one node ({gateway}); the load generator runs on another node "
+    "The gateways of every side share one node ({gateway}); the load generator runs on another node "
     "({loadgen}); dependencies run on neither. Results are absolute numbers for this hardware, not a general verdict."
 )
 RESOURCE_METHOD = (
@@ -68,8 +68,8 @@ API_METHOD = (
     "k6 ({image}) runs in a pod (8 CPUs, 4 GiB, Guaranteed QoS) on its own node and reaches each side's "
     "API Service (two pods behind kube-proxy; k6 keeps connections alive, so low concurrency may use one pod). "
     "Scenarios, warm-up, duration, seeding and metrics are those of the local bench (k6/api.js), run with "
-    "`kubectl exec`; only the k6 summary crosses the API server. Worker and gc of both sides are scaled to zero. "
-    "Both sides' API Deployments are restarted at the start of each operation; sides alternate first position. "
+    "`kubectl exec`; only the k6 summary crosses the API server. Worker and gc of every side are scaled to zero. "
+    "Every side's API Deployment is restarted at the start of each operation; sides take first position in turn. "
     "List calls use limit={limit}."
 )
 BATCH_METHOD = (
@@ -171,6 +171,7 @@ def environment(cluster: Cluster) -> dict[str, Json]:
             "go_release": {"tag": GO_RELEASE_TAG, "commit": go_commit, "chart": f"charts/batch-gateway at {GO_RELEASE_TAG}"},
             "rust": cluster.rust_image,
             "rust_chart": "rust/deploy/chart/batch-gateway in the work tree",
+            "rust_go": "the Rust image and chart with compat: go (difftest/bench/k8s/values/rust-go.yaml)",
             "load_generator": K6_IMAGE,
             "prober": PROBER_IMAGE,
         },
@@ -238,7 +239,7 @@ def manifest(cluster: Cluster, ref: str, authenticated: bool) -> dict[str, Json]
 def size(cluster: Cluster) -> dict[str, Json]:
     """Registry sizes of the images each side deploys."""
     result: dict[str, Json] = {}
-    for side in SIDES.values():
+    for side in (SIDES[name] for name in IMAGE_SIDES):
         refs = dict(GO_IMAGES) if side.name is SideName.GO else {"batch-gateway": cluster.rust_image}
         images: dict[str, Json] = {}
         unique: dict[str, int] = {}
@@ -289,7 +290,7 @@ def kubelet_view(pod: dict[str, Any], container: str) -> dict[str, Json]:
 def prober_start(cluster: Cluster, side: ClusterSide, mode: Mode, rep: int) -> dict[str, Json]:
     """One start of a prober pod."""
     if mode is Mode.COLD:
-        cluster.reset_database(side.startup_database)
+        cluster.reset_database(side.startup_db())
     name = f"bench-startup-{side.name.value}-{uuid.uuid4().hex[:6]}"
     workload = side.workloads[Role.API]
     template = cluster.kube.read_json("get", f"{workload.kind}/{workload.name}")["spec"]["template"]["spec"]
@@ -325,7 +326,7 @@ def startup(cluster: Cluster, plan: Plan) -> dict[str, Json]:
     """Startup section: rollout restarts (kubelet view) and prober pods (cold and warm)."""
     restarts: list[dict[str, Json]] = []
     probes: list[dict[str, Json]] = []
-    order = list(SIDES.values())
+    order = [SIDES[name] for name in IMAGE_SIDES]
     for rep in range(plan.startup_starts):
         for side in order if rep % 2 == 0 else list(reversed(order)):
             for mode in (Mode.COLD, Mode.WARM):
@@ -337,7 +338,7 @@ def startup(cluster: Cluster, plan: Plan) -> dict[str, Json]:
                 view = kubelet_view(pod, side.api_container)
                 restarts.append({"side": side.name.value, "rep": rep, **view})
     results: dict[str, Json] = {}
-    for name in SIDES:
+    for name in IMAGE_SIDES:
         per_mode: dict[str, Json] = {}
         for mode in Mode:
             mine = [s for s in probes if s["side"] == name.value and s["mode"] == mode.value]
@@ -398,7 +399,7 @@ def api(cluster: Cluster, plan: Plan, out_dir: Path) -> dict[str, Json]:
                 cluster.restart(side, Role.API)
             for rep in range(plan.api_reps):
                 for concurrency in plan.concurrency_for(op):
-                    order = list(SIDES.values()) if combo % 2 == 0 else list(reversed(SIDES.values()))
+                    order = rotated(list(SIDES.values()), combo)
                     combo += 1
                     for side in order:
                         key = RunKey(side=side.name, op=op, concurrency=concurrency, rep=rep)
@@ -550,7 +551,7 @@ def batch(cluster: Cluster, plan: Plan, out_dir: Path) -> dict[str, Json]:
     combo = 0
     for lines in plan.batch_sizes:
         for rep in range(plan.batch_runs):
-            order = list(SIDES.values()) if combo % 2 == 0 else list(reversed(SIDES.values()))
+            order = rotated(list(SIDES.values()), combo)
             combo += 1
             for side in order:
                 run = batch_run(cluster, side, lines, rep, plan, VCR_MODEL, "/v1/completions", 400)
@@ -576,7 +577,7 @@ def real_model(cluster: Cluster, plan: Plan, lines: int, runs_per_side: int, max
     labels = ",".join(f"{key}={value}" for key, value in json.loads(selector or "{}").items())
     vllm_nodes = sorted(set(cluster.kube.read("get", "pods", "-l", labels, "--field-selector=status.phase=Running", "-o", "jsonpath={.items[*].spec.nodeName}").split()))
     runs: list[BatchRun] = []
-    order = list(SIDES.values())
+    order = [SIDES[name] for name in IMAGE_SIDES]
     for rep in range(runs_per_side):
         for side in order if rep % 2 == 0 else list(reversed(order)):
             run = batch_run(cluster, side, lines, rep, plan, REAL_MODEL, "/v1/chat/completions", max_tokens)

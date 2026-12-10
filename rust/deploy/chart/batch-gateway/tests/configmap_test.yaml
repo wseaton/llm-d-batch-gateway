@@ -205,6 +205,71 @@ tests:
       - failedTemplate:
           errorMessage: "config.tracing is set from tracing and deployments.<name>.tracing; remove it from config"
 
+  - it: sets compat in every Deployment's config
+    set:
+      config.api: null
+      config.observability: null
+      config.sealing: null
+      config.worker.max_concurrent_batches: 4
+      compat: go
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            compat: go
+            roles:
+            - api
+            worker:
+              max_concurrent_batches: 4
+        documentIndex: 0
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            compat: go
+            roles:
+            - gc
+            worker:
+              max_concurrent_batches: 4
+        documentIndex: 1
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            compat: go
+            roles:
+            - worker
+            worker:
+              max_concurrent_batches: 4
+        documentIndex: 2
+
+  - it: leaves compat out when it is empty and keeps config.compat
+    set:
+      config.api: null
+      config.observability: null
+      config.sealing: null
+      config.compat: go
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            compat: go
+            roles:
+            - api
+        documentIndex: 0
+
+  - it: refuses compat in config as well as from compat
+    set:
+      compat: native
+      config.compat: go
+    asserts:
+      - failedTemplate:
+          errorMessage: "config.compat is set from compat; remove it from config"
+
+  - it: refuses an unknown compat mode
+    set:
+      compat: rust
+    asserts:
+      - failedTemplate: {}
+
   - it: refuses a ratio sampler without a ratio and always_on with one
     set:
       tracing.sampler.kind: ratio

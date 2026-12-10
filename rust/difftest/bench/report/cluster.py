@@ -6,16 +6,21 @@ from report import svg
 from report.doc import J, Document, Heading, Para, Raw, Table
 from report.sections import (
     LABELS,
+    MEASURED,
     SIDES,
-    STYLES,
+    VARIANT,
+    VARIANT_COLUMNS,
     api_section,
+    asymmetries_table,
     batch_section,
+    has_variant,
     mib,
     ratio,
     scaled,
     spread,
     startup_section,
     stat,
+    styles_for,
 )
 
 PREFIX = "cluster-"
@@ -83,13 +88,15 @@ def header(doc: Document, results: J) -> None:
     rows = [
         ["Kubernetes", environment["kubernetes_version"].text()],
         ["Namespace", environment["namespace"].text()],
-        ["Gateway node (both sides)", placement["gateway"].text()],
+        ["Gateway node (every side)", placement["gateway"].text()],
         ["Load generator node", placement["loadgen"].text()],
         ["Dependency nodes", ", ".join(f"{name}: {node.text()}" for name, node in placement["deps"].members())],
         ["Go", f"{environment['images']['go_release']['tag'].text()} (commit {environment['images']['go_release']['commit'].text()[:12]}), {environment['images']['go_release']['chart'].text()}"],
         ["Rust", f"{environment['images']['rust'].text()}, {environment['images']['rust_chart'].text()}"],
-        ["Bench source commit", environment["source"]["git_commit"].text()[:12]],
     ]
+    if environment["images"][VARIANT].present:
+        rows.append([LABELS[VARIANT], environment["images"][VARIANT].text()])
+    rows.append(["Bench source commit", environment["source"]["git_commit"].text()[:12]])
     doc.add(Table(["", ""], rows, numeric=False))
     node_rows = [
         [name, node["instance_type"].text(), node["gpu_class"].text("none"), node["cpu_model"].text(), node["cpu_capacity"].text(), node["memory_capacity"].text(), node["kernel"].text(), node["container_runtime"].text()]
@@ -100,14 +107,14 @@ def header(doc: Document, results: J) -> None:
     plan = run["plan"]
     doc.add(Table(["Plan setting", "Value"], [[key, value.text()] for key, value in plan.members()], numeric=False))
     limit_rows = []
-    for side in SIDES:
+    for side in (s for s in MEASURED if results["limits"][s].present):
         for role, spec in results["limits"][side].members():
             resources = spec["resources"]
             limit_rows.append([LABELS[side], role, spec["replicas"].text(), f"{resources['requests']['cpu'].text()} / {resources['requests']['memory'].text()}", f"{resources['limits']['cpu'].text()} / {resources['limits']['memory'].text()}"])
     doc.add(Table(["Side", "Role", "Replicas", "Requests (CPU / memory)", "Limits (CPU / memory)"], limit_rows, caption="Read from the live workloads", numeric=False))
     doc.add(Para(environment["resource_method"].text()))
     doc.add(Heading(3, "Known asymmetries on the cluster", f"{PREFIX}asymmetries"))
-    doc.add(Table(["Topic", "Difference"], [[a["topic"].text(), a["detail"].text()] for a in results["asymmetries"].arr()], numeric=False))
+    asymmetries_table(doc, results)
 
 
 def size(doc: Document, results: J) -> None:
@@ -127,7 +134,7 @@ def size(doc: Document, results: J) -> None:
     for side, value in (("go", go), ("rust", rust)):
         if value is not None:
             values[("All roles, distinct layers", LABELS[side])] = svg.Stat(value / 1024**2, value / 1024**2, value / 1024**2)
-    doc.add(Raw(svg.grouped_bars("Compressed bytes to pull every role (MiB)", ["All roles, distinct layers"], STYLES, values, "MiB", lambda v: f"{v:.1f}")))
+    doc.add(Raw(svg.grouped_bars("Compressed bytes to pull every role (MiB)", ["All roles, distinct layers"], styles_for(values), values, "MiB", lambda v: f"{v:.1f}")))
     doc.add(Table(["Measure", "Go", "Rust", "Rust / Go"], [["Compressed, all roles", mib(go), mib(rust), ratio(go, rust)]]))
 
 
@@ -137,22 +144,27 @@ def memory(doc: Document, results: J) -> None:
     if not any(source.present for _, source in sources):
         return
     doc.add(Heading(2, "Idle memory", f"{PREFIX}memory"))
+    variant = has_variant(results)
     rows = []
     values: dict[tuple[str, str], svg.Stat] = {}
     for label, source in sources:
         if not source.present:
             continue
         for role in ("api", "worker", "gc"):
-            go, rust = source["go"]["roles"][role], source["rust"]["roles"][role]
+            go, rust, rust_go = source["go"]["roles"][role], source["rust"]["roles"][role], source[VARIANT]["roles"][role]
             if not go.present:
                 continue
-            rows.append([label, role, go["pods"].text(), spread(go, mib), spread(rust, mib), ratio(go["median"].num(), rust["median"].num())])
-            for side, summary in (("Go", go), ("Rust", rust)):
+            cells = [label, role, go["pods"].text(), spread(go, mib), spread(rust, mib), ratio(go["median"].num(), rust["median"].num())]
+            if variant:
+                cells += [spread(rust_go, mib), ratio(go["median"].num(), rust_go["median"].num())]
+            rows.append(cells)
+            for side, summary in (("go", go), ("rust", rust), (VARIANT, rust_go)):
                 chart = stat(scaled(summary))
                 if chart is not None:
-                    values[(f"{role}, {label.split(' (')[0].lower()}", side)] = chart
-    doc.add(Raw(svg.grouped_bars("Idle working set per pod (MiB, cAdvisor)", list(dict.fromkeys(k[0] for k in values)), STYLES, values, "MiB", lambda v: f"{v:.1f}")))
-    doc.add(Table(["When", "Role", "Pods per side", "Go per pod", "Rust per pod", "Rust / Go"], rows, caption="Working set after the settle time; median over pods and samples (min to max, n)"))
+                    values[(f"{role}, {label.split(' (')[0].lower()}", LABELS[side])] = chart
+    doc.add(Raw(svg.grouped_bars("Idle working set per pod (MiB, cAdvisor)", list(dict.fromkeys(k[0] for k in values)), styles_for(values), values, "MiB", lambda v: f"{v:.1f}")))
+    variant_columns = [f"{VARIANT_COLUMNS[0]} per pod", VARIANT_COLUMNS[1]] if variant else []
+    doc.add(Table(["When", "Role", "Pods per side", "Go per pod", "Rust per pod", "Rust / Go", *variant_columns], rows, caption="Working set after the settle time; median over pods and samples (min to max, n)"))
 
 
 def rollouts(doc: Document, results: J) -> None:

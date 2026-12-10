@@ -34,6 +34,10 @@ diff-up-rust:
 diff-up-rust-sql:
     difftest/stack.sh up rust-sql
 
+# Like diff-up-rust, with the Rust gateway on `compat: go` (difftest/config/rust-gateway-compat-go.yaml).
+diff-up-rust-compat-go:
+    difftest/stack.sh up rust-compat-go
+
 # Like diff-up, with Vector recording the praxis filters of `just praxis-serve` (admin port 18281 on the host) as the right side.
 diff-up-praxis:
     DIFFTEST_RIGHT_KIND=praxis difftest/stack.sh up

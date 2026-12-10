@@ -60,6 +60,11 @@ up() {
             export DIFFTEST_RUST_CONFIG=rust-gateway-sql.yaml
             make_sealing_key
             ;;
+        rust-compat-go)
+            profiles+=(--profile rust)
+            export DIFFTEST_RUST_CONFIG=rust-gateway-compat-go.yaml
+            make_sealing_key
+            ;;
     esac
     reset_recordings
     compose ${profiles[@]+"${profiles[@]}"} build
@@ -77,7 +82,7 @@ case "${1:-}" in
     down) compose --profile rust --profile sql --profile metrics down --volumes --remove-orphans ;;
     logs) compose --profile rust --profile sql --profile metrics logs --follow --tail 200 "${2:?service name required}" ;;
     *)
-        echo "usage: stack.sh up [rust | rust-sql] | down | logs <service>" >&2
+        echo "usage: stack.sh up [rust | rust-sql | rust-compat-go] | down | logs <service>" >&2
         exit 2
         ;;
 esac

@@ -19,6 +19,7 @@ What each section needs decided. Everything not named here has a usable default.
 | Section | Decide |
 |---|---|
 | `roles` | Which of `api`, `worker`, `gc` this process runs. `worker` requires a `worker` section. |
+| `compat` | `native` (default) or `go`; see [Go compatibility](#go-compatibility). |
 | `api` | `listen`; `request_timeout` (408 past it, uploads excepted); `max_json_body_bytes`; `shutdown_delay` and `shutdown_timeout` against the orchestrator's grace period; `connections` and `tls` (below). |
 | `observability` | `listen` (must differ from `api.listen`); `readiness_timeout`. |
 | `tenancy` | `header` (default `X-MaaS-Username`) set by the trusted proxy in front of the gateway, and `proxy_token_header` (default `X-Gateway-Token`) carrying the proxy's shared token, read from `BATCH_GATEWAY_PROXY_TOKEN` or `BATCH_GATEWAY_PROXY_TOKEN_FILE` and required by the api role. Leave `default_tenant` unset unless every request without the header may share one tenant; setting it turns the token check off. |
@@ -30,6 +31,48 @@ What each section needs decided. Everything not named here has a usable default.
 | `worker` | `routing` (a queue for every model served), `transport` (kind, URL, `result_queue`), `max_concurrent_batches`, `ingest.max_lines`, `results.spill_threshold_bytes`, `output.default_expires_after_seconds` (default 90 days; 0 or less never expires). `batch_notifications` (default on) and, on `sql`, `transport.result_notifications` (default off) add Postgres `LISTEN` sessions that cut claim, cancel and result latency below the poll intervals. |
 | `logging`, `tracing` | `format` (`json` or `text`), `level` (`RUST_LOG` replaces it); `otlp_endpoint`, `service_name`, `sampler` (see [Tracing](#tracing)). |
 | `sealing` | Scheme and keys (see [Sealing keys](#sealing-keys)). |
+
+## Go compatibility
+
+The options below make the gateway do per request or per batch work the Go gateway does not, or
+have defaults that differ from Go's. Each has no fixed default: unset, it takes its `native`
+value, or its `go` value under `compat: go`, which is what the Go gateway does. A value set in
+the file wins under either mode, so `compat: go` plus one option set back to its `native` value
+measures that option's cost alone. Startup and `--check` log the mode and the resolved value of
+each option of the roles the process runs (`compat options`, and `worker compat options` with
+the worker role). The chart sets `compat` from its top-level `compat` value.
+
+| Option | `native` | `go` | Off or at its `go` value |
+|---|---|---|---|
+| `files.enforce_tenant_quota` | `true` | `false` | An upload takes no per-tenant advisory lock and reserves nothing. Usage is still appended to the [quota ledger](#storage-quota-ledger) at commit and purge, so turning enforcement back on starts from the right usage, but only reservations fold the ledger: it gains a row per upload and per purge until then. Lost: a tenant can store past `files.tenant_quota_bytes`. `files.max_file_bytes` still holds. |
+| `batches.notifications` | `true` | `false` | Batch create and cancel send no `pg_notify`, so their commits no longer serialize on the notification queue. Lost: a worker finds a new batch only at `worker.claim_interval_ms` and a cancellation only at `worker.lease_renew_interval_ms`. Set it with `worker.batch_notifications`: either one off leaves the other's work unused. |
+| `worker.batch_notifications` | `true` | `false` | No `LISTEN` session per worker process. Lost: the same latency as above. |
+| `worker.max_concurrent_batches` | `4` | `5` | Go's `num_workers`. |
+| `worker.claim_interval_ms` | `1000` | `5000` | Go's `poll_interval`. Fewer claim queries; a new batch waits longer to be claimed. |
+| `worker.lease_ttl_ms` | `60000` | `300000` | Go's 5 minute lease. A crashed worker's batches are taken over later. |
+| `worker.lease_renew_interval_ms` | `15000` | `120000` | Fewer renewals. Go renews at half the lease; this must be less than half. |
+| `worker.dispatch.trace_context_headers` | `true` | `false` | The trace context goes in llm-d-async `metadata` only, as in Go, not also copied into each request's `headers`. Lost: a consumer that reads only headers (llm-d-async without `OTEL_EXPORTER_OTLP_ENDPOINT` forwards headers but not metadata) gets no trace context. |
+| `worker.routing.fairness_id_from_tenant` | `true` | `false` | No `x-llm-d-inference-fairness-id`. Lost: the endpoint picker's flow control puts every tenant in one fairness queue. A client-sent value is still dropped (Go keeps it). |
+| `worker.ingest.max_recorded_errors` | `100` | `1` | Ingest stops at the first invalid line instead of validating the whole file. Lost: `errors` names only that line. The batch still fails with it recorded (Go records nothing). |
+| `gc.interval` | `60` | `3600` | Fewer gc passes. Expired and deleted files, abandoned uploads and stranded ledgers are cleaned up later, and deleted bytes stay in the store and count against the quota longer. |
+
+`compat: go` does not change:
+
+- **Wire format.** Ids, status codes, object fields, header names, span names and the other
+  client-visible differences in [known-gaps.md](known-gaps.md#behaviour-differences-from-the-go-gateway).
+- **Sealing.** Pass-through headers are sealed unless `sealing.enabled: false`; Go stores them in
+  plaintext. Turning sealing off is a security decision left to that key.
+- **Timeouts.** `api.connections.header_read_timeout`, `api.shutdown_timeout`,
+  `files.upload_timeout`, `worker.results.receive_wait_ms` and `worker.poll_interval_ms` bound
+  waiting rather than add work; their Go counterparts are not the same knobs.
+- **Work Rust needs for its guarantees.** Deleting a file marks it and the gc role deletes the
+  bytes, so a crash cannot leave bytes without a row. Every line is recorded in the ledger with
+  its request id before it is submitted, and each result in the ledger, so a takeover never
+  submits or writes a line twice. An upload is a pending row before it is a file, so an
+  abandoned upload is found and reclaimed. A batch copies its input file, as Go copies it to
+  local disk. None of these has an option.
+- **`worker.dispatch.max_submit_attempts`.** Go fails a line on the first refused submit;
+  setting this to 1 would also fail lines resubmitted after a takeover.
 
 ## Secrets
 
@@ -303,7 +346,7 @@ Transport requirements:
   `worker.transport.result_notifications`, one more to the transport database. Budget the
   server's `max_connections` for every replica plus the llm-d-async processor.
 - Batch create and cancel run `pg_notify` in their transactions, whether or not a worker
-  listens. Postgres takes a database-wide lock on its notification queue while such a
+  listens, unless `batches.notifications` is off. Postgres takes a database-wide lock on its notification queue while such a
   transaction commits, so their commits are serialized with each other (not with other
   transactions). A connection pooler in transaction mode must not sit
   between the worker and Postgres, since `LISTEN` needs a session.

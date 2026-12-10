@@ -219,11 +219,13 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
             .map_err(StartupError::Services)
     };
     let worker = match (&validated.worker, &worker_catalog, &sealer) {
-        (Some(worker_config), Some(catalog), Some(sealer)) => {
+        (Some(validated_worker), Some(catalog), Some(sealer)) => {
             let worker_metrics = WorkerMetrics::new(metrics.registry())
                 .map_err(|error| StartupError::Metrics(MetricsError(error)))?;
             let signals = BatchSignals::new();
-            let signal_source: Option<Box<dyn SignalSource>> = if worker_config.batch_notifications
+            let signal_source: Option<Box<dyn SignalSource>> = if validated_worker
+                .options()
+                .batch_notifications
             {
                 Some(Box::new(
                     BatchListener::start(&services.db.pool().connect_options(), signals.clone())
@@ -233,7 +235,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
                 None
             };
             let worker = Worker::start(
-                worker_config,
+                validated_worker,
                 WorkerDeps {
                     ownership: Box::new(catalog.clone()),
                     ledger: Box::new(catalog.clone()),
@@ -307,7 +309,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
     }
     if config.roles.contains(&Role::Gc) {
         let files = files_of(StoreComponent::GarbageCollector)?;
-        let mut gc = Gc::new(config.gc.interval, metrics.clone());
+        let mut gc = Gc::new(validated.gc_interval, metrics.clone());
         gc.register(Box::new(FileSweep(files.clone())));
         if let (Some(settings), Some(catalog)) = (&validated.worker_gc, &worker_catalog) {
             let spill = SpillStore::new(object_store, &settings.spill_prefix)

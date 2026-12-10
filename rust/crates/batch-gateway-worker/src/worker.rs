@@ -20,7 +20,7 @@ use tracing::Instrument as _;
 
 use crate::{
     batch, collector,
-    config::{ConfigError, Settings, WorkerConfig},
+    config::{ConfigError, Settings, ValidatedWorker},
     metrics::{Counter, Executions, Listener, WorkerMetrics},
     routing::Router,
     spill::SpillStore,
@@ -116,15 +116,16 @@ impl std::fmt::Debug for Worker {
 }
 
 impl Worker {
-    /// Validate `config`, draw a worker ID and open the producers.
+    /// Draw a worker ID and open the producers of the validated `worker`.
     ///
     /// # Errors
     ///
-    /// Returns [`WorkerError`] for an invalid configuration, an unreachable
+    /// Returns [`WorkerError`] for an invalid spill prefix, an unreachable
     /// transport or a failed random source.
-    pub async fn start(config: &WorkerConfig, deps: WorkerDeps) -> Result<Self, WorkerError> {
-        let settings = config.settings()?;
-        let router = Router::new(&config.routing);
+    pub async fn start(worker: &ValidatedWorker, deps: WorkerDeps) -> Result<Self, WorkerError> {
+        let config = worker.config();
+        let settings = worker.settings().clone();
+        let router = Router::new(&config.routing, settings.fairness_id_from_tenant);
         let spill = SpillStore::new(deps.spill_store, &config.results.spill_prefix)?;
         let transports = Transports::open(&config.transport, router.queues()).await?;
         let random = OpensslRandom;

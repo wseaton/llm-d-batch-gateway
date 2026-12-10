@@ -1,0 +1,58 @@
+compat: go
+
+roles: [gc]
+
+api:
+  listen: 0.0.0.0:8000
+  shutdown_delay: 0
+
+observability:
+  listen: 0.0.0.0:9090
+
+tenancy:
+  header: X-MaaS-Username
+  default_tenant: default
+
+postgres:
+  url: postgres://difftest@postgres:5432/rust_go_gateway
+  ssl_mode: disable
+
+store:
+  s3:
+    bucket: rust-go-gateway
+    endpoint: http://seaweedfs:8333
+    region: us-east-1
+    allow_http: true
+    access_key_id: difftest
+    secret_access_key: difftest
+
+files:
+  max_file_bytes: 4194304
+  default_expires_after: 86400
+
+worker:
+  max_concurrent_batches: 4
+  claim_interval_ms: 2000
+  poll_interval_ms: 500
+  ingest:
+    max_lines: 10000
+  output:
+    default_expires_after_seconds: 86400
+  routing:
+    models:
+      difftest-model:
+        queue: difftest:rust-go:requests
+  transport:
+    kind: redis
+    url: redis://redis:6379/0
+    result_queue: difftest:rust-go:results
+
+logging:
+  format: text
+
+sealing:
+  symmetric:
+    active_key: difftest
+    keys:
+      - id: difftest
+        file: /etc/batch-gateway/sealing.key

@@ -3,12 +3,14 @@
 # Published ports come from the DIFFTEST_*_PORT variables that run.sh sets
 # (28xxx), so this stack runs next to the difftest stack on 18xxx.
 #
-# Both gateways run one container per role with the same limits per role:
-#   api     go-apiserver   | rust-gateway  (roles: [api])
-#   worker  go-processor   | rust-worker   (roles: [worker])
-#   gc      go-gc          | rust-gc       (roles: [gc])
-# rust-migrate applies the Rust schema migrations once before the Rust roles
-# start; the Go services create their schema themselves.
+# Every side runs one container per role with the same limits per role:
+#   api     go-apiserver   | rust-gateway  | rust-go-gateway  (roles: [api])
+#   worker  go-processor   | rust-worker   | rust-go-worker   (roles: [worker])
+#   gc      go-gc          | rust-gc       | rust-go-gc       (roles: [gc])
+# The rust-go services run the Rust image with `compat: go` on their own
+# database, bucket and queues. rust-migrate and rust-go-migrate apply the Rust
+# schema migrations once before their roles start; the Go services create
+# their schema themselves.
 
 x-api-limits: &api-limits
   cpus: 2
@@ -43,6 +45,18 @@ x-rust-role: &rust-role
       condition: service_completed_successfully
 
 services:
+  postgres:
+    volumes:
+      - ./bench/config/postgres-init.sql:/docker-entrypoint-initdb.d/bench.sql:ro
+
+  s3-init:
+    command:
+      - >-
+        for bucket in go-gateway rust-gateway rust-go-gateway; do
+        code=$$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://seaweedfs:8333/$$bucket");
+        case "$$code" in 200|409) ;; *) echo "create bucket $$bucket: HTTP $$code"; exit 1 ;; esac;
+        done
+
   vcr:
     environment:
       MOCK_TTFT_MS: "0"
@@ -102,4 +116,51 @@ services:
     <<: [*rust-role, *gc-limits]
     volumes:
       - ./bench/config/rust/gc.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro
+
+  rust-go-migrate:
+    profiles: [rust]
+    image: ${BENCH_RUST_IMAGE:?set by bench/run.sh}
+    pull_policy: missing
+    command: ["--config", "/etc/batch-gateway/config.yaml", "migrate"]
+    environment:
+      RUST_LOG: ${BENCH_RUST_LOG:-info}
+    volumes:
+      - ./bench/config/rust-go/api.yaml:/etc/batch-gateway/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  rust-go-gateway:
+    <<: [*rust-role, *api-limits]
+    depends_on: &rust-go-depends
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+      rust-go-migrate:
+        condition: service_completed_successfully
+    volumes:
+      - ./bench/config/rust-go/api.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro
+    ports:
+      - "127.0.0.1:${BENCH_RUST_GO_PORT:-28280}:8000"
+      - "127.0.0.1:${BENCH_RUST_GO_OBS_PORT:-28281}:9090"
+
+  rust-go-worker:
+    <<: [*rust-role, *worker-limits]
+    depends_on: *rust-go-depends
+    volumes:
+      - ./bench/config/rust-go/worker.yaml:/etc/batch-gateway/config.yaml:ro
+      - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro
+    ports:
+      - "127.0.0.1:${BENCH_RUST_GO_WORKER_OBS_PORT:-28291}:9090"
+
+  rust-go-gc:
+    <<: [*rust-role, *gc-limits]
+    depends_on: *rust-go-depends
+    volumes:
+      - ./bench/config/rust-go/gc.yaml:/etc/batch-gateway/config.yaml:ro
       - ../target/bench/sealing.key:/etc/batch-gateway/sealing.key:ro

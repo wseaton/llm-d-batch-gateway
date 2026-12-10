@@ -191,9 +191,11 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .map_err(|e| c.backend_error(&e))?;
     if let Some(row) = inserted {
         let record = record_from_row(&row)?;
-        notify(&mut tx, CREATED_CHANNEL, &record.id)
-            .await
-            .map_err(|e| c.backend_error(&e))?;
+        if c.notifications {
+            notify(&mut tx, CREATED_CHANNEL, &record.id)
+                .await
+                .map_err(|e| c.backend_error(&e))?;
+        }
         tx.commit().await.map_err(|e| c.backend_error(&e))?;
         return Ok(Ok(record));
     }
@@ -354,7 +356,7 @@ pub(crate) async fn request_cancel_once(
         }
     };
     let record = record_from_row(&row)?;
-    if notifies && record.status == BatchStatus::Cancelling {
+    if c.notifications && notifies && record.status == BatchStatus::Cancelling {
         notify(&mut tx, CANCELLED_CHANNEL, &record.id)
             .await
             .map_err(|e| c.backend_error(&e))?;

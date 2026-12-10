@@ -62,6 +62,11 @@ pub struct FileServiceConfig {
     pub cleanup_lease: Duration,
     /// Most rows each reaper step handles per pass.
     pub reap_batch_size: u32,
+    /// Whether a client upload reserves capacity against its tenant's
+    /// quota before any byte is written. When false a client upload is
+    /// charged to its tenant on completion like a system-created file, with
+    /// no quota lock and no limit.
+    pub enforce_tenant_quota: bool,
 }
 
 impl Default for FileServiceConfig {
@@ -75,6 +80,7 @@ impl Default for FileServiceConfig {
             system_write_timeout: DEFAULT_SYSTEM_WRITE_TIMEOUT,
             cleanup_lease: Duration::from_secs(5 * 60),
             reap_batch_size: 100,
+            enforce_tenant_quota: true,
         }
     }
 }
@@ -126,6 +132,8 @@ pub(crate) struct WriteLimits {
 pub(crate) struct UploadLimits {
     /// Maximum size of one client-uploaded file in bytes.
     pub(crate) max_file_bytes: u64,
+    /// Whether client uploads reserve tenant quota.
+    pub(crate) enforce_tenant_quota: bool,
     /// Deadlines of client uploads.
     pub(crate) client: WriteLimits,
     /// Deadlines of system-created files.
@@ -189,6 +197,7 @@ impl FileServiceConfig {
         };
         Ok(UploadLimits {
             max_file_bytes: self.max_file_bytes,
+            enforce_tenant_quota: self.enforce_tenant_quota,
             client: WriteLimits {
                 write_timeout: self.upload_timeout,
                 reconciliation_timeout: self.reconciliation_timeout,
@@ -458,6 +467,7 @@ mod tests {
             system_write_timeout: Duration::from_secs(600),
             cleanup_lease: Duration::from_secs(60),
             reap_batch_size: 10,
+            enforce_tenant_quota: true,
         }
     }
 

@@ -15,7 +15,7 @@ use std::time::Duration;
 use batch_gateway_core::{
     batches::{
         catalog::{BatchCatalog as _, NewBatch},
-        model::BatchId,
+        model::{BatchId, BatchStatus},
         ownership::{BatchOwnership as _, WorkerId},
         signals::{BatchSignals, SignalSource as _},
     },
@@ -123,6 +123,36 @@ async fn create_and_cancel_notify_in_their_transactions() {
         [(CANCELLED_CHANNEL.to_owned(), bid(1).as_str().to_owned())],
         "only the move of a claimed batch to cancelling notifies, once; a never-claimed \
          batch is cancelled at once"
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_without_notifications_creates_and_cancels_silently() {
+    let pg = Postgres::start().await;
+    let (catalog, worker) = catalogs(&pg).await;
+    let catalog = catalog.with_notifications(false);
+    let mut listener = PgListener::connect_with(&pg.pool).await.unwrap();
+    listener
+        .listen_all([CREATED_CHANNEL, CANCELLED_CHANNEL])
+        .await
+        .unwrap();
+    let alice = owner("t1", "alice");
+    catalog.create(&new_batch(1, &alice)).await.unwrap();
+    let me = WorkerId::generate(&OpensslRandom).unwrap();
+    let claimed = worker.claim(&me, Duration::from_secs(60), 1).await.unwrap();
+    assert_eq!(claimed[0].info.id, bid(1));
+    let cancelling = catalog.request_cancel(&alice, &bid(1)).await.unwrap();
+    assert_eq!(
+        cancelling.map(|batch| batch.status),
+        Some(BatchStatus::Cancelling)
+    );
+    assert_eq!(drain(&mut listener, Duration::from_millis(300)).await, []);
+
+    let notifying = catalog.with_notifications(true);
+    notifying.create(&new_batch(2, &alice)).await.unwrap();
+    assert_eq!(
+        drain(&mut listener, Duration::from_millis(300)).await,
+        [(CREATED_CHANNEL.to_owned(), bid(2).as_str().to_owned())]
     );
 }
 

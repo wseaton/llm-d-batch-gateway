@@ -69,7 +69,8 @@ fn main() -> anyhow::Result<ExitCode> {
         telemetry::init_stderr(&config.logging, rust_log.as_deref()).context("set up logging")?;
         config
             .validate()
-            .with_context(|| format!("validate {}", args.config.display()))?;
+            .with_context(|| format!("validate {}", args.config.display()))?
+            .log_compat();
         app::preflight(&config).context("check the configuration")?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -116,6 +117,7 @@ async fn run(args: &Args, config: &Config) -> anyhow::Result<()> {
     let validated = config
         .validate()
         .with_context(|| format!("validate {}", args.config.display()))?;
+    validated.log_compat();
     let running = app::start(config, validated)
         .await
         .context("start batch-gateway")?;

@@ -32,7 +32,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--context", help="kube context (k8s target)")
     parser.add_argument("--namespace", help="namespace (k8s target)")
     parser.add_argument("--rust-image", help="Rust image reference, repo@sha256:... (k8s deploy and dry run)")
-    parser.add_argument("--gateway-node", help="node for every gateway pod of both sides (default: most free CPU)")
+    parser.add_argument("--gateway-node", help="node for every gateway pod of every side (default: most free CPU)")
     parser.add_argument("--loadgen-node", help="node for the load generator (default: most free CPU after the gateway node)")
     parser.add_argument("--dry-run", action="store_true", help="k8s: render every manifest and validate it client-side; change nothing")
     parser.add_argument("--real-model-lines", type=int, default=200)
@@ -303,7 +303,7 @@ def previous_cluster_results(path: Path, plan: Plan) -> dict[str, Json] | None:
 
 
 def stop_background(stack: Stack) -> None:
-    """Stop worker and gc containers of both sides."""
+    """Stop worker and gc containers of every side."""
     stack.stop(*(side.services[role] for side in SIDES.values() for role in (Role.WORKER, Role.GC)))
 
 

@@ -808,6 +808,104 @@ fn check_validates_the_configuration_and_exits() {
     );
 }
 
+#[test]
+fn check_logs_the_compat_mode_and_the_resolved_options() {
+    let dir = TempDir::new();
+    let valid = config_text(
+        "postgres://u:p@127.0.0.1:1/x",
+        dir.path(),
+        &Options::default(),
+    )
+    .replace("roles: [api]", "roles: [api, worker]")
+    .replace("gc:\n  interval: 1\n", "");
+    let worker = "worker:\n  routing: {models: {m: {queue: q}}}\n  transport: {kind: redis, url: redis://r, result_queue: r}\n";
+    let stderr = |text: &str| {
+        let output = run_binary(text, &["--check"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let contains_all = |log: &str, fields: &[&str]| {
+        for field in fields {
+            assert!(log.contains(field), "{field} not in {log}");
+        }
+    };
+
+    let native = stderr(&format!("{valid}{worker}"));
+    contains_all(
+        &native,
+        &[
+            "compat options",
+            "compat=native",
+            "files.enforce_tenant_quota=true",
+            "batches.notifications=true",
+            "gc.interval_s=60",
+            "worker.max_concurrent_batches=4",
+            "worker.claim_interval_ms=1000",
+            "worker.lease_ttl_ms=60000",
+            "worker.lease_renew_interval_ms=15000",
+            "worker.batch_notifications=true",
+            "worker.dispatch.trace_context_headers=true",
+            "worker.routing.fairness_id_from_tenant=true",
+            "worker.ingest.max_recorded_errors=100",
+        ],
+    );
+
+    let go = stderr(&format!("compat: go\n{valid}{worker}"));
+    contains_all(
+        &go,
+        &[
+            "compat=go",
+            "files.enforce_tenant_quota=false",
+            "batches.notifications=false",
+            "gc.interval_s=3600",
+            "worker.max_concurrent_batches=5",
+            "worker.claim_interval_ms=5000",
+            "worker.lease_ttl_ms=300000",
+            "worker.lease_renew_interval_ms=120000",
+            "worker.batch_notifications=false",
+            "worker.dispatch.trace_context_headers=false",
+            "worker.routing.fairness_id_from_tenant=false",
+            "worker.ingest.max_recorded_errors=1",
+        ],
+    );
+
+    let overridden = stderr(&format!(
+        "compat: go\ngc: {{interval: 7}}\n{}{worker}  max_concurrent_batches: 9\n  batch_notifications: true\n",
+        valid
+            .replace(
+                "  tenant_quota_bytes:",
+                "  enforce_tenant_quota: true\n  tenant_quota_bytes:"
+            )
+            .replace("batches:\n", "batches:\n  notifications: true\n")
+    ));
+    contains_all(
+        &overridden,
+        &[
+            "compat=go",
+            "files.enforce_tenant_quota=true",
+            "batches.notifications=true",
+            "gc.interval_s=7",
+            "worker.max_concurrent_batches=9",
+            "worker.batch_notifications=true",
+            "worker.lease_ttl_ms=300000",
+            "worker.dispatch.trace_context_headers=false",
+        ],
+    );
+
+    let api_only = stderr(&format!(
+        "compat: go\n{}",
+        valid.replace("[api, worker]", "[api]")
+    ));
+    contains_all(
+        &api_only,
+        &["compat=go", "files.enforce_tenant_quota=false"],
+    );
+    assert!(
+        !api_only.contains("worker compat options"),
+        "a process without the worker role logs no worker options: {api_only}"
+    );
+}
+
 /// Run `batch-gateway migrate` with `flags` against `text` and return the
 /// exit code and standard output.
 fn migrate(text: &str, flags: &[&str]) -> (Option<i32>, String) {

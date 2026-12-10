@@ -28,7 +28,7 @@ use batch_gateway_core::{
     owner::StateOwner,
     pagination::SortOrder,
 };
-use batch_gateway_postgres::files::PostgresFileCatalog;
+use batch_gateway_postgres::files::{PostgresFileCatalog, QUOTA_LOCK_SQL};
 use bytes::Bytes;
 use common::{Postgres, TempDir, owner, seaweedfs};
 use futures::{
@@ -787,6 +787,94 @@ async fn worker_output_ignores_the_file_size_cap() {
         assert_eq!(h.download(&alice, &info.id).await.unwrap(), vec![b'o'; 100]);
     }
     assert_eq!(h.pg.usage(&h.catalog, "t1").await, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unenforced_quota_reserves_nothing_takes_no_lock_and_still_caps_files() {
+    let unenforced = FileServiceConfig {
+        enforce_tenant_quota: false,
+        ..config(16)
+    };
+    let h = Harness::new(10, unenforced).await;
+    let alice = owner("t1", "alice");
+    let mut held = h.pg.pool.begin().await.unwrap();
+    sqlx::query(QUOTA_LOCK_SQL)
+        .bind(h.catalog.table().as_str())
+        .bind("t1")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let mut session = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.service.begin_upload(&alice, "big.jsonl".to_owned(), None),
+    )
+    .await
+    .expect("an upload without quota must not wait on the tenant lock")
+    .unwrap();
+    session
+        .write_chunk(Bytes::from(vec![b'a'; 12]))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.pg.usage(&h.catalog, "t1").await,
+        0,
+        "nothing is reserved while the upload runs"
+    );
+    let first = session
+        .finish(FileUploadMetadata {
+            purpose: UploadPurpose::Batch,
+            expires_after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.bytes, 12, "past the tenant limit of 10");
+    let second = h
+        .upload(&alice, &[&[b'b'; 16]], UploadPurpose::Batch, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.download(&alice, &second.id).await.unwrap(),
+        vec![b'b'; 16]
+    );
+    assert_eq!(
+        h.pg.usage(&h.catalog, "t1").await,
+        28,
+        "completions still charge the usage ledger"
+    );
+    assert!(matches!(
+        h.upload(&alice, &[&[b'c'; 17]], UploadPurpose::Batch, None)
+            .await,
+        Err(FileServiceError::UploadTooLarge)
+    ));
+    let mut hinted = h
+        .service
+        .begin_upload(&alice, "f".to_owned(), Some(4))
+        .await
+        .unwrap();
+    assert!(matches!(
+        hinted.write_chunk(Bytes::from_static(b"12345")).await,
+        Err(FileServiceError::UploadTooLarge)
+    ));
+    held.rollback().await.unwrap();
+
+    let enforced = DefaultFileService::new(
+        h.catalog.clone(),
+        h.store.clone(),
+        OpensslRandom,
+        config(16),
+    )
+    .unwrap();
+    let mut over = enforced
+        .begin_upload(&alice, "f".to_owned(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        over.write_chunk(Bytes::from_static(b"x")).await,
+        Err(FileServiceError::QuotaExceeded)
+    ));
+    h.service.delete(&alice, &first.id).await.unwrap();
+    h.service.reap_once().await.unwrap();
+    assert_eq!(h.pg.usage(&h.catalog, "t1").await, 16);
 }
 
 #[tokio::test]

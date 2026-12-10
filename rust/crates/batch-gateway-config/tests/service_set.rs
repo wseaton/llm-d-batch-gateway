@@ -16,13 +16,18 @@ use batch_gateway_config::{
 };
 use batch_gateway_core::{
     api::owner::Tenancy,
+    batches::signals::{BatchSignals, SignalSource as _},
     files::{
         contracts::{FilePurpose, UploadPurpose},
-        model::FileUploadMetadata,
-        service::FileService as _,
+        model::{FileInfo, FileUploadMetadata},
+        service::{FileService as _, FileServiceError},
     },
+    owner::StateOwner,
 };
-use batch_gateway_postgres::migrations::{self, SchemaCheckError};
+use batch_gateway_postgres::{
+    batches::notify::BatchListener,
+    migrations::{self, SchemaCheckError},
+};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use serde::Deserialize;
@@ -249,4 +254,127 @@ async fn an_unreachable_database_fails_the_start() {
     assert!(matches!(error, ServiceSetError::Postgres(_)), "{error:?}");
     let message = format!("{error:?}");
     assert!(!message.contains("secret"), "{message}");
+}
+
+/// Upload `content` as a batch input through `services`, returning the
+/// upload result.
+async fn upload(
+    services: &ServiceSet,
+    owner: &StateOwner,
+    content: &'static [u8],
+) -> Result<FileInfo, FileServiceError> {
+    let mut session = services
+        .files
+        .begin_upload(owner, "input.jsonl".to_owned(), None)
+        .await?;
+    session.write_chunk(Bytes::from_static(content)).await?;
+    session
+        .finish(FileUploadMetadata {
+            purpose: UploadPurpose::Batch,
+            expires_after: None,
+        })
+        .await
+}
+
+/// Whether a creation hint reaches `signals` within a short wait after
+/// `create` runs.
+async fn hinted(signals: &BatchSignals, create: impl Future<Output = u16>) -> bool {
+    let mut created = signals.subscribe_created();
+    created.mark_seen();
+    assert_eq!(create.await, 200);
+    tokio::time::timeout(Duration::from_millis(700), created.wait())
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn compat_go_builds_services_without_quota_or_notifications_unless_set() {
+    let (_container, url) = postgres().await;
+    let root = TempDir::new("compat");
+    let yaml = |files: &str, batches: &str| {
+        format!(
+            "
+compat: go
+postgres: {{url: 'postgres://placeholder/db', ssl_mode: disable, acquire_timeout: 5}}
+store: {{filesystem: {{root: '{}'}}}}
+files: {{table: compat_files, tenant_quota_bytes: 4{files}}}
+batches: {{table: compat_batches{batches}}}
+sealing: {{enabled: false}}
+",
+            root.0.display(),
+        )
+    };
+    let env = [
+        ("BATCH_GATEWAY_POSTGRES_URL", url.as_str()),
+        ("BATCH_GATEWAY_PROXY_TOKEN", "proxy-token"),
+    ];
+    let (preset, tenancy) = settings(&yaml("", ""), &env);
+    assert!(!preset.compat_options.enforce_tenant_quota);
+    assert!(!preset.compat_options.batch_notifications);
+    let services = start(&preset).await;
+    let owner = tenancy
+        .resolve(&[
+            ("x-maas-username", b"acme".as_slice()),
+            ("x-gateway-token", b"proxy-token".as_slice()),
+        ])
+        .unwrap();
+    let content =
+        b"{\"custom_id\":\"1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{}}\n";
+    let input = upload(&services, &owner, content).await.unwrap();
+    assert_eq!(
+        input.bytes,
+        u64::try_from(content.len()).unwrap(),
+        "past the 4-byte tenant limit"
+    );
+    let signals = BatchSignals::new();
+    let listener =
+        BatchListener::start(&services.db.pool().connect_options(), signals.clone()).await;
+    let mut connected = listener.connected();
+    tokio::time::timeout(Duration::from_secs(10), connected.wait_for(|now| *now))
+        .await
+        .unwrap()
+        .unwrap();
+    let body = format!(
+        "{{\"input_file_id\":\"{}\",\"endpoint\":\"/v1/chat/completions\",\"completion_window\":\"24h\"}}",
+        input.id
+    );
+    let api = services
+        .api(preset.services.sealing.build().unwrap())
+        .unwrap();
+    assert!(
+        !hinted(&signals, async {
+            api.create_batch(&owner, body.as_bytes(), &[], None)
+                .await
+                .status
+        })
+        .await,
+        "compat go sends no NOTIFY on create"
+    );
+
+    let (explicit, _tenancy) = settings(
+        &yaml(", enforce_tenant_quota: true", ", notifications: true"),
+        &env,
+    );
+    assert!(explicit.compat_options.enforce_tenant_quota);
+    assert!(explicit.compat_options.batch_notifications);
+    let overridden = ServiceSet::start(&explicit.services).await.unwrap();
+    assert!(matches!(
+        upload(&overridden, &owner, content).await,
+        Err(FileServiceError::QuotaExceeded)
+    ));
+    let api = overridden
+        .api(explicit.services.sealing.build().unwrap())
+        .unwrap();
+    assert!(
+        hinted(&signals, async {
+            api.create_batch(&owner, body.as_bytes(), &[], None)
+                .await
+                .status
+        })
+        .await,
+        "an explicit batches.notifications: true notifies under compat go"
+    );
+    listener.close().await;
+    overridden.db.close().await;
+    services.db.close().await;
 }

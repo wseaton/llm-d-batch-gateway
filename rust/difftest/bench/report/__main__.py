@@ -36,13 +36,13 @@ CSS = """
 :root {
   color-scheme: light;
   --surface: #ffffff; --surface-2: #f6f6f6; --text: #191919; --text-2: #666666;
-  --rule: #dddddd; --grid: #e6e6e6; --go: #257de0; --rust: #f47230; --warn: #a15c00;
+  --rule: #dddddd; --grid: #e6e6e6; --go: #257de0; --rust: #f47230; --rust-go: #7b4fc4; --warn: #a15c00;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
     --surface: #191919; --surface-2: #232323; --text: #efefef; --text-2: #9c9c9c;
-    --rule: #3a3a3a; --grid: #303030; --go: #338ced; --rust: #e76624; --warn: #f2a600;
+    --rule: #3a3a3a; --grid: #303030; --go: #338ced; --rust: #e76624; --rust-go: #a07ee6; --warn: #f2a600;
   }
 }
 * { box-sizing: border-box; }
@@ -85,10 +85,11 @@ svg .point { fill: var(--surface); stroke: var(--text); stroke-width: 1; }
 svg .median { stroke: var(--text); stroke-width: 2; }
 svg .s-go { fill: var(--go); }
 svg .s-rust { fill: var(--rust); }
+svg .s-rust-go { fill: var(--rust-go); }
 svg .dot { stroke: var(--surface); stroke-width: 1; fill-opacity: 0.85; }
 .embedded { border-left: 3px solid var(--rule); padding-left: 16px; }
 @media print {
-  :root { --surface: #ffffff; --surface-2: #f3f3f3; --text: #000000; --text-2: #444444; --rule: #bbbbbb; --grid: #dddddd; --go: #257de0; --rust: #f47230; }
+  :root { --surface: #ffffff; --surface-2: #f3f3f3; --text: #000000; --text-2: #444444; --rule: #bbbbbb; --grid: #dddddd; --go: #257de0; --rust: #f47230; --rust-go: #7b4fc4; }
   body { font-size: 11pt; }
   main { max-width: none; padding: 0; }
   nav { display: none; }

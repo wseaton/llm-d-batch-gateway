@@ -80,14 +80,16 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
 - **Ids.** `file-<32 hex>`, `batch_<32 hex>` and `batch_req_<32 hex>` instead of UUID-based ids.
 - **Line-count validation at ingest.** An upload over `worker.ingest.max_lines` is stored and
   returned as a file; the batch that uses it fails with `too_many_lines` when a worker ingests
-  it. Go rejects such an upload with 400.
+  it. Go rejects such an upload with 400. Not an option: Go counts lines on upload, the Rust
+  worker counts them while it parses, so Go does the extra work here.
 - **Endpoint picker header names.** The worker sends `x-llm-d-inference-objective` and
   `x-llm-d-inference-fairness-id`; Go sends the legacy `x-gateway-inference-*` names, which the
   endpoint picker still reads after the new ones.
 - **Trace context.** The API stores its request span's context, parented on the client's
   `traceparent` when there is one; the Go API ignores an incoming `traceparent` and starts a new
   trace for every create. The worker sends the context in llm-d-async `metadata` (as Go does)
-  and also in the request `headers`. Span names: `POST /v1/batches` for the API (Go:
+  and also in the request `headers`; `worker.dispatch.trace_context_headers: false` (set by
+  `compat: go`) sends it in `metadata` only. Span names: `POST /v1/batches` for the API (Go:
   `api-create-batch`), then `process-batch` as in Go, with `dispatch` per chunk instead of Go's
   `ingest-and-plan` and `execute-job`.
 - **Bodies byte for byte.** Request and response bodies of batch lines are not re-encoded; Go
@@ -99,10 +101,12 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
   uploaded file reports `processed`, `error.param` names the parameter, unknown ids are
   `invalid_request_error`, and `cancelling_at` is kept on a cancelled batch.
 - **File deletion.** `DELETE /v1/files/{file_id}` marks the file; the gc role deletes its bytes
-  on its next pass. Go deletes the object in the request.
+  on its next pass. Go deletes the object in the request. Not an option: deleting in the request
+  could leave bytes without a row after a crash.
 - **Tenant quota.** Each tenant may store `files.tenant_quota_bytes` (default 10 GiB) across all
-  of its files; an upload past it gets 400 "File storage limit exceeded". Go has no quota. Set
-  the limit high to approximate Go.
+  of its files; an upload past it gets 400 "File storage limit exceeded". Go has no quota.
+  `files.enforce_tenant_quota: false` (set by `compat: go`) turns the quota and its per-tenant
+  lock off.
 - **Proxy token and tenant header.** As in Go, the tenant comes from `X-MaaS-Username` (last
   value wins) and the api role requires `X-Gateway-Token` to match the shared token in constant
   time; a missing or wrong token is 401 `authentication_error` "Missing or mismatched proxy
@@ -121,6 +125,8 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
   without `body.model` like any unrouted model (`model_not_found` in the error file, or
   `worker.routing.default_route`) where Go fails the batch. `body.stream: true` fails the batch
   in both, recorded in Rust as `stream_not_supported` with param `body.stream`.
+  `worker.ingest.max_recorded_errors: 1` (set by `compat: go`) stops at the first invalid line
+  as Go does, still recording it in `errors`.
 - **System prompt hash.** Lines are dispatched grouped by model, then by the FNV-32a hash of the
   first non-empty system message, with models in byte order of their names, as in Go. Lines
   sharing a model and hash keep input order; Go's unstable sort leaves their order unspecified.
@@ -169,12 +175,14 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
 - **Fairness header.** `worker.routing.fairness_id_from_tenant` defaults to on and replaces a
   client-sent `x-llm-d-inference-fairness-id`; Go's `send_fairness_header` defaults to off and
   keeps a client-sent value. This follows the flow-control work and may still change.
+  `compat: go` turns it off; a client-sent value is still dropped.
 - **Notifications.** A worker claims a new batch, and sees a cancellation, within milliseconds
   through Postgres `LISTEN`/`NOTIFY` (channels `batch_gateway_batch_created` and
   `batch_gateway_batch_cancelled`, sent in the API's transactions). Go polls only. Polling at
   `worker.claim_interval_ms` and `worker.lease_renew_interval_ms` remains the fallback, and
   `worker.batch_notifications: false` restores it alone
-  ([architecture.md](architecture.md#notifications)). With a worker running, a cancel sent right
+  ([architecture.md](architecture.md#notifications)); `batches.notifications: false` stops the
+  API sending them, and `compat: go` sets both. With a worker running, a cancel sent right
   after create therefore usually finds the batch claimed and answers `cancelling`, and the
   batch ends `cancelled`, possibly after a few lines ran; Go usually answers `cancelled` at once. The
   difftest runs with notifications off for that reason.
@@ -182,7 +190,9 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
 ### Operator differences
 
 - **Defaults.** Batch lease 60 s (Go 5 min); concurrent batches per worker 4 (Go 5); gc interval
-  60 s (Go 1 h); header read timeout 30 s (Go 10 s); shutdown timeout 30 s (Go 60 s); upload
+  60 s (Go 1 h); claim poll 1 s (Go 5 s). `compat: go` sets these four to Go's values
+  ([operations.md](operations.md#go-compatibility)), with lease renewal every 120 s. Not
+  covered by it: header read timeout 30 s (Go 10 s); shutdown timeout 30 s (Go 60 s); upload
   timeout 600 s (Go 900 s, so an upload taking between 10 and 15 minutes fails here); one
   observability port, 9090, for every role (Go 8081, 9090 and 9091). S3
   `virtual_hosted_style_request: false` means path style, the opposite sense of Go's

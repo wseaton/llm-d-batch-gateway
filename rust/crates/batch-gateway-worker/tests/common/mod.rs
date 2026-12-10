@@ -31,6 +31,7 @@ use batch_gateway_core::{
         },
         signals::{BatchSignals, SignalSource},
     },
+    compat::Compat,
     files::{
         contracts::UploadPurpose,
         model::{FileId, FileUploadMetadata},
@@ -560,6 +561,7 @@ impl Gateway {
             catalog,
             service,
             config,
+            compat: Compat::Native,
         }
     }
 
@@ -619,6 +621,8 @@ pub struct Scenario<'a> {
     pub catalog: PostgresWorkerCatalog,
     pub service: DefaultBatchService<PostgresBatchCatalog, Files>,
     pub config: serde_json::Value,
+    /// The compat mode the worker's configuration is resolved for.
+    pub compat: Compat,
 }
 
 /// A worker running in a task.
@@ -684,18 +688,20 @@ impl Scenario<'_> {
     /// adjusted by `adjust`, which runs again on every start attempt.
     pub async fn worker_with(&self, adjust: impl Fn(&mut WorkerDeps)) -> RunningWorker {
         let config: WorkerConfig = serde_json::from_value(self.config.clone()).unwrap();
+        let worker = config.validate(self.compat).unwrap();
         let registry = prometheus::Registry::new();
         let metrics = WorkerMetrics::new(&registry).unwrap();
         let deps = async || {
             let signals = BatchSignals::new();
-            let signal_source: Option<Box<dyn SignalSource>> = if config.batch_notifications {
-                Some(Box::new(
-                    BatchListener::start(&self.gateway.pool.connect_options(), signals.clone())
-                        .await,
-                ))
-            } else {
-                None
-            };
+            let signal_source: Option<Box<dyn SignalSource>> =
+                if worker.options().batch_notifications {
+                    Some(Box::new(
+                        BatchListener::start(&self.gateway.pool.connect_options(), signals.clone())
+                            .await,
+                    ))
+                } else {
+                    None
+                };
             let mut deps = WorkerDeps {
                 ownership: Box::new(self.catalog.clone()),
                 ledger: Box::new(self.catalog.clone()),
@@ -712,7 +718,7 @@ impl Scenario<'_> {
         };
         let mut attempts = 0;
         let worker = loop {
-            match Worker::start(&config, deps().await).await {
+            match Worker::start(&worker, deps().await).await {
                 Err(WorkerError::Transport(TransportError::Sql(
                     OpenError::SchemaMissing | OpenError::SchemaBehind { .. },
                 ))) if attempts < 100 && matches!(config.transport, TransportConfig::Sql(_)) => {

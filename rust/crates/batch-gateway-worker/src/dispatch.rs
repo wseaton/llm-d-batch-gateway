@@ -465,7 +465,9 @@ async fn chunk(
         context
             .router
             .apply_headers(route, run.owner.tenant_id(), &mut headers);
-        headers.extend(fields.clone());
+        if settings.trace_context_headers {
+            headers.extend(fields.clone());
+        }
         ready.push(Ready {
             ordinal: line.ordinal,
             request_id: line.request_id.clone(),

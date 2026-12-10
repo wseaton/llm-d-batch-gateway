@@ -107,7 +107,8 @@ impl ServiceSet {
         )
         .await
         .map_err(ServiceSetError::FileCatalog)?;
-        let batch_catalog = PostgresBatchCatalog::new(db.clone(), settings.tables.batches.clone());
+        let batch_catalog = PostgresBatchCatalog::new(db.clone(), settings.tables.batches.clone())
+            .with_notifications(settings.batch_notifications);
         let files = DefaultFileService::new(
             file_catalog.clone(),
             store.clone(),

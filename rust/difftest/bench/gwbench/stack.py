@@ -1,4 +1,4 @@
-"""The benchmark compose stack (project `difftest-bench`) and the two sides in it."""
+"""The benchmark compose stack (project `difftest-bench`) and the sides in it."""
 
 from __future__ import annotations
 
@@ -28,6 +28,9 @@ PORTS = {
     "DIFFTEST_RUST_PORT": 28180,
     "DIFFTEST_RUST_OBS_PORT": 28181,
     "BENCH_RUST_WORKER_OBS_PORT": 28191,
+    "BENCH_RUST_GO_PORT": 28280,
+    "BENCH_RUST_GO_OBS_PORT": 28281,
+    "BENCH_RUST_GO_WORKER_OBS_PORT": 28291,
     "DIFFTEST_VCR_PORT": 28000,
     "DIFFTEST_VECTOR_PORT": 28686,
 }
@@ -39,10 +42,15 @@ LIMITS: dict[str, dict[str, float | int]] = {
 
 
 class SideName(StrEnum):
-    """The two implementations under test."""
+    """The sides under test: Go, Rust, and Rust with `compat: go`."""
 
     GO = "go"
     RUST = "rust"
+    RUST_GO = "rust_go"
+
+
+IMAGE_SIDES = (SideName.GO, SideName.RUST)
+"""Sides with an image of their own; size and startup measure only these."""
 
 
 class Role(StrEnum):
@@ -103,7 +111,30 @@ SIDES: dict[SideName, Side] = {
         image=PINNED_IMAGES["rust"][1],
         migrate="rust-migrate",
     ),
+    SideName.RUST_GO: Side(
+        name=SideName.RUST_GO,
+        label="Rust (compat: go)",
+        services={Role.API: "rust-go-gateway", Role.WORKER: "rust-go-worker", Role.GC: "rust-go-gc"},
+        api_internal_url="http://rust-go-gateway:8000",
+        observability_internal_url="http://rust-go-gateway:9090",
+        api_url=f"http://127.0.0.1:{PORTS['BENCH_RUST_GO_PORT']}",
+        health_url=f"http://127.0.0.1:{PORTS['BENCH_RUST_GO_OBS_PORT']}/health",
+        ready_url=f"http://127.0.0.1:{PORTS['BENCH_RUST_GO_OBS_PORT']}/ready",
+        worker_ready_url=f"http://127.0.0.1:{PORTS['BENCH_RUST_GO_WORKER_OBS_PORT']}/ready",
+        database="rust_go_gateway",
+        bucket="rust-go-gateway",
+        image=PINNED_IMAGES["rust"][1],
+        migrate="rust-go-migrate",
+    ),
 }
+
+
+def rotated[T](items: list[T], turn: int) -> list[T]:
+    """`items` rotated left by `turn`, so each takes first position in turn."""
+    if not items:
+        return items
+    shift = turn % len(items)
+    return items[shift:] + items[:shift]
 
 
 def http_status(url: str, timeout: float = 1.0) -> int:
@@ -169,7 +200,7 @@ class Stack:
         SEALING_KEY.chmod(0o644)
 
     def up(self) -> None:
-        """Start every service and wait for both sides' API and worker readiness."""
+        """Start every service and wait for every side's API and worker readiness."""
         self.ensure_sealing_key()
         log("stack: up")
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "240", timeout=290)
@@ -218,7 +249,7 @@ class Stack:
             sh(["docker", "start", "--attach", self.container(side.migrate)], timeout=120)
 
     def reset_state(self) -> None:
-        """Give both sides empty databases, buckets and queues, then restart every gateway container."""
+        """Give every side empty databases, buckets and queues, then restart every gateway container."""
         log("stack: reset gateway state")
         gateways = [side.services[role] for side in SIDES.values() for role in Role]
         self.stop(*gateways, "llm-d-async")

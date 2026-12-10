@@ -29,7 +29,7 @@ class PlanOverrideTest(unittest.TestCase):
         self.assertEqual(plan.api_concurrency, (1, 16))
         self.assertEqual((plan.api_warmup_s, plan.api_duration_s, plan.api_reps), (2, 15, 3))
         self.assertEqual(plan.batch_sizes, QUICK.batch_sizes)
-        self.assertEqual(plan.api_runs(), 2 * 3 * 2 * 2)
+        self.assertEqual(plan.api_runs(), 3 * 3 * 2 * 2)
         self.assertEqual(plan.to_json()["ops"], ["upload_small", "batch_create"])
 
     def test_invalid_values_are_rejected(self) -> None:

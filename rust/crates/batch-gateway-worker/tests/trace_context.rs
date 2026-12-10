@@ -23,6 +23,7 @@ use std::{
 
 use batch_gateway_core::{
     batches::{headers::PassThroughHeaders, model::BatchId},
+    compat::Compat,
     trace_context::TraceContext,
 };
 use common::{
@@ -321,6 +322,61 @@ async fn sql_messages_carry_the_stored_context_without_export() {
     let traced = of_batch(&messages, &request_ids(&scenario, &traced).await);
     let untraced = of_batch(&messages, &request_ids(&scenario, &untraced).await);
     assert_export_off(&traced, &untraced);
+}
+
+/// Under `compat: go` the context stays in `metadata` only and no fairness
+/// ID is sent; setting `dispatch.trace_context_headers` and
+/// `routing.fairness_id_from_tenant` explicitly brings both back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compat_go_sends_the_context_in_metadata_only_unless_set() {
+    let stack = stack().await;
+    let transport = Transport::Redis {
+        port: stack.redis_port,
+    };
+    let trace = BTreeMap::from([
+        ("traceparent".to_owned(), TRACEPARENT.to_owned()),
+        ("tracestate".to_owned(), TRACESTATE.to_owned()),
+    ]);
+    let routing = BTreeMap::from([
+        ("x-batch-pass".to_owned(), "kept".to_owned()),
+        (
+            "x-llm-d-inference-objective".to_owned(),
+            OBJECTIVE.to_owned(),
+        ),
+    ]);
+    for explicit in [false, true] {
+        let name = if explicit {
+            "trace_go_explicit"
+        } else {
+            "trace_go"
+        };
+        let mut scenario = stack.gateway.scenario(name, &transport).await;
+        scenario.compat = Compat::Go;
+        if explicit {
+            scenario.config["dispatch"] = serde_json::json!({"trace_context_headers": true});
+            scenario.config["routing"]["fairness_id_from_tenant"] = true.into();
+        }
+        let queue = scenario.park();
+        let (traced, untraced) = create_pair(&scenario).await;
+        let worker = scenario.worker().await;
+        let messages = redis_messages(stack.redis_port, &queue, 6).await;
+        worker.stop().await;
+        let traced = of_batch(&messages, &request_ids(&scenario, &traced).await);
+        let untraced = of_batch(&messages, &request_ids(&scenario, &untraced).await);
+        if explicit {
+            assert_export_off(&traced, &untraced);
+            continue;
+        }
+        assert_eq!((traced.len(), untraced.len()), (3, 3));
+        for data in traced {
+            assert_eq!(fields(data, "metadata"), trace, "{data}");
+            assert_eq!(fields(data, "headers"), routing, "{data}");
+        }
+        for data in untraced {
+            assert_eq!(fields(data, "metadata"), BTreeMap::new(), "{data}");
+            assert_eq!(fields(data, "headers"), routing, "{data}");
+        }
+    }
 }
 
 /// Keeps every ended span.

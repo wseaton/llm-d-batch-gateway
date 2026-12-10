@@ -26,8 +26,9 @@ pub enum FileCharge {
         /// Most the upload may reserve.
         max_bytes: u64,
     },
-    /// A system-created file: reserve nothing, then charge the actual size
-    /// at completion even past the tenant limit.
+    /// A system-created file, or a client upload when the tenant quota is not
+    /// enforced: reserve nothing, then charge the actual size at completion
+    /// even past the tenant limit.
     OnCompletion,
 }
 

@@ -16,12 +16,12 @@ from typing import Any
 
 from gwbench.common import BENCH_DIR, DIFFTEST_DIR, REPO_DIR, RUST_DIR, CommandError, Json, log, sh
 from gwbench.kube import Kube
-from gwbench.stack import Role, SideName
+from gwbench.stack import IMAGE_SIDES, Role, SideName
 
 K8S_DIR = BENCH_DIR / "k8s"
 PART_OF = "app.kubernetes.io/part-of=batch-gateway-bench"
 GPU_TAINT_TOLERATION: dict[str, Json] = {"key": "is_gpu", "operator": "Exists", "effect": "PreferNoSchedule"}
-BENCH_RELEASES = ("bench-go", "bench-rs")
+BENCH_RELEASES = ("bench-go", "bench-rs", "bench-rs-go")
 STARTUP_POD_CPU = 3.0
 PULL_SECRET = "quay-wseaton-pull"
 TENANT_HEADER = "X-MaaS-Username"
@@ -36,7 +36,7 @@ GO_IMAGES = {
 PROBER_IMAGE = "docker.io/library/python:3.13-alpine@sha256:758d04216452bb905dc25d2c34792b88c111eb4306b754a4cabb655293fca8a5"
 DEPS_DEPLOYMENTS = ("bench-postgres", "bench-valkey", "bench-seaweedfs", "bench-vcr", "bench-llm-d-async")
 STARTUP_TIMEOUT_S = 180.0
-SECRETS = ("bench-deps", "bench-go", "bench-go-startup", "bench-rs", "bench-rs-startup", "bench-rs-sealing")
+SECRETS = ("bench-deps", "bench-go", "bench-go-startup", "bench-rs", "bench-rs-startup", "bench-rs-go", "bench-rs-sealing")
 
 
 @dataclass(frozen=True)
@@ -53,23 +53,25 @@ class ClusterSide:
     """One gateway as installed by its chart."""
 
     name: SideName
+    label: str
     release: str
-    chart_values: Path
+    chart_values: tuple[Path, ...]
     workloads: dict[Role, Workload]
     api_service: str
     api_container: str
     observability_port: int
     comm: str
     database: str
-    startup_database: str
+    startup_database: str | None
     bucket: str
     secret: str
     queue_prefix: str
 
-    @property
-    def label(self) -> str:
-        """Display name."""
-        return "Go" if self.name is SideName.GO else "Rust"
+    def startup_db(self) -> str:
+        """The database startup pods use; only sides with their own image have one."""
+        if self.startup_database is None:
+            raise CommandError(f"{self.label} has no startup database")
+        return self.startup_database
 
     @property
     def api_url(self) -> str:
@@ -84,8 +86,9 @@ class ClusterSide:
 SIDES: dict[SideName, ClusterSide] = {
     SideName.GO: ClusterSide(
         name=SideName.GO,
+        label="Go",
         release="bench-go",
-        chart_values=K8S_DIR / "values" / "go.yaml",
+        chart_values=(K8S_DIR / "values" / "go.yaml",),
         workloads={
             Role.API: Workload("deployment", "bench-go-batch-gateway-apiserver", "apiserver"),
             Role.WORKER: Workload("statefulset", "bench-go-batch-gateway-processor", "processor"),
@@ -103,8 +106,9 @@ SIDES: dict[SideName, ClusterSide] = {
     ),
     SideName.RUST: ClusterSide(
         name=SideName.RUST,
+        label="Rust",
         release="bench-rs",
-        chart_values=K8S_DIR / "values" / "rust.yaml",
+        chart_values=(K8S_DIR / "values" / "rust.yaml",),
         workloads={
             Role.API: Workload("deployment", "bench-rs-batch-gateway-api", "api"),
             Role.WORKER: Workload("deployment", "bench-rs-batch-gateway-worker", "worker"),
@@ -119,6 +123,26 @@ SIDES: dict[SideName, ClusterSide] = {
         bucket="bench-rs",
         secret="bench-rs",
         queue_prefix="bench-rs",
+    ),
+    SideName.RUST_GO: ClusterSide(
+        name=SideName.RUST_GO,
+        label="Rust (compat: go)",
+        release="bench-rs-go",
+        chart_values=(K8S_DIR / "values" / "rust.yaml", K8S_DIR / "values" / "rust-go.yaml"),
+        workloads={
+            Role.API: Workload("deployment", "bench-rs-go-batch-gateway-api", "api"),
+            Role.WORKER: Workload("deployment", "bench-rs-go-batch-gateway-worker", "worker"),
+            Role.GC: Workload("deployment", "bench-rs-go-batch-gateway-gc", "gc"),
+        },
+        api_service="bench-rs-go-batch-gateway-api",
+        api_container="batch-gateway",
+        observability_port=9090,
+        comm="batch-gateway",
+        database="bench_rs_go",
+        startup_database=None,
+        bucket="bench-rs-go",
+        secret="bench-rs-go",
+        queue_prefix="bench-rs-go",
     ),
 }
 
@@ -229,7 +253,8 @@ class Cluster:
 
     def helm_args(self, side: ClusterSide) -> list[str]:
         """Release, chart and values of `side`."""
-        return [side.release, str(self.chart(side)), "-f", str(side.chart_values), "-f", str(self.overlay(side))]
+        values = [arg for path in side.chart_values for arg in ("-f", str(path))]
+        return [side.release, str(self.chart(side)), *values, "-f", str(self.overlay(side))]
 
     def config_maps(self) -> list[dict[str, Json]]:
         """ConfigMaps built from repository files."""
@@ -274,16 +299,17 @@ class Cluster:
                 "stringData": dict(data),
             }
 
-        go, rust = SIDES[SideName.GO], SIDES[SideName.RUST]
+        go, rust, rust_go = SIDES[SideName.GO], SIDES[SideName.RUST], SIDES[SideName.RUST_GO]
         return [
             secret(
                 "bench-deps",
                 {"postgres-password": postgres_password, "bench-password": bench_password, "redis-password": redis_password, "redis-url": redis_url},
             ),
             secret(go.secret, {"postgresql-url": pg(go.database), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
-            secret(f"{go.secret}-startup", {"postgresql-url": pg(go.startup_database), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
+            secret(f"{go.secret}-startup", {"postgresql-url": pg(go.startup_db()), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
             secret(rust.secret, {"postgres-url": pg(rust.database), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
-            secret(f"{rust.secret}-startup", {"postgres-url": pg(rust.startup_database), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
+            secret(f"{rust.secret}-startup", {"postgres-url": pg(rust.startup_db()), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
+            secret(rust_go.secret, {"postgres-url": pg(rust_go.database), "redis-url": redis_url, "s3-secret-access-key": "bench"}),
             secret("bench-rs-sealing", {"k1.key": "0" * 64 if placeholder else secrets.token_hex(32)}),
         ]
 
@@ -309,9 +335,9 @@ class Cluster:
         return files
 
     def startup_pods(self) -> list[dict[str, Json]]:
-        """One dry-run startup pod per side, from the API pod template the chart renders."""
+        """One dry-run startup pod per side with its own image, from the API pod template the chart renders."""
         pods: list[dict[str, Json]] = []
-        for side in SIDES.values():
+        for side in (SIDES[name] for name in IMAGE_SIDES):
             text = sh(["helm", "template", *self.helm_args(side), "--namespace", self.kube.namespace], timeout=120)
             items = self.local_objects(sh(self.kube.kubectl("create", "--dry-run=client", "-o", "json", "-f", "-"), stdin=text, timeout=120))
             workload = side.workloads[Role.API]
@@ -337,7 +363,7 @@ class Cluster:
         return all(self.kube.read("get", "serviceaccount", name, "--ignore-not-found", "-o", "name").strip() for name in names)
 
     def gateway_needs(self) -> Capacity:
-        """CPU, memory and pods both releases request, plus one startup pod."""
+        """CPU, memory and pods every release requests, plus one startup pod."""
         need = Capacity(cpu=STARTUP_POD_CPU, memory=1024**3 + 128 * 1024**2, pods=1)
         for side in SIDES.values():
             text = sh(["helm", "template", *self.helm_args(side), "--namespace", self.kube.namespace], timeout=120)
@@ -361,7 +387,7 @@ class Cluster:
         if self.gateway_node == self.loadgen_node:
             raise CommandError("the gateway node and the load generator node must differ")
         for node, need, what in (
-            (self.gateway_node, self.gateway_needs(), "both gateway releases and a startup pod"),
+            (self.gateway_node, self.gateway_needs(), "every gateway release and a startup pod"),
             (self.loadgen_node, self.loadgen_needs(), "the load generator"),
         ):
             free = free_capacity(self.kube.context, node)
@@ -527,7 +553,7 @@ def git_archive(ref: str, path: str) -> bytes:
 
 
 def teardown(kube: Kube) -> None:
-    """Uninstall both releases and delete every resource labeled part-of=batch-gateway-bench."""
+    """Uninstall every release and delete every resource labeled part-of=batch-gateway-bench."""
     for side in SIDES.values():
         kube.helm("uninstall", side.release, "--ignore-not-found", "--wait")
     kube.mutate(

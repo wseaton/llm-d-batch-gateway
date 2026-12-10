@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 
 use batch_gateway_core::{
+    compat::Compat,
     files::model::{DEFAULT_FILE_LIFETIME_SECONDS, configured_lifetime},
     secret::Secret,
 };
@@ -11,22 +12,24 @@ use serde::Deserialize;
 
 use crate::spill::parse_prefix;
 
-/// Worker configuration. Durations are in milliseconds.
+/// Worker configuration. Durations are in milliseconds. An option of type
+/// `Option` is compat-dependent: unset, it takes the value
+/// [`WorkerCompatOptions::preset`] gives for the configured [`Compat`].
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerConfig {
     /// Batches one worker processes at a time.
-    #[serde(default = "default_max_concurrent_batches")]
-    pub max_concurrent_batches: u32,
+    #[serde(default)]
+    pub max_concurrent_batches: Option<u32>,
     /// Pause between claim attempts while there is room for more batches.
-    #[serde(default = "default_claim_interval_ms")]
-    pub claim_interval_ms: u64,
+    #[serde(default)]
+    pub claim_interval_ms: Option<u64>,
     /// Lifetime of a batch lease from its last renewal.
-    #[serde(default = "default_lease_ttl_ms")]
-    pub lease_ttl_ms: u64,
+    #[serde(default)]
+    pub lease_ttl_ms: Option<u64>,
     /// Pause between lease renewals; less than half the lease lifetime.
-    #[serde(default = "default_lease_renew_interval_ms")]
-    pub lease_renew_interval_ms: u64,
+    #[serde(default)]
+    pub lease_renew_interval_ms: Option<u64>,
     /// Pause between progress checks of a batch waiting for results.
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: u64,
@@ -61,12 +64,8 @@ pub struct WorkerConfig {
     /// Wake the claim loop when a batch is created, and a running batch
     /// when its cancellation is requested, by Postgres `LISTEN` on the
     /// gateway database. Polling continues either way.
-    #[serde(default = "default_batch_notifications")]
-    pub batch_notifications: bool,
-}
-
-const fn default_batch_notifications() -> bool {
-    true
+    #[serde(default)]
+    pub batch_notifications: Option<bool>,
 }
 
 /// Input file limits.
@@ -77,8 +76,9 @@ pub struct IngestConfig {
     pub max_lines: u64,
     /// Most bytes in one input line, without its line terminator.
     pub max_line_bytes: usize,
-    /// Most validation errors recorded on a failed batch.
-    pub max_recorded_errors: usize,
+    /// Most validation errors recorded on a failed batch; ingest stops at
+    /// the error that reaches it.
+    pub max_recorded_errors: Option<usize>,
     /// Lines recorded per ledger insert.
     pub insert_chunk: usize,
 }
@@ -88,7 +88,7 @@ impl Default for IngestConfig {
         Self {
             max_lines: 50_000,
             max_line_bytes: 8 << 20,
-            max_recorded_errors: 100,
+            max_recorded_errors: None,
             insert_chunk: 1_000,
         }
     }
@@ -108,6 +108,9 @@ pub struct DispatchConfig {
     /// Request body bytes kept per batch between rounds for lines whose
     /// submission is to be repeated, so the input file is not read again.
     pub body_cache_bytes: usize,
+    /// Send the trace context in the request `headers` as well as in its
+    /// `metadata`.
+    pub trace_context_headers: Option<bool>,
 }
 
 impl Default for DispatchConfig {
@@ -117,6 +120,7 @@ impl Default for DispatchConfig {
             max_submit_attempts: 5,
             max_chunk_bytes: 16 << 20,
             body_cache_bytes: 32 << 20,
+            trace_context_headers: None,
         }
     }
 }
@@ -184,8 +188,8 @@ pub struct RoutingConfig {
     #[serde(default)]
     pub default_route: Option<RouteConfig>,
     /// Send the batch tenant as the fairness ID of every request.
-    #[serde(default = "default_true")]
-    pub fairness_id_from_tenant: bool,
+    #[serde(default)]
+    pub fairness_id_from_tenant: Option<bool>,
 }
 
 /// Where requests for a model go.
@@ -252,22 +256,6 @@ pub struct SqlTransportConfig {
     pub result_notifications: bool,
 }
 
-const fn default_max_concurrent_batches() -> u32 {
-    4
-}
-
-const fn default_claim_interval_ms() -> u64 {
-    1_000
-}
-
-const fn default_lease_ttl_ms() -> u64 {
-    60_000
-}
-
-const fn default_lease_renew_interval_ms() -> u64 {
-    15_000
-}
-
 const fn default_poll_interval_ms() -> u64 {
     1_000
 }
@@ -300,10 +288,6 @@ const fn default_max_connections() -> u32 {
     8
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 /// A configuration value is unusable.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -327,6 +311,100 @@ pub enum ConfigError {
     SpillPrefix,
 }
 
+/// The worker options whose value follows [`Compat`] when the
+/// configuration leaves them unset, resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkerCompatOptions {
+    /// `max_concurrent_batches`.
+    pub max_concurrent_batches: u32,
+    /// `claim_interval_ms`.
+    pub claim_interval_ms: u64,
+    /// `lease_ttl_ms`.
+    pub lease_ttl_ms: u64,
+    /// `lease_renew_interval_ms`.
+    pub lease_renew_interval_ms: u64,
+    /// `batch_notifications`.
+    pub batch_notifications: bool,
+    /// `dispatch.trace_context_headers`.
+    pub trace_context_headers: bool,
+    /// `routing.fairness_id_from_tenant`.
+    pub fairness_id_from_tenant: bool,
+    /// `ingest.max_recorded_errors`.
+    pub max_recorded_errors: usize,
+}
+
+impl WorkerCompatOptions {
+    /// The value every option takes under `compat` when it is unset.
+    #[must_use]
+    pub const fn preset(compat: Compat) -> Self {
+        match compat {
+            Compat::Native => Self {
+                max_concurrent_batches: 4,
+                claim_interval_ms: 1_000,
+                lease_ttl_ms: 60_000,
+                lease_renew_interval_ms: 15_000,
+                batch_notifications: true,
+                trace_context_headers: true,
+                fairness_id_from_tenant: true,
+                max_recorded_errors: 100,
+            },
+            Compat::Go => Self {
+                max_concurrent_batches: 5,
+                claim_interval_ms: 5_000,
+                lease_ttl_ms: 300_000,
+                lease_renew_interval_ms: 120_000,
+                batch_notifications: false,
+                trace_context_headers: false,
+                fairness_id_from_tenant: false,
+                max_recorded_errors: 1,
+            },
+        }
+    }
+}
+
+/// A worker configuration checked and resolved for one [`Compat`].
+#[derive(Clone, Debug)]
+pub struct ValidatedWorker {
+    /// The configuration.
+    config: WorkerConfig,
+    /// Its compat-dependent options, resolved.
+    options: WorkerCompatOptions,
+    /// Its timing and limits.
+    settings: Settings,
+}
+
+impl ValidatedWorker {
+    /// The configuration it was validated from.
+    #[must_use]
+    pub const fn config(&self) -> &WorkerConfig {
+        &self.config
+    }
+
+    /// The compat-dependent options, resolved.
+    #[must_use]
+    pub const fn options(&self) -> &WorkerCompatOptions {
+        &self.options
+    }
+
+    /// The timing and limits.
+    pub(crate) const fn settings(&self) -> &Settings {
+        &self.settings
+    }
+}
+
+/// Validated input limits.
+#[derive(Clone, Debug)]
+pub(crate) struct IngestLimits {
+    /// Most request lines.
+    pub(crate) max_lines: u64,
+    /// Most bytes in one line.
+    pub(crate) max_line_bytes: usize,
+    /// Most recorded validation errors.
+    pub(crate) max_recorded_errors: usize,
+    /// Lines per ledger insert.
+    pub(crate) insert_chunk: usize,
+}
+
 /// Validated timing and limits.
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
@@ -347,7 +425,7 @@ pub(crate) struct Settings {
     /// How long steps may keep failing before the batch fails.
     pub(crate) step_retry_budget: Duration,
     /// Input limits.
-    pub(crate) ingest: IngestConfig,
+    pub(crate) ingest: IngestLimits,
     /// Lines per dispatch round.
     pub(crate) chunk_size: u32,
     /// Tokens per line.
@@ -356,6 +434,10 @@ pub(crate) struct Settings {
     pub(crate) max_chunk_bytes: usize,
     /// Body bytes cached per batch between rounds.
     pub(crate) body_cache_bytes: usize,
+    /// Copy the trace context into request headers.
+    pub(crate) trace_context_headers: bool,
+    /// Send the tenant as fairness ID.
+    pub(crate) fairness_id_from_tenant: bool,
     /// Receive loops.
     pub(crate) collectors: u32,
     /// Results per receive.
@@ -384,20 +466,59 @@ fn positive<T: Default + PartialEq>(value: T, name: &'static str) -> Result<T, C
 }
 
 impl WorkerConfig {
-    /// Check every setting without opening anything.
+    /// The compat-dependent options: each one's configured value, or the
+    /// `compat` preset when it is unset.
+    #[must_use]
+    pub fn compat_options(&self, compat: Compat) -> WorkerCompatOptions {
+        let preset = WorkerCompatOptions::preset(compat);
+        WorkerCompatOptions {
+            max_concurrent_batches: self
+                .max_concurrent_batches
+                .unwrap_or(preset.max_concurrent_batches),
+            claim_interval_ms: self.claim_interval_ms.unwrap_or(preset.claim_interval_ms),
+            lease_ttl_ms: self.lease_ttl_ms.unwrap_or(preset.lease_ttl_ms),
+            lease_renew_interval_ms: self
+                .lease_renew_interval_ms
+                .unwrap_or(preset.lease_renew_interval_ms),
+            batch_notifications: self
+                .batch_notifications
+                .unwrap_or(preset.batch_notifications),
+            trace_context_headers: self
+                .dispatch
+                .trace_context_headers
+                .unwrap_or(preset.trace_context_headers),
+            fairness_id_from_tenant: self
+                .routing
+                .fairness_id_from_tenant
+                .unwrap_or(preset.fairness_id_from_tenant),
+            max_recorded_errors: self
+                .ingest
+                .max_recorded_errors
+                .unwrap_or(preset.max_recorded_errors),
+        }
+    }
+
+    /// Resolve the compat-dependent options for `compat` and check every
+    /// setting without opening anything.
     ///
     /// # Errors
     ///
     /// Returns the first unusable setting as a [`ConfigError`].
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        self.settings().map(drop)
+    pub fn validate(&self, compat: Compat) -> Result<ValidatedWorker, ConfigError> {
+        let options = self.compat_options(compat);
+        Ok(ValidatedWorker {
+            settings: self.settings(&options)?,
+            options,
+            config: self.clone(),
+        })
     }
 
-    /// Validate the timing and limits.
-    pub(crate) fn settings(&self) -> Result<Settings, ConfigError> {
-        let lease_ttl = Duration::from_millis(positive(self.lease_ttl_ms, "lease_ttl_ms")?);
+    /// Validate the timing and limits with the compat-dependent options
+    /// resolved to `options`.
+    fn settings(&self, options: &WorkerCompatOptions) -> Result<Settings, ConfigError> {
+        let lease_ttl = Duration::from_millis(positive(options.lease_ttl_ms, "lease_ttl_ms")?);
         let renew_interval = Duration::from_millis(positive(
-            self.lease_renew_interval_ms,
+            options.lease_renew_interval_ms,
             "lease_renew_interval_ms",
         )?);
         if renew_interval.saturating_mul(2) >= lease_ttl {
@@ -411,10 +532,7 @@ impl WorkerConfig {
         }
         positive(self.ingest.max_lines, "ingest.max_lines")?;
         positive(self.ingest.max_line_bytes, "ingest.max_line_bytes")?;
-        positive(
-            self.ingest.max_recorded_errors,
-            "ingest.max_recorded_errors",
-        )?;
+        positive(options.max_recorded_errors, "ingest.max_recorded_errors")?;
         positive(self.ingest.insert_chunk, "ingest.insert_chunk")?;
         positive(
             self.results.spill_threshold_bytes,
@@ -448,11 +566,11 @@ impl WorkerConfig {
         };
         Ok(Settings {
             max_concurrent_batches: non_zero(
-                self.max_concurrent_batches,
+                options.max_concurrent_batches,
                 "max_concurrent_batches",
             )?,
             claim_interval: Duration::from_millis(positive(
-                self.claim_interval_ms,
+                options.claim_interval_ms,
                 "claim_interval_ms",
             )?),
             lease_ttl,
@@ -467,7 +585,12 @@ impl WorkerConfig {
                 self.step_retry_budget_ms,
                 "step_retry_budget_ms",
             )?),
-            ingest: self.ingest.clone(),
+            ingest: IngestLimits {
+                max_lines: self.ingest.max_lines,
+                max_line_bytes: self.ingest.max_line_bytes,
+                max_recorded_errors: options.max_recorded_errors,
+                insert_chunk: self.ingest.insert_chunk,
+            },
             chunk_size: positive(self.dispatch.chunk_size, "dispatch.chunk_size")?,
             max_submit_attempts: positive(
                 self.dispatch.max_submit_attempts,
@@ -475,6 +598,8 @@ impl WorkerConfig {
             )?,
             max_chunk_bytes: positive(self.dispatch.max_chunk_bytes, "dispatch.max_chunk_bytes")?,
             body_cache_bytes: self.dispatch.body_cache_bytes,
+            trace_context_headers: options.trace_context_headers,
+            fairness_id_from_tenant: options.fairness_id_from_tenant,
             collectors: positive(self.results.collectors, "results.collectors")?,
             receive_batch: non_zero(self.results.receive_batch, "results.receive_batch")?,
             receive_wait: Duration::from_millis(positive(
@@ -497,10 +622,20 @@ impl WorkerConfig {
 mod tests {
     use std::time::Duration;
 
-    use crate::config::{ConfigError, TransportConfig, WorkerConfig};
+    use batch_gateway_core::compat::Compat;
+
+    use crate::config::{
+        ConfigError, Settings, TransportConfig, WorkerCompatOptions, WorkerConfig,
+    };
 
     fn parse(yaml_json: serde_json::Value) -> Result<WorkerConfig, serde_json::Error> {
         serde_json::from_value(yaml_json)
+    }
+
+    fn settings_of(config: &WorkerConfig, compat: Compat) -> Result<Settings, ConfigError> {
+        config
+            .validate(compat)
+            .map(|validated| validated.settings().clone())
     }
 
     fn minimal() -> serde_json::Value {
@@ -513,7 +648,7 @@ mod tests {
     #[test]
     fn defaults_apply_and_validate() {
         let config = parse(minimal()).unwrap();
-        let settings = config.settings().unwrap();
+        let settings = settings_of(&config, Compat::Native).unwrap();
         assert_eq!(settings.max_concurrent_batches.get(), 4);
         assert_eq!(settings.lease_ttl, Duration::from_secs(60));
         assert_eq!(settings.renew_interval, Duration::from_secs(15));
@@ -530,6 +665,8 @@ mod tests {
         assert_eq!(settings.ingest.max_recorded_errors, 100);
         assert_eq!(settings.chunk_size, 500);
         assert_eq!(settings.max_submit_attempts, 5);
+        assert!(settings.trace_context_headers);
+        assert!(settings.fairness_id_from_tenant);
         assert_eq!(settings.collectors, 1);
         assert_eq!(settings.receive_batch.get(), 100);
         assert_eq!(settings.spill_threshold, 256 << 10);
@@ -540,14 +677,14 @@ mod tests {
         for never in [0, -1] {
             let mut value = minimal();
             value["output"] = serde_json::json!({"default_expires_after_seconds": never});
-            let settings = parse(value).unwrap().settings().unwrap();
+            let settings = settings_of(&parse(value).unwrap(), Compat::Native).unwrap();
             assert_eq!(settings.output_expiration, None, "{never}");
         }
-        assert!(config.routing.fairness_id_from_tenant);
-        assert!(config.batch_notifications);
-        let mut value = minimal();
-        value["batch_notifications"] = false.into();
-        assert!(!parse(value).unwrap().batch_notifications);
+        assert_eq!(config.routing.fairness_id_from_tenant, None);
+        assert_eq!(config.batch_notifications, None);
+        let validated = config.validate(Compat::Native).unwrap();
+        assert!(validated.options().batch_notifications);
+        assert!(validated.options().fairness_id_from_tenant);
         let mut value = minimal();
         value["transport"] =
             serde_json::json!({"kind": "sql", "url": "postgres://h/db", "result_queue": "r"});
@@ -566,6 +703,119 @@ mod tests {
         assert_eq!(redis.result_lease_ms, 300_000);
         assert_eq!(redis.url.expose(), "redis://h/0");
         assert!(!format!("{config:?}").contains("redis://h/0"));
+    }
+
+    #[test]
+    fn compat_presets_the_unset_options_and_explicit_values_win() {
+        let native = WorkerCompatOptions {
+            max_concurrent_batches: 4,
+            claim_interval_ms: 1_000,
+            lease_ttl_ms: 60_000,
+            lease_renew_interval_ms: 15_000,
+            batch_notifications: true,
+            trace_context_headers: true,
+            fairness_id_from_tenant: true,
+            max_recorded_errors: 100,
+        };
+        let go = WorkerCompatOptions {
+            max_concurrent_batches: 5,
+            claim_interval_ms: 5_000,
+            lease_ttl_ms: 300_000,
+            lease_renew_interval_ms: 120_000,
+            batch_notifications: false,
+            trace_context_headers: false,
+            fairness_id_from_tenant: false,
+            max_recorded_errors: 1,
+        };
+        assert_eq!(WorkerCompatOptions::preset(Compat::Native), native);
+        assert_eq!(WorkerCompatOptions::preset(Compat::Go), go);
+        let unset = parse(minimal()).unwrap();
+        for (compat, expected) in [(Compat::Native, native), (Compat::Go, go)] {
+            assert_eq!(unset.compat_options(compat), expected);
+            let validated = unset.validate(compat).unwrap();
+            assert_eq!(*validated.options(), expected);
+            let settings = validated.settings();
+            assert_eq!(
+                settings.max_concurrent_batches.get(),
+                usize::try_from(expected.max_concurrent_batches).unwrap()
+            );
+            assert_eq!(
+                settings.claim_interval,
+                Duration::from_millis(expected.claim_interval_ms)
+            );
+            assert_eq!(
+                settings.lease_ttl,
+                Duration::from_millis(expected.lease_ttl_ms)
+            );
+            assert_eq!(
+                settings.renew_interval,
+                Duration::from_millis(expected.lease_renew_interval_ms)
+            );
+            assert_eq!(
+                settings.trace_context_headers,
+                expected.trace_context_headers
+            );
+            assert_eq!(
+                settings.fairness_id_from_tenant,
+                expected.fairness_id_from_tenant
+            );
+            assert_eq!(
+                settings.ingest.max_recorded_errors,
+                expected.max_recorded_errors
+            );
+        }
+
+        let mut value = minimal();
+        value["max_concurrent_batches"] = 2.into();
+        value["claim_interval_ms"] = 700.into();
+        value["lease_ttl_ms"] = 40_000.into();
+        value["lease_renew_interval_ms"] = 9_000.into();
+        value["batch_notifications"] = true.into();
+        value["dispatch"] = serde_json::json!({"trace_context_headers": true});
+        value["routing"]["fairness_id_from_tenant"] = true.into();
+        value["ingest"] = serde_json::json!({"max_recorded_errors": 7});
+        let explicit = WorkerCompatOptions {
+            max_concurrent_batches: 2,
+            claim_interval_ms: 700,
+            lease_ttl_ms: 40_000,
+            lease_renew_interval_ms: 9_000,
+            batch_notifications: true,
+            trace_context_headers: true,
+            fairness_id_from_tenant: true,
+            max_recorded_errors: 7,
+        };
+        let set = parse(value).unwrap();
+        for compat in [Compat::Native, Compat::Go] {
+            assert_eq!(set.compat_options(compat), explicit, "{compat}");
+            assert_eq!(*set.validate(compat).unwrap().options(), explicit);
+        }
+
+        let mut value = minimal();
+        value["batch_notifications"] = false.into();
+        value["dispatch"] = serde_json::json!({"trace_context_headers": false});
+        value["routing"]["fairness_id_from_tenant"] = false.into();
+        let off = parse(value).unwrap().compat_options(Compat::Native);
+        assert_eq!(
+            off,
+            WorkerCompatOptions {
+                batch_notifications: false,
+                trace_context_headers: false,
+                fairness_id_from_tenant: false,
+                ..native
+            }
+        );
+
+        let mut value = minimal();
+        value["lease_ttl_ms"] = 200_000.into();
+        let error = parse(value).unwrap().validate(Compat::Go).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::RenewInterval),
+            "the go renewal interval is checked against an explicit lease: {error}"
+        );
+        let mut value = minimal();
+        value["ingest"] = serde_json::json!({"max_recorded_errors": 0});
+        let error = parse(value).unwrap().validate(Compat::Go).unwrap_err();
+        assert!(error.to_string().contains("max_recorded_errors"), "{error}");
     }
 
     #[test]
@@ -617,14 +867,15 @@ mod tests {
         for (field, value, message) in cases {
             let mut config = minimal();
             config[field] = value;
-            let error: ConfigError = parse(config).unwrap().settings().unwrap_err();
+            let error: ConfigError =
+                settings_of(&parse(config).unwrap(), Compat::Native).unwrap_err();
             assert!(error.to_string().contains(message), "{field}: {error}");
         }
     }
 
     #[test]
     fn validate_checks_the_transport_and_spill_settings() {
-        parse(minimal()).unwrap().validate().unwrap();
+        parse(minimal()).unwrap().validate(Compat::Native).unwrap();
         let cases = [
             (
                 serde_json::json!({"result_queue": ""}),
@@ -655,7 +906,7 @@ mod tests {
             if !results.is_null() {
                 config["results"] = results;
             }
-            let error = parse(config).unwrap().validate().unwrap_err();
+            let error = parse(config).unwrap().validate(Compat::Native).unwrap_err();
             assert!(error.to_string().contains(message), "{message}: {error}");
         }
     }

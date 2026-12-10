@@ -1,5 +1,5 @@
 # Shared dependencies of the cluster bench: one Postgres, Valkey, SeaweedFS,
-# vcr and llm-d-async serve both gateways, each side with its own databases,
+# vcr and llm-d-async serve every gateway, each side with its own databases,
 # bucket and queues. Images match rust/deploy/e2e and difftest, pinned by
 # digest. Secrets and the ConfigMaps built from repository files
 # (bench-postgres-init excepted) come from gwbench/cluster.py, which also adds
@@ -19,6 +19,7 @@ data:
     CREATE ROLE bench LOGIN CREATEDB PASSWORD :'password';
     CREATE DATABASE bench_go OWNER bench;
     CREATE DATABASE bench_rs OWNER bench;
+    CREATE DATABASE bench_rs_go OWNER bench;
     CREATE DATABASE bench_go_startup OWNER bench;
     CREATE DATABASE bench_rs_startup OWNER bench;
     SQL
@@ -285,7 +286,7 @@ spec:
           command: ["sh", "-ec"]
           args:
             - |
-              for bucket in bench-go bench-rs; do
+              for bucket in bench-go bench-rs bench-rs-go; do
                 code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "http://bench-seaweedfs:8333/$bucket")
                 case "$code" in
                   200|409) echo "bucket $bucket ready (HTTP $code)" ;;

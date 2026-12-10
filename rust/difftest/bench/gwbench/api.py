@@ -12,7 +12,7 @@ from typing import Any
 from gwbench.common import BENCH_DIR, CommandError, Json, check_disk, log, sh, summarize
 from gwbench.env import K6_IMAGE
 from gwbench.plan import LARGE_FILE_BYTES, OPS, SMALL_FILE_BYTES, Plan
-from gwbench.stack import MODEL, NETWORK, PROJECT, SIDES, TENANT_HEADER, Role, Side, SideName, Stack, wait_http
+from gwbench.stack import MODEL, NETWORK, PROJECT, SIDES, TENANT_HEADER, Role, Side, SideName, Stack, rotated, wait_http
 from gwbench.stats import Sampler, peak_cpu_percent, sample_once
 
 METHOD = (
@@ -23,7 +23,7 @@ METHOD = (
     "the last measured response. Latency is k6 http_req_duration of the measured request (exact "
     "percentiles over every request). Before each run the side's API container is restarted, so every run starts "
     "from a fresh process and peak memory belongs to that run alone. Every run uses a fresh tenant seeded in k6 setup with small files, "
-    "one single-line batch input file and batches. Worker and gc roles of both sides are stopped, so "
+    "one single-line batch input file and batches. Worker and gc roles of every side are stopped, so "
     "batches created here are never processed. Uploads reuse one body per size (each upload still creates "
     "a new file); batch create reuses the seeded input file; batch cancel creates a batch and cancels it "
     "in each iteration and times the cancel only. List calls use limit={limit}."
@@ -276,9 +276,7 @@ def measure(stack: Stack, plan: Plan, out_dir: Path) -> dict[str, Json]:
     for rep in range(plan.api_reps):
         for op in plan.ops:
             for concurrency in plan.concurrency_for(op):
-                order = list(SIDES.values())
-                if (rep + combo) % 2:
-                    order.reverse()
+                order = rotated(list(SIDES.values()), rep + combo)
                 combo += 1
                 for side in order:
                     check_disk()

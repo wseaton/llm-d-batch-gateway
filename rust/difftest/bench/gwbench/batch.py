@@ -14,7 +14,7 @@ from typing import Any
 from gwbench.api import idle_memory
 from gwbench.common import CommandError, Json, check_disk, log, summarize, write_json
 from gwbench.plan import Plan
-from gwbench.stack import MODEL, SIDES, TENANT_HEADER, Role, Side, SideName, Stack
+from gwbench.stack import MODEL, SIDES, TENANT_HEADER, Role, Side, SideName, Stack, rotated
 from gwbench.stats import Sampler, peak_cpu_percent
 
 TERMINAL = frozenset({"completed", "failed", "expired", "cancelled"})
@@ -33,9 +33,9 @@ METHOD = (
     "time. The output file is then downloaded and its lines counted. Every line is a /v1/completions request "
     "with a prompt from the vcr dataset; vcr answers with zero time to first token and zero inter-token "
     "latency, so this measures the gateway, the queue and the shared Go llm-d-async worker, not inference. "
-    "Before the phase both sides get empty databases, buckets and queues and every gateway container is "
-    "restarted, so batches left by the api phase do not run. Worker and gc roles of both sides run; the side "
-    "not being measured is idle. Container stats of the "
+    "Before the phase every side gets empty databases, buckets and queues and every gateway container is "
+    "restarted, so batches left by the api phase do not run. Worker and gc roles of every side run; the sides "
+    "not being measured are idle. Container stats of the "
     "measured side are sampled during each run."
 )
 
@@ -190,10 +190,11 @@ def run_batch(stack: Stack, side: Side, lines: int, rep: int, content: bytes, pl
 
 
 def aggregate(runs: list[BatchRun]) -> list[Json]:
-    """Per (lines, side): spread of wall time and lines per second over valid runs."""
+    """Per (lines, side) of the sides that ran: spread of wall time and lines per second over valid runs."""
     rows: list[Json] = []
+    measured = [name for name in SIDES if any(run.side is name for run in runs)]
     for lines in sorted({run.lines for run in runs}):
-        for name in SIDES:
+        for name in measured:
             mine = [run for run in runs if run.lines == lines and run.side is name]
             valid = [run for run in mine if run.valid]
             rows.append(
@@ -226,9 +227,7 @@ def measure(stack: Stack, plan: Plan, out_dir: Path) -> dict[str, Json]:
     for lines in plan.batch_sizes:
         content = input_file(lines)
         for rep in range(plan.batch_runs):
-            order = list(SIDES.values())
-            if combo % 2:
-                order.reverse()
+            order = rotated(list(SIDES.values()), combo)
             combo += 1
             for side in order:
                 check_disk()

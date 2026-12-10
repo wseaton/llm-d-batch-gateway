@@ -30,8 +30,10 @@ use batch_gateway_config::{
     secrets::{self, PROXY_TOKEN_VARIABLE, SHARED_SECRET_OVERRIDES, SecretError, SecretOverride},
     sections::{self, ApiLimits, SharedConfig, SharedConfigError, SharedSettings},
 };
-use batch_gateway_core::api::owner::Tenancy;
-use batch_gateway_worker::config::{ConfigError as WorkerConfigError, WorkerConfig};
+use batch_gateway_core::{api::owner::Tenancy, compat::Compat};
+use batch_gateway_worker::config::{
+    ConfigError as WorkerConfigError, ValidatedWorker, WorkerConfig,
+};
 use serde::Deserialize;
 use serde_yaml::Value;
 
@@ -229,9 +231,9 @@ impl Default for ObservabilityConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct GcConfig {
-    /// Seconds between sweep passes.
-    #[serde(with = "batch_gateway_config::seconds")]
-    pub interval: Duration,
+    /// Seconds between sweep passes; unset follows `compat`.
+    #[serde(with = "batch_gateway_config::seconds::option")]
+    pub interval: Option<Duration>,
     /// Seconds a batch finalization attempt is left alone before the output
     /// and error files it wrote that the batch does not reference are
     /// deleted; greater than `files.system_write_timeout`.
@@ -245,7 +247,7 @@ pub struct GcConfig {
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
-            interval: Duration::from_secs(60),
+            interval: None,
             orphaned_output_grace: Duration::from_secs(7_200),
             worker_sweep_limit: 100,
         }
@@ -359,15 +361,26 @@ impl TryFrom<f64> for SampleRatio {
 #[error("sampling ratio {0} is not between 0 and 1")]
 pub struct InvalidSampleRatio(f64);
 
+/// `gc.interval` when it is unset, by [`Compat`].
+#[must_use]
+pub const fn gc_interval_preset(compat: Compat) -> Duration {
+    match compat {
+        Compat::Native => Duration::from_secs(60),
+        Compat::Go => Duration::from_secs(3_600),
+    }
+}
+
 /// Values derived from a [`Config`] during validation.
 #[derive(Clone, Debug)]
 pub struct Validated {
-    /// The shared settings.
+    /// The shared settings, with the configured compat mode.
     pub shared: SharedSettings,
+    /// Time between gc sweep passes.
+    pub gc_interval: Duration,
     /// Owner resolution, when the api role runs.
     pub tenancy: Option<Tenancy>,
     /// The worker settings, when the worker role runs.
-    pub worker: Option<WorkerConfig>,
+    pub worker: Option<ValidatedWorker>,
     /// The worker sweeps, when the gc role runs and a worker is configured.
     pub worker_gc: Option<WorkerGcSettings>,
 }
@@ -517,13 +530,18 @@ impl Config {
         if self.api.listen == self.observability.listen && self.api.listen.port() != 0 {
             return Err(ConfigError::ListenerConflict(self.api.listen));
         }
+        let compat = self.shared.compat;
+        let gc_interval = self
+            .gc
+            .interval
+            .unwrap_or_else(|| gc_interval_preset(compat));
         for (field, duration) in [
             ("api.shutdown_timeout", self.api.shutdown_timeout),
             (
                 "observability.readiness_timeout",
                 self.observability.readiness_timeout,
             ),
-            ("gc.interval", self.gc.interval),
+            ("gc.interval", gc_interval),
         ] {
             if duration.is_zero() {
                 return Err(ConfigError::ZeroDuration(field));
@@ -551,27 +569,33 @@ impl Config {
             .then(|| self.shared.tenancy.validate(&shared.pass_through_headers))
             .transpose()
             .map_err(ConfigError::Shared)?;
+        let validated_worker = self
+            .worker
+            .as_ref()
+            .map(|worker| worker.validate(compat))
+            .transpose()
+            .map_err(ConfigError::Worker)?;
         let worker_gc = self.worker_gc()?;
         let worker = if self.roles.contains(&Role::Worker) {
-            Some(self.worker.clone().ok_or(ConfigError::WorkerMissing)?)
+            Some(validated_worker.ok_or(ConfigError::WorkerMissing)?)
         } else {
             None
         };
         Ok(Validated {
             shared,
+            gc_interval,
             tenancy,
             worker,
             worker_gc,
         })
     }
 
-    /// Check the `worker` section and the worker sweep settings, and return
-    /// the sweeps the gc role runs.
+    /// Check the worker sweep settings, and return the sweeps the gc role
+    /// runs.
     fn worker_gc(&self) -> Result<Option<WorkerGcSettings>, ConfigError> {
         let Some(worker) = &self.worker else {
             return Ok(None);
         };
-        worker.validate().map_err(ConfigError::Worker)?;
         if self.gc.worker_sweep_limit == 0 {
             return Err(ConfigError::ZeroSize("gc.worker_sweep_limit"));
         }
@@ -587,6 +611,36 @@ impl Config {
             orphaned_output_grace: self.gc.orphaned_output_grace,
             limit: self.gc.worker_sweep_limit,
         }))
+    }
+}
+
+impl Validated {
+    /// Log the compat mode and the resolved value of every compat-dependent
+    /// option of the roles this process runs.
+    pub fn log_compat(&self) {
+        let shared = &self.shared.compat_options;
+        tracing::info!(
+            compat = %self.shared.compat,
+            files.enforce_tenant_quota = shared.enforce_tenant_quota,
+            batches.notifications = shared.batch_notifications,
+            gc.interval_s = self.gc_interval.as_secs(),
+            "compat options"
+        );
+        if let Some(worker) = &self.worker {
+            let options = worker.options();
+            tracing::info!(
+                compat = %self.shared.compat,
+                worker.max_concurrent_batches = options.max_concurrent_batches,
+                worker.claim_interval_ms = options.claim_interval_ms,
+                worker.lease_ttl_ms = options.lease_ttl_ms,
+                worker.lease_renew_interval_ms = options.lease_renew_interval_ms,
+                worker.batch_notifications = options.batch_notifications,
+                worker.dispatch.trace_context_headers = options.trace_context_headers,
+                worker.routing.fairness_id_from_tenant = options.fairness_id_from_tenant,
+                worker.ingest.max_recorded_errors = options.max_recorded_errors,
+                "worker compat options"
+            );
+        }
     }
 }
 
@@ -627,10 +681,16 @@ mod tests {
         secrets::SecretError,
         sections::{BatchesConfig, FilesConfig, SharedConfigError, StoreConfig, TenancyConfig},
     };
-    use batch_gateway_core::{api::owner::TenancyError, files::store::cloud::CloudStoreError};
-    use batch_gateway_worker::config::{ConfigError as WorkerConfigError, TransportConfig};
+    use batch_gateway_core::{
+        api::owner::TenancyError, compat::Compat, files::store::cloud::CloudStoreError,
+    };
+    use batch_gateway_worker::config::{
+        ConfigError as WorkerConfigError, TransportConfig, WorkerCompatOptions,
+    };
 
-    use crate::config::{Config, ConfigError, LogFormat, Role, SamplerConfig, WorkerGcSettings};
+    use crate::config::{
+        Config, ConfigError, LogFormat, Role, SamplerConfig, WorkerGcSettings, gc_interval_preset,
+    };
 
     const MINIMAL: &str = "
 roles: [api]
@@ -684,7 +744,7 @@ store:
         assert_eq!(config.shared.files.max_file_bytes, 200 * 1024 * 1024);
         assert_eq!(config.shared.files.table, "batch_gateway_files");
         assert_eq!(config.shared.batches.table, "batch_gateway_batches");
-        assert_eq!(config.gc.interval, Duration::from_secs(60));
+        assert_eq!(config.gc.interval, None);
         assert_eq!(config.gc.orphaned_output_grace, Duration::from_secs(7_200));
         assert_eq!(config.gc.worker_sweep_limit, 100);
         assert!(config.worker.is_none());
@@ -692,6 +752,8 @@ store:
         assert!(config.tracing.otlp_endpoint.is_none());
         assert_eq!(config.tracing.sampler, SamplerConfig::AlwaysOn {});
         let validated = config.validate().unwrap();
+        assert_eq!(validated.gc_interval, Duration::from_secs(60));
+        assert_eq!(validated.shared.compat, Compat::Native);
         assert!(validated.worker.is_none());
         assert!(validated.worker_gc.is_none());
         assert_eq!(
@@ -1023,6 +1085,11 @@ store:
         .unwrap();
         let example = validated.worker.unwrap();
         assert_eq!(
+            *example.options(),
+            WorkerCompatOptions::preset(Compat::Native)
+        );
+        let example = example.config();
+        assert_eq!(
             format!(
                 "{:?}",
                 (
@@ -1278,9 +1345,10 @@ tracing:
         assert!(!format!("{config:?}").contains("key\""));
         assert!(!format!("{config:?}").contains("u:p@h"));
         let worker = validated.worker.unwrap();
-        assert_eq!(worker.max_concurrent_batches, 2);
-        assert!(!worker.routing.fairness_id_from_tenant);
-        let TransportConfig::Sql(sql) = &worker.transport else {
+        assert_eq!(worker.options().max_concurrent_batches, 2);
+        assert!(!worker.options().fairness_id_from_tenant);
+        assert_eq!(validated.gc_interval, Duration::from_secs(9));
+        let TransportConfig::Sql(sql) = &worker.config().transport else {
             panic!("sql transport expected");
         };
         assert_eq!(sql.max_connections, 3);
@@ -1417,6 +1485,66 @@ tracing:
             ),
             Err(ConfigError::Secret(SecretError::Ambiguous { .. }))
         ));
+    }
+
+    #[test]
+    fn compat_presets_gc_and_worker_options_and_explicit_values_win() {
+        assert_eq!(gc_interval_preset(Compat::Native), Duration::from_secs(60));
+        assert_eq!(gc_interval_preset(Compat::Go), Duration::from_secs(3_600));
+        let with_worker = format!("{}{WORKER}", MINIMAL.replace("[api]", "[api, worker, gc]"));
+        for (compat, prefix) in [
+            (Compat::Native, ""),
+            (Compat::Native, "compat: native\n"),
+            (Compat::Go, "compat: go\n"),
+        ] {
+            let validated = Config::parse(&format!("{prefix}{with_worker}"), token_env)
+                .unwrap()
+                .validate()
+                .unwrap();
+            assert_eq!(validated.shared.compat, compat, "{prefix}");
+            assert_eq!(validated.gc_interval, gc_interval_preset(compat));
+            assert_eq!(
+                *validated.worker.unwrap().options(),
+                WorkerCompatOptions::preset(compat),
+                "{prefix}"
+            );
+        }
+        let explicit = Config::parse(
+            &format!("compat: go\n{with_worker}  lease_ttl_ms: 4000\n  lease_renew_interval_ms: 500\ngc: {{interval: 9}}\n"),
+            token_env,
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert_eq!(explicit.gc_interval, Duration::from_secs(9));
+        let options = *explicit.worker.unwrap().options();
+        assert_eq!(
+            (options.lease_ttl_ms, options.lease_renew_interval_ms),
+            (4_000, 500)
+        );
+        assert_eq!(
+            options.max_concurrent_batches,
+            WorkerCompatOptions::preset(Compat::Go).max_concurrent_batches
+        );
+        assert!(matches!(
+            Config::parse(
+                &format!("compat: go\n{with_worker}gc: {{interval: 0}}\n"),
+                token_env
+            )
+            .unwrap()
+            .validate(),
+            Err(ConfigError::ZeroDuration("gc.interval"))
+        ));
+        assert!(matches!(
+            Config::parse(
+                &format!("compat: go\n{with_worker}  lease_ttl_ms: 100000\n"),
+                token_env
+            )
+            .unwrap()
+            .validate(),
+            Err(ConfigError::Worker(WorkerConfigError::RenewInterval))
+        ));
+        assert!(Config::parse(&format!("compat: fast\n{with_worker}"), token_env).is_err());
     }
 
     #[test]

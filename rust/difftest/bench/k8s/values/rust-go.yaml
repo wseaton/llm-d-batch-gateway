@@ -1,0 +1,25 @@
+# Rust gateway with `compat: go` for the cluster bench, layered on rust.yaml.
+# Mirrors difftest/bench/config/rust-go/*.yaml: its own database, bucket and
+# queues, and the Go processor's poll interval and worker count.
+compat: go
+
+secretFiles:
+  BATCH_GATEWAY_POSTGRES_URL: {secretName: bench-rs-go, key: postgres-url}
+  BATCH_GATEWAY_S3_SECRET_ACCESS_KEY: {secretName: bench-rs-go, key: s3-secret-access-key}
+  BATCH_GATEWAY_WORKER_REDIS_URL: {secretName: bench-rs-go, key: redis-url}
+
+config:
+  store:
+    s3:
+      bucket: bench-rs-go
+  worker:
+    max_concurrent_batches: 4
+    claim_interval_ms: 2000
+    routing:
+      models:
+        difftest-model:
+          queue: bench-rs-go.vcr
+        Qwen/Qwen2.5-32B-Instruct:
+          queue: bench-rs-go.vllm
+    transport:
+      result_queue: bench-rs-go.results

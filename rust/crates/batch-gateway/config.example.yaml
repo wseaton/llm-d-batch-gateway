@@ -26,6 +26,13 @@
 #
 # Sealing keys are read from files or variables named in the sealing section.
 
+# native or go. Keys shown commented out with "compat go: VALUE" have no
+# fixed default: unset, they take the value shown under native and VALUE
+# under go, which is what the Go gateway does. A key set in this file keeps
+# its value under either mode. Startup and --check log the mode and the
+# resolved value of every such key.
+# compat: native
+
 # Required. Any combination of api, worker and gc. The worker role needs the
 # worker section.
 roles: [api, worker, gc]
@@ -163,6 +170,11 @@ files:
   max_file_bytes: 209715200
   # Bytes every tenant may hold in files, pending uploads included.
   tenant_quota_bytes: 10737418240
+  # Enforce tenant_quota_bytes. An upload reserves its bytes under a
+  # per-tenant lock before writing. false takes no lock and reserves
+  # nothing: usage is still recorded when an upload commits, but a tenant
+  # may exceed tenant_quota_bytes. max_file_bytes holds either way.
+  # enforce_tenant_quota: true  # compat go: false
   # Bytes an upload request may carry beyond the file (multipart framing and
   # text fields). A Content-Length above max_file_bytes plus this is
   # answered with 413 before reading.
@@ -204,10 +216,14 @@ batches:
   # the x-llm-d-*, x-gateway-* and x-slo-* inference routing headers are set
   # by the worker and cannot be listed: such a list fails to load.
   pass_through_headers: []
+  # Send the notifications worker.batch_notifications listens for when a
+  # batch is created or cancelled. false sends none: workers then find new
+  # batches and cancellations only by polling.
+  # notifications: true  # compat go: false
 
 gc:
   # Time between garbage collection passes.
-  interval: 60
+  # interval: 60  # compat go: 3600
   # The sweeps below run when the worker section is present.
   # Age of an interrupted batch finalization before the output and error
   # files it wrote that its batch does not reference are deleted. Greater
@@ -221,14 +237,14 @@ gc:
 # behind when it is present. Durations in this section are milliseconds.
 worker:
   # Batches one process works on at a time.
-  max_concurrent_batches: 4
+  # max_concurrent_batches: 4  # compat go: 5
   # Pause between attempts to claim more batches.
-  claim_interval_ms: 1000
+  # claim_interval_ms: 1000  # compat go: 5000
   # Lifetime of a batch lease after its last renewal. Another worker takes
   # over a batch whose lease lapsed.
-  lease_ttl_ms: 60000
+  # lease_ttl_ms: 60000  # compat go: 300000
   # Pause between lease renewals; less than half of lease_ttl_ms.
-  lease_renew_interval_ms: 15000
+  # lease_renew_interval_ms: 15000  # compat go: 120000
   # Pause between progress checks of a batch waiting for results.
   poll_interval_ms: 1000
   # LISTEN on the gateway database for the notifications batch create and
@@ -237,7 +253,7 @@ worker:
   # new batch is claimed, and a cancellation seen, without waiting for
   # claim_interval_ms or lease_renew_interval_ms. Polling continues either
   # way and takes over while the listener reconnects.
-  batch_notifications: true
+  # batch_notifications: true  # compat go: false
   # Pause before the first retry of a step that failed on a transient error;
   # it doubles on every further failure.
   retry_backoff_ms: 1000
@@ -252,8 +268,10 @@ worker:
     max_lines: 50000
     # Most bytes in one input line.
     max_line_bytes: 8388608
-    # Most validation errors recorded on a failed batch.
-    max_recorded_errors: 100
+    # Most validation errors recorded on a failed batch. Ingest stops at
+    # the error that reaches it, so 1 fails the batch on its first invalid
+    # line without reading the rest.
+    # max_recorded_errors: 100  # compat go: 1
     # Lines recorded per ledger insert.
     insert_chunk: 1000
   dispatch:
@@ -267,6 +285,11 @@ worker:
     # Request body bytes kept per batch between rounds for lines whose
     # submission is to be repeated, so the input file is not read again.
     body_cache_bytes: 33554432
+    # Send the batch's trace context (traceparent, tracestate) as request
+    # headers as well as in the llm-d-async message metadata. false sends it
+    # in metadata only; a consumer that reads only headers then sees no
+    # trace context.
+    # trace_context_headers: true  # compat go: false
   results:
     # Concurrent receive loops on the result queue.
     collectors: 1
@@ -304,7 +327,7 @@ worker:
     #   queue: batch-gateway:requests
     # Send the batch tenant as x-llm-d-inference-fairness-id, the endpoint
     # picker's flow-control fairness key.
-    fairness_id_from_tenant: true
+    # fairness_id_from_tenant: true  # compat go: false
   # Required. The llm-d-async transport, kind redis (a sorted-set queue per
   # queue name on a standalone Redis) or sql (Postgres).
   transport:

@@ -112,6 +112,9 @@ CONFIG_PAIRS = (
     ("config/rust-gateway.yaml", "config/rust/api.yaml"),
     ("config/rust-gateway.yaml", "config/rust/worker.yaml"),
     ("config/rust-gateway.yaml", "config/rust/gc.yaml"),
+    ("bench/config/rust/api.yaml", "config/rust-go/api.yaml"),
+    ("bench/config/rust/worker.yaml", "config/rust-go/worker.yaml"),
+    ("bench/config/rust/gc.yaml", "config/rust-go/gc.yaml"),
     ("config/llm-d-async/transport.json", "config/llm-d-async/transport.json"),
 )
 

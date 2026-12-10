@@ -4,9 +4,16 @@ Go vs Rust batch gateway benchmark: image and binary size, memory, startup time,
 endpoint and end-to-end batch throughput, under the same container limits, plus a report generator
 that turns the results into one self-contained HTML page and a Markdown summary.
 
+Three sides run: Go (`go`), Rust (`rust`) and Rust with `compat: go` (`rust_go`), the same Rust
+image with every option that changes work per request or batch set to Go's behaviour
+([operations.md](../../docs/operations.md#go-compatibility)). `rust_go` runs in the api and batch
+phases only: size and startup measure images, and it shares Rust's. The difference between `rust`
+and `rust_go` is the cost of those options together; to measure one option alone, set it back to
+its native value in `config/rust-go/*.yaml` (or `k8s/values/rust-go.yaml`).
+
 ```sh
 difftest/bench/run.sh all --quick      # smoke test, about 10 minutes
-difftest/bench/run.sh all              # full plan, about 75 minutes (cluster: about 2.2 hours)
+difftest/bench/run.sh all              # full plan, about 110 minutes (cluster: about 3 hours)
 difftest/bench/run.sh api              # one phase: size | startup | api | batch
 difftest/bench/run.sh report rust/target/bench/<run>/results.json
 ```
@@ -26,11 +33,14 @@ the start of a run), `docker.io/grafana/k6:2.4.0` and `docker.io/library/rust:1-
 
 Compose project `difftest-bench` from `../compose.yaml` plus `../compose.bench.yaml`, published on
 28xxx so it runs next to the difftest stack: Go API 28080 (observability 28081, processor 28090),
-Rust API 28180 (observability 28181, worker 28191), vcr 28000. Each side runs one container per
-role with the same limits per role. `config/` holds the bench configs: limits raised to 4 MiB files
-and 10000-line batches on both sides, Go dispatch concurrency at Go's shipped defaults, the Rust
-roles split over three files, and an llm-d-async transport that polls every 20 ms. vcr answers with
-zero latency.
+Rust API 28180 (observability 28181, worker 28191), Rust `compat: go` API 28280 (observability
+28281, worker 28291), vcr 28000. Each side runs one container per role with the same limits per
+role. `config/` holds the bench configs: limits raised to 4 MiB files and 10000-line batches on
+every side, Go dispatch concurrency at Go's shipped defaults, the Rust roles split over three files,
+and an llm-d-async transport that polls every 20 ms. `config/rust-go/` is `config/rust/` with
+`compat: go`, the Go processor's `num_workers` (4) and `poll_interval` (2 s) as
+`max_concurrent_batches` and `claim_interval_ms`, and its own database (`rust_go_gateway`, created
+by `config/postgres-init.sql`), bucket and queues. vcr answers with zero latency.
 
 Phases:
 
@@ -40,7 +50,7 @@ Phases:
   and warm; a k6 poller on the stack network records the first 200 of /health and /ready; the time
   is measured from the container's `State.StartedAt`.
 - `api`: workers and gc stopped; idle memory of the API containers, then `k6/api.js` per side,
-  operation, concurrency and repetition, sides alternating first position.
+  operation, concurrency and repetition, sides taking first position in turn.
 - `batch`: databases, buckets and Redis emptied and every gateway container restarted; idle memory
   of every role; then batches of each size through the shared llm-d-async worker.
 
@@ -66,19 +76,23 @@ difftest/bench/run.sh report rust/target/bench/<local run>/results.json --cluste
 ```
 
 What `deploy` creates, all labeled `app.kubernetes.io/part-of=batch-gateway-bench` or in the Helm
-releases `bench-go` and `bench-rs` (teardown removes exactly those):
+releases `bench-go`, `bench-rs` and `bench-rs-go` (teardown removes exactly those):
 
 - Secrets with random credentials (`bench-deps`, `bench-go`, `bench-go-startup`, `bench-rs`,
-  `bench-rs-startup`, `bench-rs-sealing`), created once.
-- `k8s/manifests/deps.yaml`: one Postgres (databases `bench_go`, `bench_rs` and their `_startup`
-  twins), Valkey, SeaweedFS (buckets `bench-go`, `bench-rs`), vllm-vcr 0.2.5 replaying the difftest
-  dataset, llm-d-async v1.1.0 (`k8s/llm-d-async-transport.json`: queues `bench-{go,rs}.vcr` to vcr,
-  `bench-{go,rs}.vllm` to the namespace's `vllm` Service). Fixed limits, kept off the gateway and
-  load generator nodes.
+  `bench-rs-startup`, `bench-rs-go`, `bench-rs-sealing`), created once.
+- `k8s/manifests/deps.yaml`: one Postgres (databases `bench_go`, `bench_rs`, `bench_rs_go` and the
+  `_startup` twins of the first two), Valkey, SeaweedFS (buckets `bench-go`, `bench-rs`,
+  `bench-rs-go`), vllm-vcr 0.2.5 replaying the difftest dataset, llm-d-async v1.1.0
+  (`k8s/llm-d-async-transport.json`: queues `bench-{go,rs,rs-go}.vcr` to vcr,
+  `bench-{go,rs,rs-go}.vllm` to the namespace's `vllm` Service). Fixed limits, kept off the gateway
+  and load generator nodes. A bench deployed before `bench-rs-go` existed lacks its database and
+  bucket: run teardown, then deploy.
 - Go v1.1.0 from `charts/batch-gateway` at the `v1.1.0` tag (`git archive`) with `k8s/values/go.yaml`,
-  Rust from `rust/deploy/chart/batch-gateway` with `k8s/values/rust.yaml`: api x2, worker x2, gc x1,
-  requests equal to limits, every pod of both sides pinned to one node and tolerating the soft
-  `is_gpu=true:PreferNoSchedule` taint. Images and placement go in a generated overlay.
+  Rust from `rust/deploy/chart/batch-gateway` with `k8s/values/rust.yaml`, and Rust `compat: go`
+  from the same chart with `k8s/values/rust.yaml` plus `k8s/values/rust-go.yaml`: api x2, worker
+  x2, gc x1 each, requests equal to limits, every pod of every side pinned to one node and
+  tolerating the soft `is_gpu=true:PreferNoSchedule` taint. Images and placement go in a generated
+  overlay. The gateway node needs room for all three releases.
 - `k8s/manifests/loadgen.yaml`: `bench-loadgen` (k6, 8 CPUs, pinned to the load generator node,
   with required anti-affinity from gateway pods) and `bench-registry` (skopeo with the pull secret
   `quay-wseaton-pull`, which must already exist in the namespace).
@@ -105,7 +119,7 @@ namespace, which times process appearance to first `/health` and `/ready` 200, a
 the kubelet view of `kubectl rollout restart`; `api` and `batch` exec `k6/api.js` and
 `k6/batch.js` in the load generator against the Services; CPU and memory come from cAdvisor via
 `nodes/proxy`. `real-model` runs `--real-model-lines` chat completions (default 200, max_tokens
-256) per side against the real model and reports completion tokens per second.
+256) per side (Go and Rust) against the real model and reports completion tokens per second.
 
 ## results.json (schema_version 1)
 
@@ -122,10 +136,10 @@ environment           caveat, host{cpu_model, cpu_cores, performance_cores, effi
                       server_components[], compose_version, vm_cpus, vm_memory_bytes, vm_os,
                       vm_kernel, cgroup_version}, source{git_commit, git_commit_time, dirty_paths,
                       note}, load_generator{image, version}, python,
-                      sides{go|rust: {label, image{ref, id, repo_digests[], created, platform,
+                      sides{go|rust|rust_go: {label, image{ref, id, repo_digests[], created, platform,
                       uncompressed_bytes}, services{api, worker, gc}}}
 limits                api|worker|gc: {cpus, memory_bytes}; loadgen: {cpus, memory}
-asymmetries[]         {topic, detail}
+asymmetries[]         {topic, detail, removed_for[]? (sides on which compat: go removes it)}
 memory_method         how container memory and CPU are sampled
 aborted               present only when a phase stopped the run: the error
 size                  method; go|rust: {platform, image_uncompressed_bytes, image_compressed_bytes,
@@ -137,7 +151,7 @@ startup               method, starts_per_side_and_mode,
                       results{go|rust: {cold|warm: {health_ms: summary, ready_ms: summary}}},
                       samples[{side, mode, rep, health_ms, ready_ms, polls, started_at}]
 api                   method,
-                      idle_memory{go|rust: {roles{api: summary}, total_median_bytes}},
+                      idle_memory{go|rust|rust_go: {roles{api: summary}, total_median_bytes}},
                       runs[{side, op, concurrency, rep, tenant, raw, error? | requests, errors,
                       window_s, throughput_rps, latency_ms{min, p50, p90, p99, max, mean},
                       status_counts{"200": n, ...}, histogram{edges_ms[], counts[], overflow},
@@ -147,7 +161,7 @@ api                   method,
                       latency_ms{p50|p90|p99|max: summary over repetitions}, requests, errors,
                       status_counts, histogram (summed), peak_memory_bytes}]
 batch                 method,
-                      idle_memory{go|rust: {roles{api|worker|gc: summary}, total_median_bytes}},
+                      idle_memory{go|rust|rust_go: {roles{api|worker|gc: summary}, total_median_bytes}},
                       runs[{side, lines, rep, tenant, batch_id, status, valid, wall_s, lines_per_s,
                       create_ms, polls, request_counts{}, output_lines, error_lines,
                       server_timestamps{created_at, ...}, peak_memory_bytes{role: n},
@@ -156,7 +170,8 @@ batch                 method,
                       peak_memory_bytes{api, worker, gc}}]
 ```
 
-`op` is one of `upload_small`, `upload_large`, `file_retrieve`, `file_list`, `file_content`,
+`side` in runs and summaries is `go`, `rust` or `rust_go`; `size` and `startup` have `go` and
+`rust` only. `op` is one of `upload_small`, `upload_large`, `file_retrieve`, `file_list`, `file_content`,
 `batch_create`, `batch_retrieve`, `batch_list`, `batch_cancel`. A histogram bucket `i` counts
 requests with latency at most `edges_ms[i]` and above `edges_ms[i-1]`; `overflow` counts the rest.
 Errors are responses outside 2xx; status `0` is a transport error.
@@ -167,7 +182,8 @@ A cluster run (`run.target` = `k8s`) writes the same file with these differences
 nodes{name: {instance_type, cpu_model, cpu_capacity, memory_capacity, architecture, kernel,
 os_image, container_runtime, kubelet}}, placement{gateway, loadgen, deps{}}, images{go{},
 go_release{tag, commit, chart}, rust, rust_chart, load_generator, prober}, source,
-resource_method}`; `limits` is `go|rust: {api|worker|gc: {replicas, resources}}, loadgen`;
+resource_method}` (`images.rust_go` describes the third side); `limits` is
+`go|rust|rust_go: {api|worker|gc: {replicas, resources}}, loadgen`;
 `size` is `{method, registry{go|rust: {images{name: {ref, amd64_manifest, compressed_bytes,
 layers[{digest, bytes}]}}, pull_bytes_all_roles}}}`; `startup.results.<side>` adds
 `rollout{started_to_ready_s, created_to_ready_s}` and `startup.rollouts[]` lists every restarted
@@ -205,6 +221,7 @@ file does not exist. It takes the Markdown subset the report renders: `##` headi
 {{local.startup.results.rust.warm.ready_ms}}                                33.0 ms (summary: its median)
 {{local.api.summary[op=file_list,concurrency=16,side=rust].throughput_rps}} 7,993
 {{cluster.batch.summary[lines=1000,side=go].lines_per_s}}                   lines per second
+{{local.batch.summary[lines=1000,side=rust_go].lines_per_s}}                Rust with compat: go
 {{ratio(local.size.go.image_compressed_bytes, local.size.rust.image_compressed_bytes)}}   0.40x (second / first)
 {{local.api.summary[op=file_list,concurrency=16,side=go].throughput_rps | int}}           explicit format
 ```

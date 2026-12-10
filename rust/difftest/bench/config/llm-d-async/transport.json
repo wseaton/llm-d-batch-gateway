@@ -11,6 +11,11 @@
       "queue_name": "difftest:rust:requests",
       "igw_base_url": "http://vcr:8000",
       "request_path_url": "/v1/completions"
+    },
+    {
+      "queue_name": "difftest:rust-go:requests",
+      "igw_base_url": "http://vcr:8000",
+      "request_path_url": "/v1/completions"
     }
   ]
 }

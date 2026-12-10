@@ -118,6 +118,7 @@
         "sampler": {"$ref": "#/definitions/sampler"}
       }
     },
+    "compat": {"type": "string", "enum": ["", "native", "go"]},
     "config": {"type": "object"},
     "secretFiles": {
       "type": "object",

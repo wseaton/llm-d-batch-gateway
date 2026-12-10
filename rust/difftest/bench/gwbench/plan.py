@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 from gwbench.common import Json
+from gwbench.stack import SideName
 
 OPS = (
     "upload_small",
@@ -65,8 +66,8 @@ class Plan:
         return self.api_concurrency
 
     def api_runs(self) -> int:
-        """k6 runs in the api phase, both sides."""
-        return 2 * self.api_reps * sum(len(self.concurrency_for(op)) for op in self.ops)
+        """k6 runs in the api phase, every side."""
+        return len(SideName) * self.api_reps * sum(len(self.concurrency_for(op)) for op in self.ops)
 
     def estimate_api_s(self) -> float:
         """Expected wall time of the api phase."""

@@ -1,18 +1,70 @@
-"""Known differences between the two sides that a reader needs to judge the numbers."""
+"""Known differences between the sides that a reader needs to judge the numbers.
+
+An entry with `removed_for` lists the sides on which `compat: go` gives Go's behaviour, so the
+difference does not apply to them.
+"""
 
 from __future__ import annotations
 
 from gwbench.common import Json
+from gwbench.stack import SideName
 
-ASYMMETRIES: list[dict[str, str]] = [
+type Asymmetry = dict[str, str | list[str]]
+
+COMPAT_GO = [SideName.RUST_GO.value]
+
+COMPAT_ASYMMETRIES: list[Asymmetry] = [
+    {
+        "topic": "Tenant quota",
+        "detail": (
+            "Rust reserves every upload's bytes under a per-tenant Postgres advisory lock and appends usage to a "
+            "quota ledger (files.enforce_tenant_quota). Go has no quota. With compat: go Rust takes no lock and "
+            "reserves nothing; usage is still recorded when an upload commits."
+        ),
+        "removed_for": COMPAT_GO,
+    },
+    {
+        "topic": "Batch notifications",
+        "detail": (
+            "Rust's API sends pg_notify in batch create and cancel transactions and every Rust worker holds a "
+            "LISTEN session (batches.notifications, worker.batch_notifications), so a new batch is claimed "
+            "within milliseconds. Go only polls. With compat: go Rust sends and listens for nothing and finds "
+            "new batches by polling every 2 s, as the Go processor does here."
+        ),
+        "removed_for": COMPAT_GO,
+    },
+    {
+        "topic": "Leases",
+        "detail": (
+            "Rust leases a batch for 60 s and renews every 15 s; Go leases for 5 minutes. With compat: go Rust "
+            "leases for 5 minutes and renews every 120 s."
+        ),
+        "removed_for": COMPAT_GO,
+    },
+    {
+        "topic": "Request headers",
+        "detail": (
+            "The Rust worker sends x-llm-d-inference-fairness-id with the tenant on every request and copies a "
+            "batch's trace context into the request headers as well as the message metadata. Go sends neither. "
+            "The bench stores no trace context (no client traceparent, no span export), so only the fairness "
+            "header applies. With compat: go Rust sends neither."
+        ),
+        "removed_for": COMPAT_GO,
+    },
+]
+
+ASYMMETRIES: list[Asymmetry] = [
     {
         "topic": "Topology",
         "detail": (
-            "Both sides run one container per role with the same limits per role: api 2 CPUs / 1 GiB, "
+            "Every side runs one container per role with the same limits per role: api 2 CPUs / 1 GiB, "
             "worker 2 CPUs / 1 GiB, gc 0.5 CPU / 256 MiB (memory swap equal to memory). Go runs three "
             "binaries (apiserver, batch-processor, batch-gc); Rust runs one binary three times with roles "
             "[api], [worker], [gc], the layout its Helm chart deploys by default. Rust can also run every "
-            "role in one process; that shape is not measured here."
+            "role in one process; that shape is not measured here. Rust (compat: go) is the same Rust image "
+            "with compat: go, max_concurrent_batches 4 and claim_interval_ms 2000 (the Go processor's "
+            "num_workers and poll_interval here), on its own database, bucket and queues; the size and "
+            "startup phases do not measure it."
         ),
     },
     {
@@ -58,14 +110,16 @@ ASYMMETRIES: list[dict[str, str]] = [
             "Go processor: task_wait_time 500 ms, poll_interval 2 s (Go requires task_wait_time < "
             "poll_interval), progress updates every 1 s, result poll timeout 2 s. Rust worker: "
             "claim_interval 500 ms, poll_interval 500 ms, result receive wait 1 s. These are the difftest "
-            "values and bound how fast a small batch can finish on each side."
+            "values and bound how fast a small batch can finish on each side. Rust (compat: go) claims every "
+            "2 s and otherwise polls as Rust does."
         ),
     },
     {
         "topic": "Shared dependencies",
         "detail": (
-            "One Postgres 16 (databases go_gateway and rust_gateway), one Redis 7 (separate queue names), "
-            "one SeaweedFS S3 (buckets go-gateway and rust-gateway), one llm-d-async worker and one vcr "
+            "One Postgres 16 (databases go_gateway, rust_gateway and rust_go_gateway), one Redis 7 (separate "
+            "queue names), one SeaweedFS S3 (buckets go-gateway, rust-gateway and rust-go-gateway), one "
+            "llm-d-async worker and one vcr "
             "replay server, none of them resource limited. Only one side is under load at a time."
         ),
     },
@@ -110,9 +164,10 @@ ASYMMETRIES: list[dict[str, str]] = [
             "in the api and worker containers."
         ),
     },
+    *COMPAT_ASYMMETRIES,
 ]
 
-CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
+CLUSTER_ASYMMETRIES: list[Asymmetry] = [
     {
         "topic": "Versions compared",
         "detail": (
@@ -125,10 +180,12 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
     {
         "topic": "Topology and limits",
         "detail": (
-            "Both sides run api x2, worker x2, gc x1 with requests equal to limits (Guaranteed QoS): api 2 CPUs / "
+            "Every side runs api x2, worker x2, gc x1 with requests equal to limits (Guaranteed QoS): api 2 CPUs / "
             "1 GiB, worker 2 CPUs / 1 GiB, gc 0.5 CPU / 256 MiB, all pinned to one node (see the environment). "
             "Go's worker is the processor StatefulSet with a 10 GiB node-disk emptyDir for staged input files; Rust's "
-            "worker stages nothing. Go ships three images, Rust one."
+            "worker stages nothing. Go ships three images, Rust one. Rust (compat: go) is the Rust release with "
+            "k8s/values/rust-go.yaml (compat: go, max_concurrent_batches 4, claim_interval_ms 2000) on its own "
+            "database, bucket and queues; size, startup and the real-model phase do not measure it."
         ),
     },
     {
@@ -162,13 +219,15 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
         "detail": (
             "Rust workers wake on Postgres LISTEN/NOTIFY when a batch is created or a cancellation is requested "
             "(worker.batch_notifications, on by default) and still poll every 500 ms. The Go processor only polls "
-            "(pollInterval 2s, taskWaitTime 500ms). Short batches measure this difference as much as dispatch."
+            "(pollInterval 2s, taskWaitTime 500ms). Short batches measure this difference as much as dispatch. "
+            "Rust (compat: go) only polls, every 2 s."
         ),
+        "removed_for": COMPAT_GO,
     },
     {
         "topic": "Shared dependencies",
         "detail": (
-            "One Postgres, Valkey, SeaweedFS, vcr and llm-d-async serve both sides with separate databases, buckets "
+            "One Postgres, Valkey, SeaweedFS, vcr and llm-d-async serve every side with separate databases, buckets "
             "and queues; only one side is under load at a time. They run with fixed limits, off the gateway node and "
             "the load generator node."
         ),
@@ -187,14 +246,20 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
             "each run, not a peak, and memory is cgroup memory.peak since container start (restarted per operation)."
         ),
     },
+    *(item for item in COMPAT_ASYMMETRIES if item["topic"] != "Batch notifications"),
 ]
+
+
+def to_json(items: list[Asymmetry]) -> list[Json]:
+    """Entries as recorded in results.json."""
+    return [{key: list(value) if isinstance(value, list) else value for key, value in item.items()} for item in items]
 
 
 def as_json() -> list[Json]:
     """The local list as recorded in results.json."""
-    return [dict(item) for item in ASYMMETRIES]
+    return to_json(ASYMMETRIES)
 
 
 def cluster_as_json() -> list[Json]:
     """The cluster list as recorded in results.json."""
-    return [dict(item) for item in CLUSTER_ASYMMETRIES]
+    return to_json(CLUSTER_ASYMMETRIES)

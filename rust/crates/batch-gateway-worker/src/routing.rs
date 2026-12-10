@@ -39,8 +39,9 @@ pub(crate) struct Router {
 }
 
 impl Router {
-    /// A router over validated routing settings.
-    pub(crate) fn new(config: &RoutingConfig) -> Self {
+    /// A router over validated routing settings, sending the tenant as
+    /// fairness ID when `fairness_from_tenant` is true.
+    pub(crate) fn new(config: &RoutingConfig, fairness_from_tenant: bool) -> Self {
         let mut queues: Vec<String> = Vec::new();
         let mut route = |config: &RouteConfig| {
             let queue = queues
@@ -65,7 +66,7 @@ impl Router {
             queues,
             models,
             default,
-            fairness_from_tenant: config.fairness_id_from_tenant,
+            fairness_from_tenant,
         }
     }
 
@@ -127,15 +128,18 @@ mod tests {
 
     #[test]
     fn models_route_to_their_queue_and_others_to_the_default() {
-        let router = Router::new(&RoutingConfig {
-            models: BTreeMap::from([
-                ("a".to_owned(), route("qa", Some("critical"))),
-                ("b".to_owned(), route("qb", None)),
-                ("c".to_owned(), route("qa", None)),
-            ]),
-            default_route: Some(route("qd", Some("sheddable"))),
-            fairness_id_from_tenant: true,
-        });
+        let router = Router::new(
+            &RoutingConfig {
+                models: BTreeMap::from([
+                    ("a".to_owned(), route("qa", Some("critical"))),
+                    ("b".to_owned(), route("qb", None)),
+                    ("c".to_owned(), route("qa", None)),
+                ]),
+                default_route: Some(route("qd", Some("sheddable"))),
+                fairness_id_from_tenant: None,
+            },
+            true,
+        );
         assert_eq!(router.queues(), ["qd", "qa", "qb"]);
         assert_eq!(
             router.route(Some("a")),
@@ -157,11 +161,14 @@ mod tests {
 
     #[test]
     fn without_a_default_unknown_models_have_no_route() {
-        let router = Router::new(&RoutingConfig {
-            models: BTreeMap::from([("a".to_owned(), route("qa", None))]),
-            default_route: None,
-            fairness_id_from_tenant: false,
-        });
+        let router = Router::new(
+            &RoutingConfig {
+                models: BTreeMap::from([("a".to_owned(), route("qa", None))]),
+                default_route: None,
+                fairness_id_from_tenant: None,
+            },
+            false,
+        );
         assert!(router.route(Some("A")).is_none());
         assert!(router.route(None).is_none());
         assert_eq!(
@@ -176,12 +183,12 @@ mod tests {
 
     #[test]
     fn gateway_headers_override_pass_through_headers() {
-        let config = |fairness| RoutingConfig {
+        let config = RoutingConfig {
             models: BTreeMap::new(),
             default_route: Some(route("q", Some("critical"))),
-            fairness_id_from_tenant: fairness,
+            fairness_id_from_tenant: None,
         };
-        let router = Router::new(&config(true));
+        let router = Router::new(&config, true);
         let target = router.route(None).unwrap().clone();
         let mut headers = BTreeMap::from([
             (OBJECTIVE_HEADER.to_owned(), "spoofed".to_owned()),
@@ -193,7 +200,7 @@ mod tests {
         assert_eq!(headers[FAIRNESS_HEADER], "tenant-a");
         assert_eq!(headers["authorization"], "Bearer x");
 
-        let router = Router::new(&config(false));
+        let router = Router::new(&config, false);
         let mut headers = BTreeMap::new();
         router.apply_headers(&target, "tenant-a", &mut headers);
         assert_eq!(headers.len(), 1);

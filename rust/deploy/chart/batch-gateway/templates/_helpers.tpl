@@ -157,13 +157,20 @@ devSecrets.
 
 {{/*
 The config file of Deployment entry `name`: config with roles set from the
-entry and, when an OTLP endpoint is configured, a tracing section from
-tracing with each key the entry's tracing sets replaced whole.
+entry, compat set from compat when that is not empty and, when an OTLP
+endpoint is configured, a tracing section from tracing with each key the
+entry's tracing sets replaced whole.
 Takes (dict "root" $ "name" name "deployment" entry).
 */}}
 {{- define "batch-gateway.configDocument" -}}
 {{- $config := deepCopy .root.Values.config }}
 {{- $_ := set $config "roles" .deployment.roles }}
+{{- if .root.Values.compat }}
+{{- if hasKey .root.Values.config "compat" }}
+{{- fail "config.compat is set from compat; remove it from config" }}
+{{- end }}
+{{- $_ := set $config "compat" .root.Values.compat }}
+{{- end }}
 {{- $tracing := deepCopy (.root.Values.tracing | default dict) }}
 {{- range $key, $value := .deployment.tracing | default dict }}
 {{- $_ := set $tracing $key $value }}

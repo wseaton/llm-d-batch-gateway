@@ -20,6 +20,9 @@ the full JSON report with raw and normalized transcripts goes to
 - `just diff-up-rust`: the same plus the `rust-gateway` service on `127.0.0.1:18180`.
 - `just diff-up-rust-sql`: the same with the Rust gateway on the llm-d-async SQL transport
   (`config/rust-gateway-sql.yaml` and the `llm-d-async-sql` worker).
+- `just diff-up-rust-compat-go`: like `diff-up-rust`, with the Rust gateway on `compat: go`
+  (`config/rust-gateway-compat-go.yaml`). `just difftest` then reports as stale the allowlist
+  entries for the differences `compat: go` removes.
 - `just diff-up-praxis`: like `diff-up`, with Vector recording the praxis filters of
   `just praxis-serve` as the right side (see [Praxis](#praxis)).
 - `just diff-down`: stop everything and delete the volumes.

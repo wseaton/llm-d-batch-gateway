@@ -18,7 +18,10 @@ difftest/Containerfile.rust .`, or for amd64 on a cluster with `just e2e-build C
 The `config` value is the gateway configuration file (`crates/batch-gateway/config.example.yaml`)
 passed through verbatim. The chart renders one ConfigMap per Deployment and sets `roles` from the
 Deployment entry; do not set `config.roles`. Container ports come from `config.api.listen` and
-`config.observability.listen`; the grace period from `config.api.shutdown_timeout`.
+`config.observability.listen`; the grace period from `config.api.shutdown_timeout`. `compat: go`
+sets `compat` in every Deployment's config, giving the options in
+[operations.md](../docs/operations.md#go-compatibility) Go's values; leave `config.compat` unset
+when using it: the chart refuses both.
 
 `helm upgrade --install batch-gateway chart/batch-gateway -n NS -f my-values.yaml`.
 

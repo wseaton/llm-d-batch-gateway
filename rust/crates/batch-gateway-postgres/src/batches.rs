@@ -35,13 +35,28 @@ pub struct PostgresBatchCatalog {
     db: Database,
     /// Batches table.
     batches: TableName,
+    /// Whether creates and cancellation requests send `NOTIFY`.
+    notifications: bool,
 }
 
 impl PostgresBatchCatalog {
-    /// The catalog of the migrated table `batches` over `db`.
+    /// The catalog of the migrated table `batches` over `db`. Creates and
+    /// cancellation requests send `NOTIFY` (see [`notify`]).
     #[must_use]
     pub const fn new(db: Database, batches: TableName) -> Self {
-        Self { db, batches }
+        Self {
+            db,
+            batches,
+            notifications: true,
+        }
+    }
+
+    /// This catalog, sending `NOTIFY` on creates and cancellation requests
+    /// only when `notifications` is true.
+    #[must_use]
+    pub const fn with_notifications(mut self, notifications: bool) -> Self {
+        self.notifications = notifications;
+        self
     }
 
     /// The batches table.

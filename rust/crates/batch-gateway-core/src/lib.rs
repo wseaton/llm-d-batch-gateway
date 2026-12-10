@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod batches;
+pub mod compat;
 pub mod error;
 pub mod files;
 pub mod ids;

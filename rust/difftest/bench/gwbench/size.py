@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import IO
 
 from gwbench.common import Json, log, sh
-from gwbench.stack import SIDES, SideName
+from gwbench.stack import IMAGE_SIDES, SIDES, SideName
 
 STRIP_IMAGE = "docker.io/library/rust:1-bookworm"
 METHOD = (
@@ -134,7 +134,8 @@ def binaries(side: SideName, ref: str, work: Path) -> list[BinarySize]:
 def measure(work_root: Path) -> dict[str, Json]:
     """Size section of results.json; scratch files go under `work_root`."""
     result: dict[str, Json] = {"method": METHOD}
-    for name, side in SIDES.items():
+    for name in IMAGE_SIDES:
+        side = SIDES[name]
         log(f"size: {side.label}")
         work_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=work_root) as tmp:

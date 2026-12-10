@@ -71,6 +71,15 @@ tracing:
   sampler:
     kind: always_on
 
+# native or go, rendered into every Deployment's config as compat. go makes
+# each config key that has a compat default take the value the Go gateway
+# uses (no tenant quota enforcement, no batch notifications, Go's worker
+# concurrency, lease and poll intervals, gc interval, trace context in
+# message metadata only, no fairness ID, ingest stops at the first invalid
+# line); a key set in config keeps its value. Empty leaves compat out of
+# the config, which means native. Leave config.compat unset when using this.
+compat: ""
+
 # The batch-gateway configuration file, rendered verbatim into a ConfigMap
 # per Deployment with `roles` set from the Deployment entry. Schema:
 # crates/batch-gateway/config.example.yaml. Keep secrets out of it: use
