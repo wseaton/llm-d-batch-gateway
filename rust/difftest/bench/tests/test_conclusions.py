@@ -15,7 +15,13 @@ LOCAL = J(
         "api": {
             "summary": [
                 {"op": "file_list", "concurrency": 16, "side": "go", "throughput_rps": summarize([12877.0])},
-                {"op": "file_list", "concurrency": 16, "side": "rust", "throughput_rps": summarize([7993.0])},
+                {
+                    "op": "file_list",
+                    "concurrency": 16,
+                    "side": "rust",
+                    "throughput_rps": summarize([7993.0]),
+                    "resources": {"cpu_cores": summarize([1.09041])},
+                },
             ]
         },
         "batch": {"summary": [{"lines": 1000, "side": "rust", "wall_s": summarize([1.5])}]},
@@ -35,6 +41,7 @@ class Substitute(unittest.TestCase):
             "{{local.batch.summary[lines=1000,side=rust].wall_s}}": "1.50 s",
             "{{ ratio(local.size.go.image_compressed_bytes, local.size.rust.image_compressed_bytes) }}": "0.40x",
             "{{local.api.summary[op=file_list,concurrency=16,side=go].throughput_rps | int}}": "12,877",
+            "{{local.api.summary[op=file_list,concurrency=16,side=rust].resources.cpu_cores}}": "1.09",
         }
         for reference, expected in cases.items():
             with self.subTest(reference=reference):

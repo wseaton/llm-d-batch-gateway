@@ -497,19 +497,23 @@ def metrics_section(doc: Document, metrics_path: Path) -> None:
     doc.add(Para(f"Embedded from {metrics_path.name}."), Raw(f'<div class="embedded">{markdown_to_html(text, heading_offset=2)}</div>', text))
 
 
-def e2e_section(doc: Document, e2e_path: Path) -> None:
-    """The real-hardware acceptance report."""
+def e2e_section(doc: Document, runs: list[tuple[str, Path]]) -> None:
+    """The real-hardware acceptance reports, one subsection per labeled run."""
     doc.add(Heading(1, "Real-hardware end-to-end test", "e2e"))
-    if not e2e_path.exists():
-        doc.add(Para(f"Not available: {e2e_path} does not exist. Run `just e2e-test CONTEXT NAMESPACE --report {e2e_path}` against a deployed stack and regenerate this report.", "missing"))
-        return
-    report = J.load(e2e_path)
-    doc.add(Para(f"Base URL {report['base_url'].text()}, model {report['model'].text()}, started {report['started_at'].text()}, {report['wall_seconds'].num0():.0f} s in total; overall {'PASS' if report['passed'].value else 'FAIL'}."))
-    rows = []
-    for scenario in report["scenarios"].arr():
-        counts = ", ".join(f"{k}: {v.text()}" for k, v in scenario["request_counts"].members())
-        rows.append([scenario["name"].text(), "pass" if scenario["passed"].value else "FAIL", scenario["status"].text(), f"{scenario['wall_seconds'].num0():.1f} s", counts, scenario["output_lines"].text(), scenario["error_lines"].text(), "; ".join(f.text() for f in scenario["failures"].arr()[:5])])
-    doc.add(Table(["Scenario", "Result", "Batch status", "Wall", "Request counts", "Output lines", "Error lines", "Failures"], rows, numeric=False))
+    for index, (label, path) in enumerate(runs):
+        if len(runs) > 1:
+            doc.add(Heading(2, label, f"e2e-{index + 1}"))
+        if not path.exists():
+            doc.add(Para(f"Not available: {path} does not exist. Run `just e2e-test CONTEXT NAMESPACE --report {path}` against a deployed stack and regenerate this report.", "missing"))
+            continue
+        report = J.load(path)
+        intro = f"{label}: " if len(runs) == 1 and label else ""
+        doc.add(Para(f"{intro}base URL {report['base_url'].text()}, model {report['model'].text()}, started {report['started_at'].text()}, {report['wall_seconds'].num0():.0f} s in total; overall {'PASS' if report['passed'].value else 'FAIL'}."))
+        rows = []
+        for scenario in report["scenarios"].arr():
+            counts = ", ".join(f"{k}: {v.text()}" for k, v in scenario["request_counts"].members())
+            rows.append([scenario["name"].text(), "pass" if scenario["passed"].value else "FAIL", scenario["status"].text(), f"{scenario['wall_seconds'].num0():.1f} s", counts, scenario["output_lines"].text(), scenario["error_lines"].text(), scenario["usage"]["completion_tokens"].text(), "; ".join(f.text() for f in scenario["failures"].arr()[:5])])
+        doc.add(Table(["Scenario", "Result", "Batch status", "Wall", "Request counts", "Output lines", "Error lines", "Completion tokens", "Failures"], rows, caption=label, numeric=False))
 
 
 def appendix(doc: Document, paths: list[Path]) -> None:

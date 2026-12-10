@@ -14,6 +14,9 @@ from pathlib import Path
 
 type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 
+CLUSTER_RETRIES = (2, 5, 10, 20, 40)
+NOT_SENT = re.compile(r"TLS handshake timeout|Unable to connect to the server|connect: connection refused|dial tcp .*: i/o timeout|no such host")
+
 BENCH_DIR = Path(__file__).resolve().parent.parent
 DIFFTEST_DIR = BENCH_DIR.parent
 RUST_DIR = DIFFTEST_DIR.parent
@@ -37,8 +40,8 @@ def public_name(text: str) -> str:
 
 
 def log(message: str) -> None:
-    """Progress line on stderr with a wall clock prefix."""
-    print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
+    """Progress line on stderr with a wall clock prefix and the cluster's internal name dropped."""
+    print(f"[{time.strftime('%H:%M:%S')}] {public_name(message)}", file=sys.stderr, flush=True)
 
 
 def sh(
@@ -49,13 +52,22 @@ def sh(
     env: dict[str, str] | None = None,
     stdin: str | None = None,
 ) -> str:
-    """Run `args` with `stdin` as input, return stdout; CommandError on failure when `check`."""
-    try:
-        done = subprocess.run(
-            list(args), capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env, check=False, input=stdin
-        )
-    except subprocess.TimeoutExpired as error:
-        raise CommandError(f"timed out after {timeout}s: {' '.join(args)}") from error
+    """Run `args` with `stdin` as input, return stdout; CommandError on failure when `check`.
+
+    kubectl and helm calls that fail before reaching the API server are retried.
+    """
+    retries = CLUSTER_RETRIES if args and args[0] in ("kubectl", "helm") else ()
+    for attempt, pause in enumerate((*retries, None)):
+        try:
+            done = subprocess.run(
+                list(args), capture_output=True, text=True, timeout=timeout, cwd=cwd, env=env, check=False, input=stdin
+            )
+        except subprocess.TimeoutExpired as error:
+            raise CommandError(f"timed out after {timeout}s: {' '.join(args)}") from error
+        if done.returncode == 0 or pause is None or not NOT_SENT.search(done.stderr):
+            break
+        log(f"{args[0]} did not reach the API server (attempt {attempt + 1}), retrying in {pause}s: {done.stderr.strip()[-200:]}")
+        time.sleep(pause)
     if check and done.returncode != 0:
         raise CommandError(f"exit {done.returncode}: {' '.join(args)}\n{done.stderr.strip()[-2000:]}")
     return done.stdout
@@ -100,6 +112,6 @@ def summarize(values: Sequence[float]) -> dict[str, Json]:
 
 
 def write_json(path: Path, value: Json) -> None:
-    """Write `value` as indented JSON, creating parent directories."""
+    """Write `value` as indented JSON with the cluster's internal name dropped, creating parent directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2) + "\n")
+    path.write_text(public_name(json.dumps(value, indent=2)) + "\n")

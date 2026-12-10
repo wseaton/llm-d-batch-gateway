@@ -1,6 +1,7 @@
 # The load generator and the registry reader of the cluster bench. Both idle
-# until gwbench execs into them. The load generator runs on the CPU node
-# class but never on a node with a gateway pod; it reaches the gateways
+# until gwbench execs into them. gwbench/cluster.py pins the load generator to
+# its own node (never one with a gateway pod) and keeps the registry reader off
+# the gateway and load generator nodes. The load generator reaches the gateways
 # through their Services. The registry reader reads the image pull secret
 # named in it as its auth file.
 apiVersion: v1
@@ -13,8 +14,6 @@ metadata:
     bench.llm-d.ai/placement: loadgen
 spec:
   terminationGracePeriodSeconds: 1
-  nodeSelector:
-    node.kubernetes.io/instance-type: cd-hp-a96-genoa
   affinity:
     podAntiAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
@@ -22,6 +21,10 @@ spec:
           labelSelector:
             matchLabels:
               bench.llm-d.ai/placement: gateway
+  tolerations:
+    - key: is_gpu
+      operator: Exists
+      effect: PreferNoSchedule
   securityContext:
     runAsNonRoot: true
     runAsUser: 12345
@@ -65,14 +68,6 @@ metadata:
     bench.llm-d.ai/placement: tools
 spec:
   terminationGracePeriodSeconds: 1
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: node.kubernetes.io/instance-type
-                operator: NotIn
-                values: [cd-hp-a96-genoa]
   tolerations:
     - key: is_gpu
       operator: Exists

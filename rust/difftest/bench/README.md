@@ -47,17 +47,18 @@ Phases:
 ## Cluster target
 
 `--target k8s --context C --namespace N` runs the same phases on a Kubernetes cluster (built for
-CoreWeave: CPU nodes of class `cd-hp-a96-genoa`, linux/amd64). Every kubectl and helm call that
+CoreWeave, linux/amd64). Every kubectl and helm call that
 changes the cluster is printed before it runs; reads and `kubectl exec` of the load generator are
 the only other cluster traffic. `--dry-run` renders every manifest into `<out>/k8s/rendered/`
 (Secrets with placeholder values) and validates each file with `kubectl apply --dry-run=client`.
 
 ```sh
 R=quay.io/wseaton/batch-gateway-rs@sha256:...
+O=rust/target/bench/k8s-full
 difftest/bench/run.sh deploy --target k8s --context coreweave --namespace NS --rust-image "$R" --dry-run
 difftest/bench/run.sh deploy --target k8s --context coreweave --namespace NS --rust-image "$R"   # changes the cluster
-difftest/bench/run.sh all --target k8s --context coreweave --namespace NS --quick                 # changes the cluster
-difftest/bench/run.sh real-model --target k8s --context coreweave --namespace NS                  # needs deployment/vllm ready
+difftest/bench/run.sh real-model --target k8s --context coreweave --namespace NS --out "$O"       # needs deployment/vllm ready
+difftest/bench/run.sh all --target k8s --context coreweave --namespace NS --out "$O"              # changes the cluster
 difftest/bench/run.sh teardown --target k8s --context coreweave --namespace NS                    # changes the cluster
 difftest/bench/run.sh report rust/target/bench/<local run>/results.json --cluster rust/target/bench/k8s-<run>/results.json
 ```
@@ -70,14 +71,31 @@ releases `bench-go` and `bench-rs` (teardown removes exactly those):
 - `k8s/manifests/deps.yaml`: one Postgres (databases `bench_go`, `bench_rs` and their `_startup`
   twins), Valkey, SeaweedFS (buckets `bench-go`, `bench-rs`), vllm-vcr 0.2.5 replaying the difftest
   dataset, llm-d-async v1.1.0 (`k8s/llm-d-async-transport.json`: queues `bench-{go,rs}.vcr` to vcr,
-  `bench-{go,rs}.vllm` to the namespace's `vllm` Service). Fixed limits, kept off the CPU node class.
+  `bench-{go,rs}.vllm` to the namespace's `vllm` Service). Fixed limits, kept off the gateway and
+  load generator nodes.
 - Go v1.1.0 from `charts/batch-gateway` at the `v1.1.0` tag (`git archive`) with `k8s/values/go.yaml`,
   Rust from `rust/deploy/chart/batch-gateway` with `k8s/values/rust.yaml`: api x2, worker x2, gc x1,
-  requests equal to limits, every pod pinned to `--gateway-node` (default: the first
-  `cd-hp-a96-genoa` node by name). Images and placement go in a generated overlay.
-- `k8s/manifests/loadgen.yaml`: `bench-loadgen` (k6, 8 CPUs, required anti-affinity from gateway
-  pods, so it lands on the other CPU node) and `bench-registry` (skopeo with the pull secret
+  requests equal to limits, every pod of both sides pinned to one node and tolerating the soft
+  `is_gpu=true:PreferNoSchedule` taint. Images and placement go in a generated overlay.
+- `k8s/manifests/loadgen.yaml`: `bench-loadgen` (k6, 8 CPUs, pinned to the load generator node,
+  with required anti-affinity from gateway pods) and `bench-registry` (skopeo with the pull secret
   `quay-wseaton-pull`, which must already exist in the namespace).
+
+Placement. `deploy` (and `--dry-run`) picks the gateway node and then the load generator node as
+the schedulable nodes with the most CPU not requested by other pods, unless `--gateway-node` and
+`--loadgen-node` name them. Any node class works, GPU nodes included (the gateways request no
+GPU). Before installing anything, `deploy` compares each node's allocatable CPU, memory and pods
+minus what non-bench pods request against what both releases plus a startup pod need (from
+`helm template`), and against the load generator's requests, and stops with both numbers if
+either node is short. Later phases read the placement back from the deployed bench. The report
+records each node's instance type, GPU class and CPU model, and says when the gateways ran on a
+GPU node's CPUs. Other tenants share every node, so expect noise: before each phase the bench
+reads what other pods request on the gateway and load generator nodes (CPU, GPUs, pod count) into
+`tenants` in results.json, and the report gives the range. Requests are not usage.
+
+Every measurement phase adds to `<out>/results.json` when it exists (same `--out`, same mode), so
+`real-model` and `all` can run as separate commands and still produce one file;
+`run.invocations` lists each command with its phases, wall time and any abort reason.
 
 Phases on the cluster: `size` reads linux/amd64 manifests from the registry; `startup` creates
 pods from the live API pod template with a native sidecar (`k8s/prober.py`) sharing the process
@@ -165,6 +183,8 @@ the results. It also folds in, when present: the differential test report
 the metrics mapping (`rust/docs/metrics.md`) and the real-hardware acceptance report
 (`rust/target/e2e/report.json`); override the paths with `--difftest`, `--allowlist`,
 `--metrics-doc` and `--e2e`. Missing inputs show as a placeholder saying how to produce them.
+`--e2e` repeats as `LABEL=PATH`, one subsection per run, for example
+`--e2e "Redis transport, image 859f6f5f=deploy/e2e/acceptance/target/e2e/report-redis.json"`.
 `--cluster K8S_RESULTS_JSON` adds the cluster run as its own part; no chart or table mixes the two.
 
 ### Conclusions
@@ -188,7 +208,8 @@ The root is `local` (the positional results.json of a local run) or `cluster` (t
 rest is the JSON path in results.json; `name[key=value,...]` picks the one row of a list whose
 fields match. A summary object resolves to its median. The format follows the nearest key with a
 unit, as the tables do: `_bytes` in MiB, `_ms` and latency quantiles in ms, `_s` in seconds,
-`_rps` and `_per_s` as rates, `_percent` as percent; `| mib|ms|s|rate|percent|int|raw` overrides
+`_rps` and `_per_s` as rates, `_percent` as percent, `_cores` with two decimals;
+`| mib|ms|s|rate|percent|int|cores|raw` overrides
 it. Any reference that does not resolve to exactly one number fails the build, listing every bad
 reference.
 

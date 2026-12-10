@@ -20,7 +20,9 @@ from gwbench.stack import Role, SideName
 
 K8S_DIR = BENCH_DIR / "k8s"
 PART_OF = "app.kubernetes.io/part-of=batch-gateway-bench"
-CPU_NODE_CLASS = "cd-hp-a96-genoa"
+GPU_TAINT_TOLERATION: dict[str, Json] = {"key": "is_gpu", "operator": "Exists", "effect": "PreferNoSchedule"}
+BENCH_RELEASES = ("bench-go", "bench-rs")
+STARTUP_POD_CPU = 3.0
 PULL_SECRET = "quay-wseaton-pull"
 TENANT_HEADER = "X-MaaS-Username"
 VCR_MODEL = "difftest-model"
@@ -139,6 +141,7 @@ class Cluster:
     kube: Kube
     rust_image: str
     gateway_node: str
+    loadgen_node: str
     work_dir: Path
 
     def go_chart(self) -> Path:
@@ -154,11 +157,49 @@ class Cluster:
         return target
 
     def placement(self, side: ClusterSide) -> dict[str, Json]:
-        """Node selector and pod labels of every gateway pod."""
+        """Node selector, toleration of the soft GPU taint and pod labels of every gateway pod."""
         return {
-            "nodeSelector": {"kubernetes.io/hostname": self.gateway_node, "node.kubernetes.io/instance-type": CPU_NODE_CLASS},
+            "nodeSelector": {"kubernetes.io/hostname": self.gateway_node},
+            "tolerations": [dict(GPU_TAINT_TOLERATION)],
             "podLabels": {"bench.llm-d.ai/placement": "gateway", "bench.llm-d.ai/side": side.name.value},
         }
+
+    @staticmethod
+    def local_objects(text: str) -> list[dict[str, Any]]:
+        """The objects `kubectl create --dry-run=client -o json` prints, one JSON document after another."""
+        decoder = json.JSONDecoder()
+        objects: list[dict[str, Any]] = []
+        position = 0
+        while position < len(text):
+            if text[position].isspace():
+                position += 1
+                continue
+            value, position = decoder.raw_decode(text, position)
+            objects.extend(value.get("items", [value]))
+        return objects
+
+    def placed(self, path: Path) -> list[dict[str, Any]]:
+        """The objects of a static manifest with node placement: the load generator on its node, the rest off both bench nodes."""
+        items = self.local_objects(sh(self.kube.kubectl("create", "--dry-run=client", "-o", "json", "-f", str(path)), timeout=120))
+        avoid = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "NotIn", "values": [self.gateway_node, self.loadgen_node]}]}
+                    ]
+                }
+            }
+        }
+        for item in items:
+            spec = item["spec"] if item["kind"] == "Pod" else item.get("spec", {}).get("template", {}).get("spec")
+            if spec is None:
+                continue
+            labels = item["metadata"].get("labels", {}) if item["kind"] == "Pod" else item["spec"]["template"]["metadata"].get("labels", {})
+            if labels.get("bench.llm-d.ai/placement") == "loadgen":
+                spec["nodeSelector"] = {"kubernetes.io/hostname": self.loadgen_node}
+            else:
+                spec["affinity"] = {**spec.get("affinity", {}), **copy.deepcopy(avoid)}
+        return items
 
     def overlay(self, side: ClusterSide) -> Path:
         """The generated values overlay: images and placement."""
@@ -170,6 +211,7 @@ class Cluster:
                 image = split_image(ref)
                 section: dict[str, Json] = {"image": {"repository": image["repository"], "tag": image["tag"], "digest": image["digest"]}}
                 section["nodeSelector"] = place["nodeSelector"]
+                section["tolerations"] = place["tolerations"]
                 if component != "gc":
                     section["podLabels"] = place["podLabels"]
                 values[component] = section
@@ -258,15 +300,16 @@ class Cluster:
 
         write("00-secrets.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": self.secret_objects(placeholder=True)}, indent=2))
         write("10-configmaps.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": self.config_maps()}, indent=2))
-        write("20-deps.yaml", (K8S_DIR / "manifests" / "deps.yaml").read_text())
+        write("20-deps.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": self.placed(K8S_DIR / "manifests" / "deps.yaml")}, indent=2))
         for index, side in enumerate(SIDES.values()):
             text = sh(["helm", "template", *self.helm_args(side), "--namespace", self.kube.namespace], timeout=120)
             write(f"{30 + index}-{side.release}.yaml", text)
-        write("40-loadgen.yaml", (K8S_DIR / "manifests" / "loadgen.yaml").read_text())
+        write("40-loadgen.json", json.dumps({"apiVersion": "v1", "kind": "List", "items": self.placed(K8S_DIR / "manifests" / "loadgen.yaml")}, indent=2))
         pods: list[Json] = []
         for side in SIDES.values():
-            rendered = json.loads(sh(self.kube.kubectl("apply", "--dry-run=client", "-o", "json", "-f", str(out / f"{30 + list(SIDES).index(side.name)}-{side.release}.yaml")), timeout=120))
-            items = rendered.get("items", [rendered])
+            items = self.local_objects(
+                sh(self.kube.kubectl("create", "--dry-run=client", "-o", "json", "-f", str(out / f"{30 + list(SIDES).index(side.name)}-{side.release}.yaml")), timeout=120)
+            )
             workload = side.workloads[Role.API]
             template = next(i["spec"]["template"]["spec"] for i in items if i["kind"].lower() == workload.kind and i["metadata"]["name"] == workload.name)
             pods.append(startup_pod(side, template, f"bench-startup-{side.name.value}-dryrun"))
@@ -274,19 +317,47 @@ class Cluster:
         return files
 
     def validate(self, files: list[Path]) -> None:
-        """`kubectl apply --dry-run=client` of every rendered file against the context."""
+        """`kubectl apply --dry-run=client` of every rendered file; the startup pods also server-side, which persists nothing."""
         for path in files:
-            out = sh(self.kube.kubectl("apply", "--dry-run=client", "-f", str(path)), timeout=120)
-            log(f"dry run {path.name}: {len(out.splitlines())} objects valid")
+            mode = "server" if path.name.startswith("50-") else "client"
+            out = sh(self.kube.kubectl("apply", f"--dry-run={mode}", "-f", str(path)), timeout=120)
+            log(f"dry run ({mode}) {path.name}: {len(out.splitlines())} objects valid")
+
+    def gateway_needs(self) -> Capacity:
+        """CPU, memory and pods both releases request, plus one startup pod."""
+        need = Capacity(cpu=STARTUP_POD_CPU, memory=1024**3 + 128 * 1024**2, pods=1)
+        for side in SIDES.values():
+            text = sh(["helm", "template", *self.helm_args(side), "--namespace", self.kube.namespace], timeout=120)
+            for item in self.local_objects(sh(self.kube.kubectl("create", "--dry-run=client", "-o", "json", "-f", "-"), stdin=text, timeout=120)):
+                if item["kind"] not in ("Deployment", "StatefulSet"):
+                    continue
+                replicas = int(item["spec"].get("replicas", 1))
+                pod = requests_of(item["spec"]["template"]["spec"])
+                need = need + Capacity(cpu=pod.cpu * replicas, memory=pod.memory * replicas, pods=replicas)
+        return need
+
+    def loadgen_needs(self) -> Capacity:
+        """What the load generator pod requests."""
+        pod = next(item for item in self.placed(K8S_DIR / "manifests" / "loadgen.yaml") if item["metadata"]["name"] == "bench-loadgen")
+        return requests_of(pod["spec"])
 
     def preflight(self) -> None:
-        """Read-only checks: namespace, pull secret, gateway node class."""
+        """Read-only checks: namespace, pull secret, distinct nodes, room for the gateways and the load generator."""
         self.kube.read("get", "namespace", self.kube.namespace)
         self.kube.read("get", "secret", PULL_SECRET)
-        node = json.loads(sh(["kubectl", "--context", self.kube.context, "get", "node", self.gateway_node, "-o", "json"]))
-        kind = node["metadata"]["labels"].get("node.kubernetes.io/instance-type")
-        if kind != CPU_NODE_CLASS:
-            raise CommandError(f"gateway node {self.gateway_node} is {kind}, not {CPU_NODE_CLASS}")
+        if self.gateway_node == self.loadgen_node:
+            raise CommandError("the gateway node and the load generator node must differ")
+        for node, need, what in (
+            (self.gateway_node, self.gateway_needs(), "both gateway releases and a startup pod"),
+            (self.loadgen_node, self.loadgen_needs(), "the load generator"),
+        ):
+            free = free_capacity(self.kube.context, node)
+            log(f"node {node}: free {free.describe()}; needed for {what}: {need.describe()}")
+            if free.cpu < need.cpu or free.memory < need.memory or free.pods < need.pods:
+                raise CommandError(
+                    f"node {node} cannot hold {what}: free {free.describe()}, needed {need.describe()}. "
+                    "Pick other nodes with --gateway-node and --loadgen-node, or leave them out to choose automatically."
+                )
 
     def deploy(self) -> None:
         """Create every bench resource in order and wait for each to be ready."""
@@ -297,33 +368,27 @@ class Cluster:
         elif existing != set(SECRETS):
             raise CommandError(f"some bench Secrets exist ({sorted(existing)}) and others do not; run teardown first")
         self.kube.apply(self.config_maps(), what="bench ConfigMaps")
-        self.kube.mutate("apply", "-f", str(K8S_DIR / "manifests" / "deps.yaml"))
+        self.kube.mutate("delete", "job/bench-buckets", "--ignore-not-found", "--wait")
+        self.kube.apply(self.placed(K8S_DIR / "manifests" / "deps.yaml"), what="bench dependencies (deps.yaml with node placement)")
         for name in DEPS_DEPLOYMENTS:
             self.kube.mutate("rollout", "status", f"deployment/{name}", "--timeout=15m", timeout=960)
         self.kube.mutate("wait", "--for=condition=complete", "job/bench-buckets", "--timeout=5m", timeout=330)
         for side in SIDES.values():
             self.kube.helm("upgrade", "--install", *self.helm_args(side), "--wait", "--timeout", "10m")
-        self.kube.mutate("apply", "-f", str(K8S_DIR / "manifests" / "loadgen.yaml"))
+        self.kube.apply(self.placed(K8S_DIR / "manifests" / "loadgen.yaml"), what="load generator and registry reader (loadgen.yaml with node placement)")
         self.kube.mutate("wait", "--for=condition=Ready", "pod/bench-loadgen", "pod/bench-registry", "--timeout=5m", timeout=330)
-
-    def teardown(self) -> None:
-        """Uninstall both releases and delete every resource labeled part-of=batch-gateway-bench."""
-        for side in SIDES.values():
-            self.kube.helm("uninstall", side.release, "--ignore-not-found", "--wait")
-        self.kube.mutate(
-            "delete", "pod,deployment,statefulset,service,configmap,secret,job,serviceaccount",
-            "-l", PART_OF, "--ignore-not-found", "--wait=true", timeout=600,
-        )
 
     def scale(self, side: ClusterSide, role: Role, replicas: int) -> None:
         """Scale one role of one side."""
         workload = side.workloads[role]
         self.kube.mutate("scale", f"{workload.kind}/{workload.name}", f"--replicas={replicas}")
 
-    def replicas(self, side: ClusterSide, role: Role) -> int:
-        """Desired replicas of one role."""
-        workload = side.workloads[role]
-        return int(self.kube.read("get", f"{workload.kind}/{workload.name}", "-o", "jsonpath={.spec.replicas}").strip() or "0")
+    def deployed_replicas(self, side: ClusterSide) -> dict[Role, int]:
+        """Replicas of each role as the Helm release set them, whatever an interrupted phase left scaled."""
+        values = json.loads(self.kube.helm_read("get", "values", side.release, "--all", "-o", "json"))
+        if side.name is SideName.GO:
+            return {role: int(values[workload.component]["replicaCount"]) for role, workload in side.workloads.items()}
+        return {role: int(values["deployments"][workload.component]["replicas"]) for role, workload in side.workloads.items()}
 
     def wait_rollout(self, side: ClusterSide, role: Role) -> None:
         """Wait until one role is fully rolled out."""
@@ -368,7 +433,7 @@ class Cluster:
 
     def reset_state(self) -> None:
         """Every gateway pod stopped, empty databases, buckets and queues, then every role started again."""
-        wanted = {(side.name, role): self.replicas(side, role) for side in SIDES.values() for role in Role}
+        wanted = {side.name: self.deployed_replicas(side) for side in SIDES.values()}
         for side in SIDES.values():
             for role in Role:
                 self.scale(side, role, 0)
@@ -380,7 +445,7 @@ class Cluster:
         self.flush_queues()
         for side in SIDES.values():
             for role in Role:
-                self.scale(side, role, wanted[(side.name, role)] or 1)
+                self.scale(side, role, wanted[side.name][role])
         for side in SIDES.values():
             for role in Role:
                 self.wait_rollout(side, role)
@@ -390,9 +455,6 @@ class Cluster:
         items = self.kube.read_json("get", "pods", "-l", side.selector(role), "--field-selector=status.phase=Running")["items"]
         return [item for item in items if isinstance(item, dict) and not item["metadata"].get("deletionTimestamp")]
 
-    def loadgen_node(self) -> str:
-        """Node of the load generator pod."""
-        return self.kube.read("get", "pod", "bench-loadgen", "-o", "jsonpath={.spec.nodeName}").strip()
 
 
 def startup_pod(side: ClusterSide, template_spec: dict[str, Any], name: str) -> dict[str, Json]:
@@ -401,6 +463,8 @@ def startup_pod(side: ClusterSide, template_spec: dict[str, Any], name: str) -> 
     spec["restartPolicy"] = "Never"
     spec["shareProcessNamespace"] = True
     spec["terminationGracePeriodSeconds"] = 1
+    for container in spec.get("containers", []):
+        container.get("lifecycle", {}).pop("preStop", None)
     for volume in spec.get("volumes", []):
         for source in volume.get("projected", {}).get("sources", []):
             if source.get("secret", {}).get("name") == side.secret:
@@ -447,11 +511,101 @@ def git_archive(ref: str, path: str) -> bytes:
     return done.stdout
 
 
-def default_gateway_node(context: str) -> str:
-    """The first node of the CPU class by name."""
-    names = sh(
-        ["kubectl", "--context", context, "get", "nodes", "-l", f"node.kubernetes.io/instance-type={CPU_NODE_CLASS}", "-o", "jsonpath={.items[*].metadata.name}"]
-    ).split()
-    if len(names) < 2:
-        raise CommandError(f"need two {CPU_NODE_CLASS} nodes (gateways and load generator apart), found {names}")
-    return sorted(names)[0]
+def teardown(kube: Kube) -> None:
+    """Uninstall both releases and delete every resource labeled part-of=batch-gateway-bench."""
+    for side in SIDES.values():
+        kube.helm("uninstall", side.release, "--ignore-not-found", "--wait")
+    kube.mutate(
+        "delete", "pod,deployment,statefulset,service,configmap,secret,job,serviceaccount",
+        "-l", PART_OF, "--ignore-not-found", "--wait=true", timeout=600,
+    )
+
+
+@dataclass(frozen=True)
+class Capacity:
+    """CPU cores, memory bytes, pod slots and GPUs."""
+
+    cpu: float
+    memory: float
+    pods: int
+    gpus: int = 0
+
+    def __add__(self, other: Capacity) -> Capacity:
+        return Capacity(cpu=self.cpu + other.cpu, memory=self.memory + other.memory, pods=self.pods + other.pods, gpus=self.gpus + other.gpus)
+
+    def describe(self) -> str:
+        """Human-readable amounts."""
+        return f"{self.cpu:.1f} CPU, {self.memory / 1024**3:.1f} GiB, {self.pods} pods"
+
+
+def quantity(value: object) -> float:
+    """A Kubernetes CPU or memory quantity as a number (cores or bytes)."""
+    text = str(value)
+    suffixes = {"m": 1e-3, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
+    for suffix, factor in suffixes.items():
+        if text.endswith(suffix):
+            return float(text[: -len(suffix)]) * factor
+    return float(text)
+
+
+def requests_of(spec: dict[str, Any]) -> Capacity:
+    """Effective requests of one pod: containers summed, init containers as the scheduler counts them."""
+    def of(container: dict[str, Any], key: str) -> float:
+        return quantity(container.get("resources", {}).get("requests", {}).get(key, "0"))
+
+    containers = spec.get("containers", [])
+    sidecars = [c for c in spec.get("initContainers", []) if c.get("restartPolicy") == "Always"]
+    plain_init = [c for c in spec.get("initContainers", []) if c.get("restartPolicy") != "Always"]
+    cpu = sum(of(c, "cpu") for c in [*containers, *sidecars])
+    memory = sum(of(c, "memory") for c in [*containers, *sidecars])
+    cpu = max([cpu, *(of(c, "cpu") for c in plain_init)])
+    memory = max([memory, *(of(c, "memory") for c in plain_init)])
+    gpus = int(sum(of(c, "nvidia.com/gpu") for c in [*containers, *sidecars]))
+    return Capacity(cpu=cpu, memory=memory, pods=1, gpus=gpus)
+
+
+def is_bench_pod(pod: dict[str, Any]) -> bool:
+    """A pod the bench owns (its own resources would be replaced, not added)."""
+    labels = pod["metadata"].get("labels", {})
+    return labels.get("app.kubernetes.io/part-of") == "batch-gateway-bench" or labels.get("app.kubernetes.io/instance") in BENCH_RELEASES
+
+
+def used_by_others(context: str, node: str) -> Capacity:
+    """What non-bench pods on `node` request (read-only, every namespace)."""
+    pods = json.loads(
+        sh(["kubectl", "--context", context, "get", "pods", "--all-namespaces", "--field-selector", f"spec.nodeName={node},status.phase!=Succeeded,status.phase!=Failed", "-o", "json"], timeout=120)
+    )["items"]
+    used = Capacity(cpu=0.0, memory=0.0, pods=0)
+    for pod in pods:
+        if not is_bench_pod(pod):
+            used = used + requests_of(pod["spec"])
+    return used
+
+
+def free_capacity(context: str, node: str) -> Capacity:
+    """Allocatable minus what non-bench pods on `node` request."""
+    info = json.loads(sh(["kubectl", "--context", context, "get", "node", node, "-o", "json"]))
+    if info["spec"].get("unschedulable"):
+        return Capacity(cpu=0.0, memory=0.0, pods=0)
+    allocatable = info["status"]["allocatable"]
+    used = used_by_others(context, node)
+    return Capacity(
+        cpu=quantity(allocatable["cpu"]) - used.cpu,
+        memory=quantity(allocatable["memory"]) - used.memory,
+        pods=int(allocatable["pods"]) - used.pods,
+    )
+
+
+def choose_nodes(context: str, gateway_node: str | None, loadgen_node: str | None) -> tuple[str, str]:
+    """The given nodes, or the schedulable nodes with the most free CPU: gateways first, load generator second."""
+    if gateway_node and loadgen_node:
+        return gateway_node, loadgen_node
+    names = sh(["kubectl", "--context", context, "get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"]).split()
+    ranked = sorted(((free_capacity(context, name), name) for name in names), key=lambda pair: pair[0].cpu, reverse=True)
+    ranked = [(free, name) for free, name in ranked if free.pods >= 12]
+    gateway = gateway_node or next((name for _, name in ranked if name != loadgen_node), "")
+    loadgen = loadgen_node or next((name for _, name in ranked if name != gateway), "")
+    if not gateway or not loadgen:
+        raise CommandError("no two schedulable nodes with free pod slots")
+    log(f"nodes chosen by free CPU: gateways on {gateway}, load generator on {loadgen}")
+    return gateway, loadgen

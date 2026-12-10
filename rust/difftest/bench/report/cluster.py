@@ -26,6 +26,44 @@ def seconds1(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.1f} s"
 
 
+def tenant_note(results: J) -> str:
+    """What other pods requested on the gateway and load generator nodes over the run's readings."""
+    readings = results["tenants"].arr()
+    if not readings:
+        return ""
+    environment = results["environment"]
+    notes = []
+    for role, label in (("gateway", "gateway node"), ("loadgen", "load generator node")):
+        node = environment["placement"][role].text()
+        rows = [reading["nodes"][node] for reading in readings if reading["nodes"][node].present]
+        if not rows:
+            continue
+        cpu = [row["cpu_requested"].num0() for row in rows]
+        gpus = [row["gpus_requested"].num0() for row in rows]
+        pods = [row["pods"].num0() for row in rows]
+        info = environment["nodes"][node]
+
+        def span(values: list[float], fmt: str = "{:.0f}") -> str:
+            low, high = min(values), max(values)
+            return fmt.format(low) if low == high else f"{fmt.format(low)} to {fmt.format(high)}"
+
+        text = f"other pods on the {label} ({node}) numbered {span(pods)} and requested {span(cpu, '{:.1f}')} CPUs"
+        if info["gpu_class"].present and info["gpu_class"].text():
+            text += f" and {span(gpus)} of its {info['gpus_allocatable'].text()} {info['gpu_class'].text()} GPUs"
+        notes.append(text)
+    if not notes:
+        return ""
+    gateway = environment["nodes"][environment["placement"]["gateway"].text()]
+    gpu_node = (
+        f" The gateway node is a GPU-class node ({gateway['gpu_class'].text()}); the gateways ran on its CPUs "
+        f"({gateway['cpu_model'].text()}) and requested no GPU."
+        if gateway["gpu_class"].present and gateway["gpu_class"].text()
+        else ""
+    )
+    first, last = readings[0]["at"].text()[:16], readings[-1]["at"].text()[:16]
+    return f"{gpu_node} Across {len(readings)} readings from {first} to {last} UTC, " + "; ".join(notes) + ". Requests are not usage: CPU and memory bandwidth used by other tenants are not measured."
+
+
 def header(doc: Document, results: J) -> None:
     """Heading, caveat, environment, plan, limits and asymmetries."""
     environment = results["environment"]
@@ -37,7 +75,7 @@ def header(doc: Document, results: J) -> None:
         f"{', '.join(p.text() for p in run['phases'].arr())}.",
         "meta",
     ))
-    doc.add(Para(environment["caveat"].text(), "warn"))
+    doc.add(Para(environment["caveat"].text() + tenant_note(results), "warn"))
     if results["aborted"].present:
         doc.add(Para(f"The run stopped early: {results['aborted'].text()}", "warn"))
     doc.add(Heading(2, "Cluster environment", f"{PREFIX}environment"))
@@ -54,10 +92,10 @@ def header(doc: Document, results: J) -> None:
     ]
     doc.add(Table(["", ""], rows, numeric=False))
     node_rows = [
-        [name, node["instance_type"].text(), node["cpu_model"].text(), node["cpu_capacity"].text(), node["memory_capacity"].text(), node["kernel"].text(), node["container_runtime"].text()]
+        [name, node["instance_type"].text(), node["gpu_class"].text("none"), node["cpu_model"].text(), node["cpu_capacity"].text(), node["memory_capacity"].text(), node["kernel"].text(), node["container_runtime"].text()]
         for name, node in environment["nodes"].members()
     ]
-    doc.add(Table(["Node", "Instance type", "CPU", "CPUs", "Memory", "Kernel", "Runtime"], node_rows, caption="Nodes used", numeric=False))
+    doc.add(Table(["Node", "Instance type", "GPU class", "CPU", "CPUs", "Memory", "Kernel", "Runtime"], node_rows, caption="Nodes used", numeric=False))
     doc.add(Heading(2, "Cluster methodology", f"{PREFIX}methodology"))
     plan = run["plan"]
     doc.add(Table(["Plan setting", "Value"], [[key, value.text()] for key, value in plan.members()], numeric=False))
@@ -146,5 +184,21 @@ def build_cluster(doc: Document, results: J) -> None:
         level=2,
         key="real_model",
         title="Real model (separate measurement)",
-        note="Backend: vLLM serving the real model on GPUs. Inference dominates wall time here; read this as a check that neither gateway is in the way, not as a gateway comparison.",
+        note="Backend: vLLM serving the real model on GPUs. Inference dominates wall time here; read this as a check that neither gateway is in the way, not as a gateway comparison."
+        + vllm_placement(results),
     )
+
+
+def vllm_placement(results: J) -> str:
+    """Where vLLM ran relative to the gateways and the load generator."""
+    nodes = [node.text() for node in results["real_model"]["vllm_nodes"].arr()]
+    if not nodes:
+        return ""
+    placement = results["environment"]["placement"]
+    shared = [role for role in ("gateway", "loadgen") if placement[role].text() in nodes]
+    where = f" vLLM ran on {', '.join(nodes)}"
+    if "gateway" in shared:
+        return where + ", the gateway node, so it competed with the gateways for CPU and memory bandwidth."
+    if "loadgen" in shared:
+        return where + ", the load generator node (the only node with free GPUs), so vLLM's CPU threads shared it with k6; k6 drives one batch at a time here and does little work."
+    return where + ", a node with no gateway or load generator pod."

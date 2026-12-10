@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,19 +25,20 @@ from gwbench.cluster import (
     ClusterSide,
     Cluster,
     startup_pod,
+    used_by_others,
 )
 from gwbench.common import REPO_DIR, CommandError, Json, log, sh, summarize, write_json
 from gwbench.env import K6_IMAGE
 from gwbench.kube import Reading, public_context
-from gwbench.plan import LARGE_FILE_BYTES, OPS, SMALL_FILE_BYTES, Plan
+from gwbench.plan import LARGE_FILE_BYTES, SMALL_FILE_BYTES, Plan
 from gwbench.stack import Role, SideName
 from gwbench.startup import Mode
 
 LOADGEN = ("bench-loadgen", "k6")
 CAVEAT = (
-    "Shared multi-tenant cluster: other workloads run on the same nodes and network. The gateways of both "
-    "sides share one CPU node; the load generator runs on the other node of the same class; dependencies run "
-    "on GPU-class nodes. Results are absolute numbers for this hardware, not a general verdict."
+    "Shared multi-tenant cluster: other tenants' workloads run on the same nodes and network, so expect noise. "
+    "The gateways of both sides share one node ({gateway}); the load generator runs on another node "
+    "({loadgen}); dependencies run on neither. Results are absolute numbers for this hardware, not a general verdict."
 )
 RESOURCE_METHOD = (
     "CPU and memory come from the kubelet's cAdvisor endpoint (nodes/proxy/metrics/cadvisor), which refreshes "
@@ -60,7 +62,7 @@ STARTUP_METHOD = (
     "with the image cached, and deleted after each start."
 ).format(image=PROBER_IMAGE)
 API_METHOD = (
-    "k6 ({image}) runs in a pod (8 CPUs, 4 GiB, Guaranteed QoS) on the other CPU node and reaches each side's "
+    "k6 ({image}) runs in a pod (8 CPUs, 4 GiB, Guaranteed QoS) on its own node and reaches each side's "
     "API Service (two pods behind kube-proxy; k6 keeps connections alive, so low concurrency may use one pod). "
     "Scenarios, warm-up, duration, seeding and metrics are those of the local bench (k6/api.js), run with "
     "`kubectl exec`; only the k6 summary crosses the API server. Worker and gc of both sides are scaled to zero. "
@@ -93,6 +95,11 @@ def keys_of(cluster: Cluster, side: ClusterSide, role: Role) -> list[tuple[str, 
     return keys
 
 
+def cpu_text(value: Json) -> str:
+    """A core count for log lines."""
+    return f"{value:.2f}" if isinstance(value, (int, float)) else "n/a"
+
+
 def bracket(before: dict[tuple[str, str], Reading], after: dict[tuple[str, str], Reading], keys: list[tuple[str, str]]) -> dict[str, Json]:
     """CPU cores averaged over the bracket, summed over `keys`, and memory of the closing readings."""
     cores = 0.0
@@ -123,7 +130,7 @@ def environment(cluster: Cluster) -> dict[str, Json]:
     """Cluster, node, image and source description."""
     version = json.loads(sh(["kubectl", "--context", cluster.kube.context, "version", "-o", "json"]))
     nodes: dict[str, Json] = {}
-    placement: dict[str, Json] = {"gateway": cluster.gateway_node, "loadgen": cluster.loadgen_node()}
+    placement: dict[str, Json] = {"gateway": cluster.gateway_node, "loadgen": cluster.loadgen_node}
     deps: dict[str, Json] = {}
     for name in ("bench-postgres", "bench-valkey", "bench-seaweedfs", "bench-vcr", "bench-llm-d-async"):
         node = cluster.kube.read("get", "pods", "-l", f"app.kubernetes.io/name={name}", "-o", "jsonpath={.items[0].spec.nodeName}").strip()
@@ -136,6 +143,7 @@ def environment(cluster: Cluster) -> dict[str, Json]:
         nodes[node_name] = {
             "instance_type": labels.get("node.kubernetes.io/instance-type"),
             "cpu_model": labels.get("node.coreweave.cloud/cpu"),
+            "gpu_class": labels.get("gpu.nvidia.com/class") or None,
             "cpu_capacity": node["status"]["capacity"].get("cpu"),
             "memory_capacity": node["status"]["capacity"].get("memory"),
             "architecture": info.get("architecture"),
@@ -143,11 +151,13 @@ def environment(cluster: Cluster) -> dict[str, Json]:
             "os_image": info.get("osImage"),
             "container_runtime": info.get("containerRuntimeVersion"),
             "kubelet": info.get("kubeletVersion"),
+            "gpus_allocatable": int(node["status"]["allocatable"].get("nvidia.com/gpu", 0)),
         }
     go_commit = sh(["git", "-C", str(REPO_DIR), "rev-parse", f"{GO_RELEASE_TAG}^{{commit}}"]).strip()
+    caveat = CAVEAT.format(gateway=cluster.gateway_node, loadgen=cluster.loadgen_node)
     return {
         "target": "k8s",
-        "caveat": CAVEAT,
+        "caveat": caveat,
         "context": public_context(cluster.kube.context),
         "namespace": cluster.kube.namespace,
         "kubernetes_version": version.get("serverVersion", {}).get("gitVersion"),
@@ -166,6 +176,15 @@ def environment(cluster: Cluster) -> dict[str, Json]:
     }
 
 
+def tenants(cluster: Cluster, phase: str) -> dict[str, Json]:
+    """What other pods request on the gateway and load generator nodes, read just before `phase`."""
+    nodes: dict[str, Json] = {}
+    for node in (cluster.gateway_node, cluster.loadgen_node):
+        used = used_by_others(cluster.kube.context, node)
+        nodes[node] = {"cpu_requested": round(used.cpu, 1), "gpus_requested": used.gpus, "pods": used.pods}
+    return {"phase": phase, "at": datetime.now(UTC).isoformat(), "nodes": nodes}
+
+
 def limits(cluster: Cluster) -> dict[str, Json]:
     """Replicas and container resources of every gateway role, read from the cluster."""
     result: dict[str, Json] = {}
@@ -181,21 +200,22 @@ def limits(cluster: Cluster) -> dict[str, Json]:
     return result
 
 
-def manifest(cluster: Cluster, ref: str) -> dict[str, Json]:
-    """Compressed size and layers of the linux/amd64 image of `ref` from the registry."""
+def manifest(cluster: Cluster, ref: str, authenticated: bool) -> dict[str, Json]:
+    """Compressed size and layers of the linux/amd64 image of `ref`, read with the pull secret only where the kubelet uses one."""
+    credentials = ["--authfile", "/auth/auth.json"] if authenticated else ["--no-creds"]
     repository = ref.split("@", 1)[0]
     if ":" in repository.rsplit("/", 1)[-1]:
         repository = repository.rsplit(":", 1)[0]
 
     def inspect(target: str) -> dict[str, Any]:
-        out = cluster.kube.exec("bench-registry", "skopeo", ["skopeo", "inspect", "--raw", "--authfile", "/auth/auth.json", f"docker://{target}"], timeout=120)
+        out = cluster.kube.exec("bench-registry", "skopeo", ["skopeo", "inspect", "--raw", *credentials, f"docker://{target}"], timeout=120)
         value = json.loads(out)
         if not isinstance(value, dict):
             raise CommandError(f"skopeo inspect {target}: not an object")
         return value
 
-    top = inspect(ref)
     digest = ref.split("@", 1)[1] if "@" in ref else ""
+    top = inspect(f"{repository}@{digest}" if digest else ref)
     if "manifests" in top:
         chosen = [m for m in top["manifests"] if m.get("platform", {}).get("architecture") == "amd64" and m.get("platform", {}).get("os") == "linux"]
         if not chosen:
@@ -220,7 +240,7 @@ def size(cluster: Cluster) -> dict[str, Json]:
         images: dict[str, Json] = {}
         unique: dict[str, int] = {}
         for name, ref in refs.items():
-            image = manifest(cluster, ref)
+            image = manifest(cluster, ref, authenticated=side.name is SideName.RUST)
             images[name] = image
             layers = image["layers"]
             for layer in layers if isinstance(layers, list) else []:
@@ -230,7 +250,8 @@ def size(cluster: Cluster) -> dict[str, Json]:
         log(f"size {side.label}: {sum(unique.values()) / 2**20:.1f} MiB compressed to pull every role")
     return {
         "method": (
-            "linux/amd64 manifests read from the registry with skopeo in the bench-registry pod. compressed_bytes is "
+            "linux/amd64 manifests read from the registry with skopeo in the bench-registry pod (Go images anonymously, "
+            "the Rust image with its pull secret, as the kubelet pulls them). compressed_bytes is "
             "the sum of layer blob sizes plus the config blob; pull_bytes_all_roles counts each distinct layer once "
             "over every image a side deploys (Go: three images, Rust: one). Uncompressed sizes and binary sizes are "
             "not measured on the cluster; the local report has them for arm64."
@@ -360,16 +381,16 @@ def api(cluster: Cluster, plan: Plan, out_dir: Path) -> dict[str, Json]:
     """API section, same schema as the local bench plus per-run resources."""
     (out_dir / "raw" / "api").mkdir(parents=True, exist_ok=True)
     background = [(side, role) for side in SIDES.values() for role in (Role.WORKER, Role.GC)]
-    wanted = {(side.name, role): cluster.replicas(side, role) for side, role in background}
+    wanted = {side.name: cluster.deployed_replicas(side) for side in SIDES.values()}
     for side, role in background:
         cluster.scale(side, role, 0)
     runs: list[RunResult] = []
-    loadgen_node = cluster.loadgen_node()
+    loadgen_node = cluster.loadgen_node
     try:
         idle = idle_memory(cluster, [Role.API], plan)
         combo = 0
         total = plan.api_runs()
-        for op in OPS:
+        for op in plan.ops:
             for side in SIDES.values():
                 cluster.restart(side, Role.API)
             for rep in range(plan.api_reps):
@@ -377,21 +398,26 @@ def api(cluster: Cluster, plan: Plan, out_dir: Path) -> dict[str, Json]:
                     order = list(SIDES.values()) if combo % 2 == 0 else list(reversed(SIDES.values()))
                     combo += 1
                     for side in order:
-                        run = api_run(cluster, side, RunKey(side=side.name, op=op, concurrency=concurrency, rep=rep), plan, out_dir, loadgen_node)
+                        key = RunKey(side=side.name, op=op, concurrency=concurrency, rep=rep)
+                        recorded = recorded_run(out_dir, key, plan)
+                        run = recorded or api_run(cluster, side, key, plan, out_dir, loadgen_node)
                         runs.append(run)
+                        if recorded is not None:
+                            log(f"api {len(runs)}/{total} {side.label} {op} c={concurrency} r={rep}: recorded by an earlier attempt, reused")
+                            continue
                         if run.error is not None:
                             log(f"api {len(runs)}/{total} {side.label} {op} c={concurrency}: ERROR {run.error[:300]}")
                         else:
                             log(
                                 f"api {len(runs)}/{total} {side.label} {op} c={concurrency} r={rep}: {run.throughput_rps:.0f} req/s, "
-                                f"p99 {run.latency_ms.get('p99', 0):.1f} ms, errors {run.errors}, cpu {run.resources.get('cpu_cores', 0)} cores"
+                                f"p99 {run.latency_ms.get('p99', 0):.1f} ms, errors {run.errors}, cpu {cpu_text(run.resources.get('cpu_cores'))} cores"
                             )
             if op.startswith("upload"):
                 for side in SIDES.values():
                     cluster.purge_bucket(side.bucket)
     finally:
         for side, role in background:
-            cluster.scale(side, role, wanted[(side.name, role)])
+            cluster.scale(side, role, wanted[side.name][role])
     return {
         "method": API_METHOD.format(image=K6_IMAGE, limit=plan.api_list_limit),
         "resource_method": RESOURCE_METHOD,
@@ -438,7 +464,33 @@ def api_run(cluster: Cluster, side: ClusterSide, key: RunKey, plan: Plan, out_di
     loadgen = bracket(loadgen_before, loadgen_after, [LOADGEN])
     if "cpu_cores" in loadgen:
         result.resources["loadgen_cpu_cores"] = loadgen["cpu_cores"]
+    write_record(out_dir, plan, result)
     return result
+
+
+def write_record(out_dir: Path, plan: Plan, result: RunResult) -> None:
+    """Keep a finished API run so a later attempt with the same plan can reuse it."""
+    record = dataclasses.asdict(result)
+    record["key"]["side"] = result.key.side.value
+    write_json(record_path(out_dir, result.key), {"plan": plan.to_json(), "result": record})
+
+
+def record_path(out_dir: Path, key: RunKey) -> Path:
+    """Where a finished API run's parsed result, resources included, is kept for later attempts."""
+    return out_dir / "raw" / "api" / f"{key.op}-{key.side}-c{key.concurrency}-r{key.rep}.result.json"
+
+
+def recorded_run(out_dir: Path, key: RunKey, plan: Plan) -> RunResult | None:
+    """The result an earlier attempt recorded for `key` under the same plan, if any."""
+    path = record_path(out_dir, key)
+    if not path.exists():
+        return None
+    record = json.loads(path.read_text())
+    if record["plan"] != plan.to_json():
+        return None
+    fields = dict(record["result"])
+    fields["key"] = RunKey(side=SideName(fields["key"]["side"]), op=fields["key"]["op"], concurrency=fields["key"]["concurrency"], rep=fields["key"]["rep"])
+    return RunResult(**fields)
 
 
 def batch_run(cluster: Cluster, side: ClusterSide, lines: int, rep: int, plan: Plan, model: str, endpoint: str, max_tokens: int) -> BatchRun:
@@ -517,6 +569,9 @@ def real_model(cluster: Cluster, plan: Plan, lines: int, runs_per_side: int, max
     ready = cluster.kube.read("get", "deployment/vllm", "-o", "jsonpath={.status.readyReplicas}").strip()
     if not ready or int(ready) < 1:
         raise CommandError("deployment/vllm has no ready replica; scale it up before the real-model phase")
+    selector = cluster.kube.read("get", "deployment/vllm", "-o", "jsonpath={.spec.selector.matchLabels}").strip()
+    labels = ",".join(f"{key}={value}" for key, value in json.loads(selector or "{}").items())
+    vllm_nodes = sorted(set(cluster.kube.read("get", "pods", "-l", labels, "--field-selector=status.phase=Running", "-o", "jsonpath={.items[*].spec.nodeName}").split()))
     runs: list[BatchRun] = []
     order = list(SIDES.values())
     for rep in range(runs_per_side):
@@ -531,6 +586,7 @@ def real_model(cluster: Cluster, plan: Plan, lines: int, runs_per_side: int, max
         + f" Each line is a chat completion with max_tokens={max_tokens}; completion tokens per second is the sum of "
         "usage.completion_tokens in the output file divided by wall time. Inference dominates here.",
         "model": REAL_MODEL,
+        "vllm_nodes": list(vllm_nodes),
         "lines": lines,
         "max_tokens": max_tokens,
         "runs": [run.to_json() for run in runs],

@@ -101,7 +101,13 @@ svg .dot { stroke: var(--surface); stroke-width: 1; fill-opacity: 0.85; }
 
 
 def build(
-    results_path: Path | None, cluster_path: Path | None, conclusions: Path, difftest: Path, allowlist: Path, metrics: Path, e2e: Path
+    results_path: Path | None,
+    cluster_path: Path | None,
+    conclusions: Path,
+    difftest: Path,
+    allowlist: Path,
+    metrics: Path,
+    e2e: list[tuple[str, Path]],
 ) -> Document:
     """The whole report: conclusions, the local run, then the cluster run, never mixed in one chart or table."""
     doc = Document("Batch gateway: Go vs Rust")
@@ -133,6 +139,12 @@ def build(
     e2e_section(doc, e2e)
     appendix(doc, paths)
     return doc
+
+
+def e2e_run(value: str) -> tuple[str, Path]:
+    """`LABEL=PATH` or a bare PATH."""
+    label, sep, path = value.partition("=")
+    return (label, Path(path)) if sep else ("", Path(value))
 
 
 def scrub(text: str) -> str:
@@ -168,7 +180,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--difftest", type=Path, default=RUST_DIR / "target" / "difftest" / "report.json")
     parser.add_argument("--allowlist", type=Path, default=RUST_DIR / "difftest" / "allowlist.json")
     parser.add_argument("--metrics-doc", type=Path, default=RUST_DIR / "docs" / "metrics.md")
-    parser.add_argument("--e2e", type=Path, default=RUST_DIR / "target" / "e2e" / "report.json")
+    parser.add_argument(
+        "--e2e",
+        type=e2e_run,
+        action="append",
+        metavar="[LABEL=]PATH",
+        help="an e2e acceptance report, repeatable (default: rust/target/e2e/report.json)",
+    )
     args = parser.parse_args(argv)
     results: Path = args.results.resolve()
     local: Path | None = results
@@ -176,7 +194,8 @@ def main(argv: list[str]) -> int:
     if J.load(results)["run"]["target"].text("local") == "k8s":
         local, cluster = None, results
     try:
-        doc = build(local, cluster, args.conclusions, args.difftest, args.allowlist, args.metrics_doc, args.e2e)
+        e2e = args.e2e or [("", RUST_DIR / "target" / "e2e" / "report.json")]
+        doc = build(local, cluster, args.conclusions, args.difftest, args.allowlist, args.metrics_doc, e2e)
     except ConclusionsError as error:
         print(f"report: {error}", file=sys.stderr)
         return 1

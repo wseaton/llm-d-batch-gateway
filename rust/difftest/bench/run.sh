@@ -3,11 +3,12 @@
 #
 # Local (compose project difftest-bench, ports 28xxx, nothing is built):
 #   run.sh size|startup|api|batch|all [--quick] [--out DIR] [--rust-log LEVEL] [--keep-stack] [--reuse-stack]
+#       [--ops OP,...] [--concurrency N,...] [--warmup S] [--duration S] [--reps N]
 #
 # Cluster (every kubectl and helm call that changes the cluster is printed first):
-#   run.sh deploy --target k8s --context C --namespace N --rust-image REF [--gateway-node NODE]
+#   run.sh deploy --target k8s --context C --namespace N --rust-image REF [--gateway-node NODE] [--loadgen-node NODE]
 #   run.sh size|startup|api|batch|all|real-model --target k8s --context C --namespace N [--quick] [--out DIR]
-#       [--gateway-node NODE] [--real-model-lines N] [--real-model-runs N] [--real-model-max-tokens N]
+#       [--gateway-node NODE] [--loadgen-node NODE] [--real-model-lines N] [--real-model-runs N] [--real-model-max-tokens N]
 #   run.sh teardown --target k8s --context C --namespace N
 #   Add --dry-run (with --rust-image) to render every manifest and validate it with
 #   kubectl apply --dry-run=client; nothing in the cluster changes.
@@ -18,10 +19,15 @@
 # results.json, raw/, report.html and report.md.
 set -euo pipefail
 
-cd "$(dirname "$0")"
+script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+bench_dir="$(dirname "$script")"
+
+bench_python() {
+    PYTHONPATH="$bench_dir" uv run --quiet --project "$bench_dir" python -m "$@"
+}
 
 usage() {
-    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,19p' "$script" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -51,8 +57,9 @@ case "$phase" in
                     args+=("$1" "$2")
                     shift 2
                     ;;
-                --out | --rust-log | --context | --namespace | --rust-image | --gateway-node | \
-                    --real-model-lines | --real-model-runs | --real-model-max-tokens)
+                --out | --rust-log | --context | --namespace | --rust-image | --gateway-node | --loadgen-node | \
+                    --real-model-lines | --real-model-runs | --real-model-max-tokens | \
+                    --ops | --concurrency | --warmup | --duration | --reps)
                     args+=("$1" "${2:?$1 needs a value}")
                     shift 2
                     ;;
@@ -72,7 +79,8 @@ case "$phase" in
             k8s)
                 require uv kubectl helm git
                 if [[ "$dry_run" == "true" || "$phase" == "deploy" || "$phase" == "teardown" ]]; then
-                    exec uv run --quiet python -m gwbench "${args[@]}"
+                    bench_python gwbench "${args[@]}"
+                    exit $?
                 fi
                 ;;
             local)
@@ -89,16 +97,16 @@ case "$phase" in
             *) usage ;;
         esac
         status=0
-        results="$(uv run --quiet python -m gwbench "${args[@]}")" || status=$?
+        results="$(bench_python gwbench "${args[@]}")" || status=$?
         if [[ -n "$results" && -s "$results" ]]; then
-            uv run --quiet python -m report "$results"
+            bench_python report "$results"
         fi
         exit "$status"
         ;;
     report)
         require uv
         [[ $# -ge 1 ]] || usage
-        exec uv run --quiet python -m report "$@"
+        bench_python report "$@"
         ;;
     *) usage ;;
 esac

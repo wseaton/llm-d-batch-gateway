@@ -126,7 +126,7 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
         "topic": "Topology and limits",
         "detail": (
             "Both sides run api x2, worker x2, gc x1 with requests equal to limits (Guaranteed QoS): api 2 CPUs / "
-            "1 GiB, worker 2 CPUs / 1 GiB, gc 0.5 CPU / 256 MiB, all pinned to one node of class cd-hp-a96-genoa. "
+            "1 GiB, worker 2 CPUs / 1 GiB, gc 0.5 CPU / 256 MiB, all pinned to one node (see the environment). "
             "Go's worker is the processor StatefulSet with a 10 GiB node-disk emptyDir for staged input files; Rust's "
             "worker stages nothing. Go ships three images, Rust one."
         ),
@@ -151,8 +151,8 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
         "topic": "Shared dependencies",
         "detail": (
             "One Postgres, Valkey, SeaweedFS, vcr and llm-d-async serve both sides with separate databases, buckets "
-            "and queues; only one side is under load at a time. They run with fixed limits on GPU-class nodes, away "
-            "from the gateway node and the load generator."
+            "and queues; only one side is under load at a time. They run with fixed limits, off the gateway node and "
+            "the load generator node."
         ),
     },
     {

@@ -71,6 +71,10 @@ class Kube:
         document = json.dumps({"apiVersion": "v1", "kind": "List", "items": objects})
         return self.mutate("apply", "-f", "-", stdin=document, what=what, timeout=timeout)
 
+    def helm_read(self, *args: str) -> str:
+        """A read-only helm call."""
+        return sh(["helm", *args, "--kube-context", self.context, "--namespace", self.namespace], timeout=120)
+
     def helm(self, *args: str, timeout: float = 900.0) -> str:
         """A cluster-changing helm call, printed before it runs."""
         argv = ["helm", *args, "--kube-context", self.context, "--namespace", self.namespace]
@@ -126,4 +130,4 @@ class Kube:
 def announce(argv: list[str], what: str) -> None:
     """Print a cluster-changing command on stderr."""
     suffix = f"  < {what}" if what else ""
-    print(f"+ {shlex.join(argv)}{suffix}", file=sys.stderr, flush=True)
+    print(public_name(f"+ {shlex.join(argv)}{suffix}"), file=sys.stderr, flush=True)

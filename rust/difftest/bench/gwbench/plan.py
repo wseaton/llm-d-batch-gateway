@@ -44,13 +44,14 @@ class Plan:
     batch_sizes: tuple[int, ...]
     batch_runs: int
     batch_poll_s: float
+    ops: tuple[str, ...] = OPS
 
     def to_json(self) -> dict[str, Json]:
         """The plan as recorded in results.json."""
         raw = asdict(self)
         raw["api_concurrency"] = list(self.api_concurrency)
         raw["batch_sizes"] = list(self.batch_sizes)
-        raw["ops"] = list(OPS)
+        raw["ops"] = list(self.ops)
         raw["max_file_bytes"] = MAX_FILE_BYTES
         raw["small_file_bytes"] = SMALL_FILE_BYTES
         raw["large_file_bytes"] = LARGE_FILE_BYTES
@@ -65,7 +66,7 @@ class Plan:
 
     def api_runs(self) -> int:
         """k6 runs in the api phase, both sides."""
-        return 2 * self.api_reps * sum(len(self.concurrency_for(op)) for op in OPS)
+        return 2 * self.api_reps * sum(len(self.concurrency_for(op)) for op in self.ops)
 
     def estimate_api_s(self) -> float:
         """Expected wall time of the api phase."""

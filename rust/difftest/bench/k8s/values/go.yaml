@@ -78,13 +78,13 @@ processor:
       resultPollTimeout: "2s"
       models:
         difftest-model:
-          inferencePoolName: bench-go
+          inferencePoolName: bench-go-vcr
           requestQueueName: bench-go.vcr
-          resultQueueName: bench-go.results
+          resultQueueName: bench-go.vcr.results
         Qwen/Qwen2.5-32B-Instruct:
-          inferencePoolName: bench-go
+          inferencePoolName: bench-go-vllm
           requestQueueName: bench-go.vllm
-          resultQueueName: bench-go.results
+          resultQueueName: bench-go.vllm.results
     defaultOutputExpirationSeconds: 86400
     progressUpdateInterval: "1s"
 

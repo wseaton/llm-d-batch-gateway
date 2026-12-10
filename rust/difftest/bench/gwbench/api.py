@@ -274,7 +274,7 @@ def measure(stack: Stack, plan: Plan, out_dir: Path) -> dict[str, Json]:
     total = plan.api_runs()
     combo = 0
     for rep in range(plan.api_reps):
-        for op in OPS:
+        for op in plan.ops:
             for concurrency in plan.concurrency_for(op):
                 order = list(SIDES.values())
                 if (rep + combo) % 2:

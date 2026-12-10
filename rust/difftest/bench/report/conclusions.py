@@ -20,6 +20,7 @@ FORMATS: dict[str, Callable[[float], str]] = {
     "rate": lambda v: rate(v),
     "percent": lambda v: f"{v:.0f}%",
     "int": lambda v: f"{v:,.0f}",
+    "cores": lambda v: f"{v:.2f}",
     "raw": lambda v: f"{v:g}",
 }
 
@@ -39,6 +40,8 @@ def unit_format(keys: list[str]) -> Callable[[float], str]:
             return FORMATS["rate"]
         if key.endswith("_percent"):
             return FORMATS["percent"]
+        if key.endswith("_cores"):
+            return FORMATS["cores"]
         if key.endswith("_s"):
             return FORMATS["s"]
     return FORMATS["raw"]
