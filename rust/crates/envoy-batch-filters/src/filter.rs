@@ -4,13 +4,14 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, PoisonError},
+    time::Instant,
 };
 
 use batch_gateway_core::{
     api::{
-        owner::Tenancy,
+        owner::{OwnerSource, Tenancy},
         response::{ApiBody, ApiResponse, SECURITY_HEADERS},
-        routes::{match_route, Operation, RouteMatch},
+        routes::{match_route, route_label, Operation, RouteMatch},
         upload::FormError,
     },
     owner::StateOwner,
@@ -28,6 +29,7 @@ use futures::StreamExt as _;
 
 use crate::{
     config::{FilterConfig, Limits},
+    metrics::EnvoyMetrics,
     services::Services,
     upload::{parse_boundary, StreamingForm},
 };
@@ -43,15 +45,17 @@ pub(crate) struct BatchGatewayFilterConfig {
     services: Arc<Services>,
     tenancy: Arc<Tenancy>,
     limits: Limits,
+    metrics: EnvoyMetrics,
 }
 
 impl BatchGatewayFilterConfig {
-    pub(crate) fn new(config: FilterConfig) -> Result<Self, std::io::Error> {
+    pub(crate) fn new(config: FilterConfig, metrics: EnvoyMetrics) -> Result<Self, std::io::Error> {
         let services = Arc::new(Services::new(config.settings, config.sealer)?);
         Ok(Self {
             services,
             tenancy: Arc::new(config.tenancy),
             limits: config.limits,
+            metrics,
         })
     }
 }
@@ -62,11 +66,22 @@ impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for BatchGatewayFilterConfig {
             services: Arc::clone(&self.services),
             tenancy: Arc::clone(&self.tenancy),
             limits: self.limits,
+            metrics: self.metrics,
+            active_metric: None,
+            request_id: None,
             pending: None,
             streaming_upload: None,
             outbound: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
+}
+
+/// Active per-request metrics state tracked from headers to response finish.
+struct ActiveMetric {
+    method: String,
+    route: &'static str,
+    started: Instant,
+    status: Option<u32>,
 }
 
 /// Active streaming `POST /v1/files` upload feeding chunks from Envoy's
@@ -114,12 +129,47 @@ struct BatchGatewayFilter {
     services: Arc<Services>,
     tenancy: Arc<Tenancy>,
     limits: Limits,
+    metrics: EnvoyMetrics,
+    active_metric: Option<ActiveMetric>,
+    request_id: Option<String>,
     pending: Option<PendingRequest>,
     streaming_upload: Option<ActiveUpload>,
     outbound: Arc<Mutex<VecDeque<OutEvent>>>,
 }
 
 impl BatchGatewayFilter {
+    /// Record request completion once and decrement the in-flight gauge.
+    fn finish_metric<EHF: EnvoyHttpFilter>(&mut self, envoy_filter: &EHF, status: Option<u32>) {
+        if let Some(mut active) = self.active_metric.take() {
+            if let Some(status) = status {
+                active.status = Some(status);
+            }
+            let elapsed_ms = u64::try_from(active.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.metrics.request_finished(
+                envoy_filter,
+                &active.method,
+                active.route,
+                active.status,
+                elapsed_ms,
+            );
+        }
+    }
+
+    /// Synchronously send a buffered [`ApiResponse`] and record its metrics.
+    fn respond_now<EHF: EnvoyHttpFilter>(&mut self, envoy_filter: &mut EHF, response: ApiResponse) {
+        let status = u32::from(response.status);
+        let headers = build_headers(response.headers, self.request_id.as_deref());
+        let header_refs: Vec<(&str, &[u8])> = headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_bytes()))
+            .collect();
+        let body = match response.body {
+            ApiBody::Json(bytes) => bytes,
+            ApiBody::File(_) => Vec::new(),
+        };
+        self.finish_metric(envoy_filter, Some(status));
+        envoy_filter.send_response(status, header_refs, Some(&body));
+    }
     /// Dispatch a non-upload operation onto the shared Tokio runtime and
     /// schedule Envoy's worker thread when response data is ready.
     fn dispatch<EHF: EnvoyHttpFilter>(
@@ -130,11 +180,12 @@ impl BatchGatewayFilter {
         let services = Arc::clone(&self.services);
         let outbound = Arc::clone(&self.outbound);
         let limits = self.limits;
+        let request_id = self.request_id.clone();
         let scheduler = envoy_filter.new_scheduler();
 
         self.services.spawn(async move {
             let response = execute_operation(&services, req, limits).await;
-            deliver_response(response, &outbound, scheduler).await;
+            deliver_response(response, request_id.as_deref(), &outbound, scheduler).await;
         });
     }
 
@@ -151,6 +202,7 @@ impl BatchGatewayFilter {
         let (tx, rx) = mpsc::unbounded_channel();
         let services = Arc::clone(&self.services);
         let outbound = Arc::clone(&self.outbound);
+        let request_id = self.request_id.clone();
         let scheduler = envoy_filter.new_scheduler();
 
         self.services.spawn(async move {
@@ -164,7 +216,7 @@ impl BatchGatewayFilter {
                     service_unavailable()
                 }
             };
-            deliver_response(response, &outbound, scheduler).await;
+            deliver_response(response, request_id.as_deref(), &outbound, scheduler).await;
         });
 
         if !end_of_stream {
@@ -206,20 +258,14 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
             return HeadersStatus::Continue;
         }
 
-        let matched = match match_route(method, path) {
-            RouteMatch::Matched(matched) => matched,
-            RouteMatch::MethodNotAllowed { allow } => {
-                send_api_response(
-                    envoy_filter,
-                    ApiResponse::method_not_allowed(method, path, &allow),
-                );
-                return HeadersStatus::StopIteration;
-            }
-            RouteMatch::NotFound => {
-                send_api_response(envoy_filter, ApiResponse::unknown_route(method, path));
-                return HeadersStatus::StopIteration;
-            }
-        };
+        let route = route_label(path).unwrap_or("/");
+        self.metrics.request_started(envoy_filter, method, route);
+        self.active_metric = Some(ActiveMetric {
+            method: method.to_owned(),
+            route,
+            started: Instant::now(),
+            status: None,
+        });
 
         let raw_headers = envoy_filter.get_request_headers();
         let mut owned_headers = Vec::with_capacity(raw_headers.len());
@@ -238,20 +284,43 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
                     content_length = std::str::from_utf8(value.as_slice())
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok());
+                } else if name_str.eq_ignore_ascii_case("x-request-id") {
+                    self.request_id = std::str::from_utf8(value.as_slice())
+                        .ok()
+                        .map(str::to_owned);
                 }
                 owned_headers.push((name_str.to_owned(), value.as_slice().to_vec()));
             }
         }
+
+        let matched = match match_route(method, path) {
+            RouteMatch::Matched(matched) => matched,
+            RouteMatch::MethodNotAllowed { allow } => {
+                self.respond_now(
+                    envoy_filter,
+                    ApiResponse::method_not_allowed(method, path, &allow),
+                );
+                return HeadersStatus::StopIteration;
+            }
+            RouteMatch::NotFound => {
+                self.respond_now(envoy_filter, ApiResponse::unknown_route(method, path));
+                return HeadersStatus::StopIteration;
+            }
+        };
 
         let header_pairs: Vec<(&str, &[u8])> = owned_headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_slice()))
             .collect();
 
-        let owner = match self.tenancy.resolve(&header_pairs) {
-            Ok(owner) => owner,
+        let owner = match self.tenancy.resolve_with_source(&header_pairs) {
+            Ok((owner, OwnerSource::TrustedHeader)) => owner,
+            Ok((owner, OwnerSource::DefaultTenant)) => {
+                self.metrics.default_tenant_request(envoy_filter);
+                owner
+            }
             Err(error) => {
-                send_api_response(envoy_filter, ApiResponse::error(error));
+                self.respond_now(envoy_filter, ApiResponse::error(error));
                 return HeadersStatus::StopIteration;
             }
         };
@@ -265,7 +334,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
             let err = FormError::TooLarge {
                 limit: u64::try_from(body_limit).unwrap_or(u64::MAX),
             };
-            send_api_response(envoy_filter, ApiResponse::error(err.to_http_error()));
+            self.respond_now(envoy_filter, ApiResponse::error(err.to_http_error()));
             return HeadersStatus::StopIteration;
         }
 
@@ -273,7 +342,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
             let boundary = match parse_boundary(content_type.as_deref()) {
                 Ok(boundary) => boundary,
                 Err(error) => {
-                    send_api_response(envoy_filter, ApiResponse::error(error.to_http_error()));
+                    self.respond_now(envoy_filter, ApiResponse::error(error.to_http_error()));
                     return HeadersStatus::StopIteration;
                 }
             };
@@ -327,6 +396,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
             }
             if drained > 0 {
                 let _ = envoy_filter.drain_request_body(drained);
+                self.metrics.uploaded(envoy_filter, drained);
             }
             if end_of_stream || overflowed {
                 // Dropping `tx` signals EOF (or abort) to `StreamingForm`.
@@ -347,7 +417,7 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
                     let limit = u64::try_from(pending.body_limit).unwrap_or(u64::MAX);
                     self.pending = None;
                     let _ = envoy_filter.drain_request_body(drained);
-                    send_api_response(
+                    self.respond_now(
                         envoy_filter,
                         ApiResponse::error(FormError::TooLarge { limit }.to_http_error()),
                     );
@@ -367,9 +437,10 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
         BodyStatus::StopIterationNoBuffer
     }
 
-    fn on_stream_complete(&mut self, _envoy_filter: &mut EHF) {
+    fn on_stream_complete(&mut self, envoy_filter: &mut EHF) {
         self.streaming_upload = None;
         self.pending = None;
+        self.finish_metric(envoy_filter, None);
     }
 
     fn on_scheduled(&mut self, envoy_filter: &mut EHF, event_id: u64) {
@@ -394,9 +465,13 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_bytes()))
                         .collect();
+                    self.finish_metric(envoy_filter, Some(status));
                     envoy_filter.send_response(status, header_refs, Some(&body));
                 }
                 OutEvent::StreamHeaders { status, headers } => {
+                    if let Some(active) = self.active_metric.as_mut() {
+                        active.status = Some(status);
+                    }
                     let status_str = status.to_string();
                     let mut header_refs = Vec::with_capacity(headers.len() + 1);
                     header_refs.push((":status", status_str.as_bytes()));
@@ -406,10 +481,12 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for BatchGatewayFilter {
                     envoy_filter.send_response_headers(header_refs, false);
                 }
                 OutEvent::StreamChunk(chunk) => {
+                    self.metrics.downloaded(envoy_filter, chunk.len());
                     envoy_filter.send_response_data(&chunk, false);
                 }
                 OutEvent::StreamEnd => {
                     envoy_filter.send_response_data(&[], true);
+                    self.finish_metric(envoy_filter, None);
                 }
             }
         }
@@ -484,11 +561,12 @@ async fn execute_operation(
 /// Push an [`ApiResponse`] into `outbound` and wake Envoy via `scheduler`.
 async fn deliver_response(
     response: ApiResponse,
+    request_id: Option<&str>,
     outbound: &Mutex<VecDeque<OutEvent>>,
     scheduler: Box<dyn EnvoyHttpFilterScheduler>,
 ) {
     let status = u32::from(response.status);
-    let headers = build_headers(response.headers);
+    let headers = build_headers(response.headers, request_id);
     match response.body {
         ApiBody::Json(body) => {
             outbound
@@ -533,31 +611,21 @@ async fn deliver_response(
     }
 }
 
-/// Synchronously send a buffered [`ApiResponse`] directly on Envoy's worker
-/// thread (used for early 401/403/404/405/413 rejections).
-fn send_api_response<EHF: EnvoyHttpFilter>(envoy_filter: &mut EHF, response: ApiResponse) {
-    let status = u32::from(response.status);
-    let headers = build_headers(response.headers);
-    let header_refs: Vec<(&str, &[u8])> = headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_bytes()))
-        .collect();
-    let body = match response.body {
-        ApiBody::Json(bytes) => bytes,
-        ApiBody::File(_) => Vec::new(),
-    };
-    envoy_filter.send_response(status, header_refs, Some(&body));
-}
-
 fn build_headers(
     response_headers: Vec<(batch_gateway_core::api::response::ResponseHeader, String)>,
+    request_id: Option<&str>,
 ) -> Vec<(String, String)> {
-    let mut headers = Vec::with_capacity(response_headers.len() + SECURITY_HEADERS.len());
+    let mut headers = Vec::with_capacity(
+        response_headers.len() + SECURITY_HEADERS.len() + usize::from(request_id.is_some()),
+    );
     for (name, value) in response_headers {
         headers.push((name.as_str().to_owned(), value));
     }
     for (name, value) in SECURITY_HEADERS {
         headers.push((name.to_owned(), value.to_owned()));
+    }
+    if let Some(id) = request_id {
+        headers.push(("x-request-id".to_owned(), id.to_owned()));
     }
     headers
 }
@@ -585,7 +653,7 @@ sealing:
 "#
         );
         let parsed = FilterConfig::from_slice(yaml.as_bytes()).unwrap();
-        BatchGatewayFilterConfig::new(parsed).unwrap()
+        BatchGatewayFilterConfig::new(parsed, EnvoyMetrics::noop()).unwrap()
     }
 
     #[test]
@@ -625,6 +693,7 @@ sealing:
         mock.expect_get_request_header_value()
             .withf(|k| k == ":path")
             .returning(|_| Some(EnvoyBuffer::new("/v1/files")));
+        mock.expect_get_request_headers().returning(Vec::new);
         mock.expect_send_response()
             .times(1)
             .withf(|status, headers, body| {

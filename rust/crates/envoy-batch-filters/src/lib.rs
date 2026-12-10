@@ -8,6 +8,7 @@
 
 mod config;
 mod filter;
+mod metrics;
 mod services;
 mod upload;
 
@@ -16,7 +17,7 @@ use envoy_proxy_dynamic_modules_rust_sdk::{
     HttpFilterConfig,
 };
 
-use crate::{config::FilterConfig, filter::BatchGatewayFilterConfig};
+use crate::{config::FilterConfig, filter::BatchGatewayFilterConfig, metrics::EnvoyMetrics};
 
 declare_init_functions!(program_init, new_http_filter_config);
 
@@ -31,7 +32,7 @@ fn program_init() -> bool {
 /// Construct the HTTP filter config from Envoy's `filter_config` payload
 /// (YAML or JSON).
 fn new_http_filter_config<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
-    _envoy_filter_config: &mut EC,
+    envoy_filter_config: &mut EC,
     name: &str,
     config_bytes: &[u8],
 ) -> Option<Box<dyn HttpFilterConfig<EHF>>> {
@@ -42,7 +43,8 @@ fn new_http_filter_config<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
             return None;
         }
     };
-    match BatchGatewayFilterConfig::new(parsed) {
+    let metrics = EnvoyMetrics::register(envoy_filter_config);
+    match BatchGatewayFilterConfig::new(parsed, metrics) {
         Ok(config) => Some(Box::new(config)),
         Err(error) => {
             envoy_log_error!("envoy-batch-filters ({name}): startup failed: {error}");
