@@ -823,7 +823,10 @@ async fn flushed_scripts_are_reloaded_and_each_request_runs_once() {
 
     for one in &sent {
         let _: () = conn
-            .lpush("results", result_record(one.id.as_str(), one.token.as_str()))
+            .lpush(
+                "results",
+                result_record(one.id.as_str(), one.token.as_str()),
+            )
             .await
             .unwrap();
     }
