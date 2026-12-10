@@ -1,8 +1,10 @@
 //! Batch notifications over Postgres `LISTEN`/`NOTIFY`.
 //!
-//! The catalog sends `NOTIFY` in the transaction that creates a batch, on
-//! [`CREATED_CHANNEL`], and in the one that moves a batch to `cancelling`, on
-//! [`CANCELLED_CHANNEL`]; the payload is the batch ID. A [`BatchListener`]
+//! The catalog sends `NOTIFY` in a statement of its own after a batch is
+//! created, on [`CREATED_CHANNEL`], and after one moves to `cancelling`, on
+//! [`CANCELLED_CHANNEL`]; the payload is the batch ID. The statement
+//! changes no rows, so its commit does not wait for a WAL flush while it
+//! holds the server's notification queue lock. A [`BatchListener`]
 //! holds one `LISTEN` session on a connection of its own and turns each
 //! notification into a [`BatchSignals`] hint. Notifications are hints:
 //! workers keep polling, and the listener reconnects with backoff after
@@ -26,7 +28,7 @@ use batch_gateway_core::batches::{
     signals::{BatchSignals, SignalSource},
 };
 use sqlx::{
-    PgPool, Postgres, Transaction,
+    PgExecutor, PgPool,
     postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions},
 };
 use tokio::{sync::watch, task::JoinHandle};
@@ -52,16 +54,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for a dropped session's connection to close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Queue a notification of `batch` on `channel`, sent when `tx` commits.
-pub(crate) async fn notify(
-    tx: &mut Transaction<'_, Postgres>,
+/// Notify `channel` of `batch` in one statement.
+pub(crate) async fn notify<'e>(
+    executor: impl PgExecutor<'e>,
     channel: &str,
     batch: &BatchId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_notify($1, $2)")
         .bind(channel)
         .bind(batch.as_str())
-        .execute(&mut **tx)
+        .execute(executor)
         .await
         .map(|_done| ())
 }

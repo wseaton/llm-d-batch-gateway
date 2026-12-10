@@ -3,6 +3,8 @@
 
 #![allow(dead_code, reason = "each test binary uses a different subset")]
 
+pub mod relay;
+
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -183,6 +185,28 @@ impl Postgres {
         .unwrap();
         assert_eq!(over, 0, "a tenant is over its quota");
         self.assert_ledger_matches_rows(catalog).await;
+    }
+
+    /// Wait until a session of this database waits on an advisory lock.
+    pub async fn wait_for_advisory_waiter(&self) {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                       AND wait_event = 'advisory')",
+                )
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "no session waited on an advisory lock");
     }
 
     /// `(state, bytes)` of a row, if it exists.

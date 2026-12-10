@@ -178,7 +178,7 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
   `compat: go` turns it off; a client-sent value is still dropped.
 - **Notifications.** A worker claims a new batch, and sees a cancellation, within milliseconds
   through Postgres `LISTEN`/`NOTIFY` (channels `batch_gateway_batch_created` and
-  `batch_gateway_batch_cancelled`, sent in the API's transactions). Go polls only. Polling at
+  `batch_gateway_batch_cancelled`, sent by the API after its writes commit). Go polls only. Polling at
   `worker.claim_interval_ms` and `worker.lease_renew_interval_ms` remains the fallback, and
   `worker.batch_notifications: false` restores it alone
   ([architecture.md](architecture.md#notifications)); `batches.notifications: false` stops the
@@ -225,10 +225,12 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
   on the channel an llm-d-async worker with `notify_results` notifies; it is off by default
   because an llm-d-async worker without that setting never notifies, and it has not run against
   one that does (only against Postgres with the same `pg_notify` call).
-- **Single-tenant upload starts serialize.** Each upload reserves quota in a transaction that
-  holds a per-tenant advisory lock with a 1 s lock timeout. Many concurrent uploads from one
-  tenant queue on that lock, and one that cannot take it in three attempts answers 500. Other
-  tenants are not affected.
+- **Single-tenant upload starts are grouped.** Quota reservations of one tenant run one
+  transaction at a time, under a per-tenant advisory lock with a 1 s lock timeout. Within a
+  process, the reservations that arrive while one is running share the next transaction, so a
+  tenant's upload rate does not depend on that transaction's latency; across replicas, each
+  replica's transaction waits for the others'. A group that cannot take the lock in three
+  attempts answers 500 to every upload in it. Other tenants are not affected.
 - **Store binding.** The files table is bound to the first bucket (with its key `prefix`) or
   directory it is used with. Moving to another store or prefix needs a new `files.table`.
 - **Input copies.** The worker copies each batch's input file into the store under

@@ -377,6 +377,84 @@ async fn quota_is_enforced_at_reservation_and_while_writing() {
     assert_eq!(h.pg.usage(&h.catalog, "t1").await, 10);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_uploads_of_one_tenant_never_commit_past_the_quota() {
+    let h = Arc::new(Harness::new(1_000, config(100)).await);
+    let mut uploads = tokio::task::JoinSet::new();
+    for n in 0..64 {
+        let h = Arc::clone(&h);
+        uploads.spawn(async move {
+            let alice = owner("t1", &format!("subject-{}", n % 4));
+            h.upload(&alice, &[&[7_u8; 100]], UploadPurpose::Batch, None)
+                .await
+        });
+    }
+    let (mut accepted, mut rejected) = (0, 0);
+    while let Some(outcome) = uploads.join_next().await {
+        match outcome.unwrap() {
+            Ok(info) => {
+                assert_eq!(info.bytes, 100);
+                accepted += 1;
+            }
+            Err(FileServiceError::QuotaExceeded) => rejected += 1,
+            Err(other) => panic!("an upload over the quota failed with {other:?}"),
+        }
+    }
+    assert_eq!((accepted, rejected), (10, 54));
+    let committed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT coalesce(sum(bytes), 0)::bigint FROM {} WHERE tenant_id = 't1' AND state = 'ready'",
+        h.catalog.table()
+    )))
+    .fetch_one(&h.pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(committed, 1_000);
+    h.pg.assert_within_quota(&h.catalog, 1_000).await;
+    h.service.reap_once().await.unwrap();
+    assert_eq!(h.pg.usage(&h.catalog, "t1").await, 1_000);
+    assert_eq!(h.dir.files().len(), 10, "rejected uploads leave no bytes");
+}
+
+#[tokio::test]
+async fn an_abandoned_reservation_is_reclaimed_for_the_next_upload() {
+    let h = Harness::new(100, config(100)).await;
+    let alice = owner("t1", "alice");
+    let mut session = h
+        .service
+        .begin_upload(&alice, "f".to_owned(), None)
+        .await
+        .unwrap();
+    session
+        .write_chunk(Bytes::from_static(b"partial"))
+        .await
+        .unwrap();
+    drop(session);
+    assert!(matches!(
+        h.upload(&alice, &[b"x"], UploadPurpose::Batch, None).await,
+        Err(FileServiceError::QuotaExceeded)
+    ));
+    h.service.reap_once().await.unwrap();
+    let (id, state) = only_unfinished(&h).await;
+    assert_eq!(
+        state, "pending",
+        "the abandoned upload holds its reservation"
+    );
+    h.pg.exec(&h.catalog, "UPDATE {f} SET abandon_at = abandon_at - 3600")
+        .await;
+    let report = h.service.reap_once().await.unwrap();
+    assert_eq!((report.abandoned, report.purged), (1, 1));
+    assert!(h.state(&id).await.is_none());
+    let info = h
+        .upload(&alice, &[&[1_u8; 100]], UploadPurpose::Batch, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        info.bytes, 100,
+        "the reclaimed reservation is reserved again"
+    );
+    h.pg.assert_within_quota(&h.catalog, 100).await;
+}
+
 #[tokio::test]
 async fn abort_hides_the_upload_and_the_reaper_purges_it() {
     let h = Harness::new(1 << 20, config(1 << 20)).await;

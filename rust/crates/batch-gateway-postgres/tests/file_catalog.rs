@@ -927,27 +927,57 @@ async fn quota_lock_serializes_a_tenant_but_not_others() {
     .await
     .expect("another tenant must not wait on t1's lock")
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                   AND wait_event = 'advisory')",
-            )
-            .fetch_one(&pg.pool)
-            .await
-            .unwrap();
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("t1 must wait on its own quota lock");
+    pg.wait_for_advisory_waiter().await;
     assert!(!blocked.is_finished());
     held.rollback().await.unwrap();
     blocked.await.unwrap().unwrap();
+    pg.assert_within_quota(&c, LIMIT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_group_leader_passes_its_queue_on() {
+    let pg = Postgres::start().await;
+    let c = Arc::new(pg.catalog(LIMIT).await);
+    let mut held = pg.pool.begin().await.unwrap();
+    sqlx::query(QUOTA_LOCK_SQL)
+        .bind(c.table().as_str())
+        .bind("t1")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let leader = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move {
+            c.create_pending(&new_file(&fid(1), &owner("t1", "s"), 100))
+                .await
+        })
+    };
+    pg.wait_for_advisory_waiter().await;
+    let mut queued = JoinSet::new();
+    for n in 2..=6 {
+        let c = Arc::clone(&c);
+        queued.spawn(async move {
+            c.create_pending(&new_file(&fid(n), &owner("t1", "s"), 100))
+                .await
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    leader.abort();
+    assert!(leader.await.unwrap_err().is_cancelled());
+    held.rollback().await.unwrap();
+    while let Some(granted) = queued.join_next().await {
+        assert_eq!(
+            granted.unwrap().unwrap(),
+            100,
+            "the queue survives its leader"
+        );
+    }
+    let leader_row = pg.row(&c, &fid(1)).await;
+    let leader_bytes = leader_row.map_or(0, |(state, bytes)| {
+        assert_eq!(state, "pending");
+        bytes
+    });
+    assert_eq!(pg.usage(&c, "t1").await, 500 + leader_bytes);
     pg.assert_within_quota(&c, LIMIT).await;
 }
 

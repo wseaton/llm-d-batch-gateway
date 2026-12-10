@@ -1,7 +1,7 @@
 //! Operations of the batch catalog.
 //!
-//! Every `*_once` function is one attempt in its own transaction, so the
-//! retry wrapper can repeat it. Lookups filter by `tenant_id` and `id`; the
+//! Every `*_once` function is one attempt, a statement or a transaction of
+//! its own, so the retry wrapper can repeat it. Lookups filter by `tenant_id` and `id`; the
 //! full creating owner is only stored.
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use batch_gateway_core::{
     pagination::Page,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, Row as _, postgres::PgRow, types::Json};
+use sqlx::{AssertSqlSafe, PgExecutor, Row as _, postgres::PgRow, types::Json};
 
 use crate::{
     batches::{
@@ -142,9 +142,10 @@ pub(crate) fn status(value: &str) -> Result<BatchStatus, CatalogBackendError> {
         .map_err(|_unknown| invalid("stored batch status is unknown"))
 }
 
-/// One attempt of `create`: insert the row, or accept an identical retry.
-/// The sealed headers are not compared: sealing is randomized, and the first
-/// stored ciphertext is kept.
+/// One attempt of `create`: insert the row in one statement, or accept an
+/// identical retry. The sealed headers are not compared: sealing is
+/// randomized, and the first stored ciphertext is kept. Notifies
+/// [`CREATED_CHANNEL`] after the insert commits.
 pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> Attempt<BatchInfo> {
     let window = to_i64(batch.completion_window.seconds(), "completion window")?;
     let metadata = batch
@@ -163,7 +164,11 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
         .as_ref()
         .and_then(|trace| trace.tracestate())
         .map(|state| state.as_str().to_owned());
-    let mut tx = c.begin().await?;
+    let mut connection =
+        c.db.pool()
+            .acquire()
+            .await
+            .map_err(|e| c.backend_error(&e))?;
     let inserted = sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {} (id, tenant_id, owner_issuer, owner_subject, endpoint, input_file_id, \
                          completion_window, metadata, output_expires_after, pass_through_headers, \
@@ -186,17 +191,12 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(window)
     .bind(&traceparent)
     .bind(&tracestate)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?;
     if let Some(row) = inserted {
         let record = record_from_row(&row)?;
-        if c.notifications {
-            notify(&mut tx, CREATED_CHANNEL, &record.id)
-                .await
-                .map_err(|e| c.backend_error(&e))?;
-        }
-        tx.commit().await.map_err(|e| c.backend_error(&e))?;
+        notify_committed(c, &mut *connection, CREATED_CHANNEL, &record.id).await;
         return Ok(Ok(record));
     }
     let identical = sqlx::query(AssertSqlSafe(format!(
@@ -218,13 +218,34 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(expires_after)
     .bind(&traceparent)
     .bind(&tracestate)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     match identical {
         Some(row) => Ok(Ok(record_from_row(&row)?)),
         None => Ok(Err(Domain::Conflict)),
+    }
+}
+
+/// Notify `channel` of `batch` over `executor` after the change it
+/// announces committed, when the catalog sends notifications. A failure is logged and not
+/// returned: the change stands, and workers find it by polling.
+async fn notify_committed<'e>(
+    c: &PostgresBatchCatalog,
+    executor: impl PgExecutor<'e>,
+    channel: &str,
+    batch: &BatchId,
+) {
+    if !c.notifications {
+        return;
+    }
+    if let Err(error) = notify(executor, channel, batch).await {
+        tracing::warn!(
+            batch_id = %batch,
+            channel,
+            error = %c.backend_error(&error),
+            "batch notification failed; workers find the batch by polling"
+        );
     }
 }
 
@@ -356,12 +377,10 @@ pub(crate) async fn request_cancel_once(
         }
     };
     let record = record_from_row(&row)?;
-    if c.notifications && notifies && record.status == BatchStatus::Cancelling {
-        notify(&mut tx, CANCELLED_CHANNEL, &record.id)
-            .await
-            .map_err(|e| c.backend_error(&e))?;
-    }
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
+    if notifies && record.status == BatchStatus::Cancelling {
+        notify_committed(c, c.db.pool(), CANCELLED_CHANNEL, &record.id).await;
+    }
     Ok(match record.status {
         BatchStatus::Cancelling | BatchStatus::Cancelled => Ok(Some(record)),
         other => Err(Domain::NotCancellable(other)),

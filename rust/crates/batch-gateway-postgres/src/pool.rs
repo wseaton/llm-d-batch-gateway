@@ -55,6 +55,11 @@ const fn default_acquire_timeout() -> Duration {
 pub(crate) const BEGIN_REQUEST: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
      SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '30s'";
 
+/// Sets the request-path timeouts as session defaults when a pooled
+/// connection opens, so a request statement run outside a transaction is
+/// bounded like one in [`BEGIN_REQUEST`].
+pub(crate) const SESSION_DEFAULTS: &str = "SET lock_timeout = '1s'; SET statement_timeout = '30s'";
+
 /// Opens a worker transaction: read committed, with longer lock and
 /// statement timeouts than the request path.
 pub(crate) const BEGIN_WORKER: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
@@ -94,7 +99,9 @@ impl PostgresSettings {
         }
     }
 
-    /// Open a connection pool and check that the database answers.
+    /// Open a connection pool and check that the database answers. Every
+    /// pooled connection starts with the request-path lock and statement
+    /// timeouts as session defaults; transactions set their own.
     ///
     /// # Errors
     ///
@@ -112,6 +119,14 @@ impl PostgresSettings {
         let pool = PgPoolOptions::new()
             .max_connections(self.max_connections)
             .acquire_timeout(self.acquire_timeout)
+            .after_connect(|connection, _metadata| {
+                Box::pin(async move {
+                    sqlx::raw_sql(SESSION_DEFAULTS)
+                        .execute(connection)
+                        .await
+                        .map(|_done| ())
+                })
+            })
             .connect_with(options)
             .await
             .map_err(|error| {

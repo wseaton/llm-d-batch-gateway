@@ -7,20 +7,22 @@
 //! are retried only where a repeat is a no-op by state check:
 //! `create_pending`, `complete_upload`, `fail_upload`, `mark_for_deletion` and
 //! `complete_cleanup`. Reads are retried too. Claims and sweeps are not
-//! retried; the reaper repeats them on its next pass.
+//! retried; the reaper repeats them on its next pass. Quota reservations of
+//! one tenant that arrive together share a transaction (`reserve`).
 
 mod cleanup;
 mod request;
+mod reserve;
 pub mod schema;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use batch_gateway_core::{
     files::{
         catalog::{
-            CatalogBackendError, CatalogError, CleanupClaim, FileCatalog, FileCompletion, NewFile,
-            StoredFile,
+            CatalogBackendError, CatalogError, CleanupClaim, FileCatalog, FileCharge,
+            FileCompletion, NewFile, StoredFile,
         },
         model::{FileId, FileInfo, FileListQuery, FilePage},
         store::StoreIdentity,
@@ -30,7 +32,10 @@ use batch_gateway_core::{
 use sqlx::{AssertSqlSafe, Postgres, Transaction};
 
 use crate::{
-    files::schema::{store_binding_table, usage_table},
+    files::{
+        reserve::Reservations,
+        schema::{store_binding_table, usage_table},
+    },
     pool::{BEGIN_REQUEST, Database},
     retry::{invalid, with_retry},
     schema::TableName,
@@ -41,6 +46,8 @@ use crate::{
 /// usage ledger: every statement that changes a row's bytes appends the
 /// change, and a reservation folds the tenant's entries into one under a
 /// per-tenant advisory lock that serializes the tenant's reservations.
+/// Reservations of one tenant that arrive together share one transaction;
+/// clones of a catalog share their queues.
 ///
 /// Requires Postgres 13 or newer. A delete whose commit acknowledgment is
 /// lost is retried, and the retry finds the row already marked, so the
@@ -55,6 +62,8 @@ pub struct PostgresFileCatalog {
     usage: String,
     /// Per-tenant byte limit enforced at reservation time.
     tenant_limit_bytes: i64,
+    /// Reservations waiting for their tenant's group in flight.
+    reservations: Arc<Reservations>,
 }
 
 /// The file catalog could not be opened.
@@ -124,6 +133,7 @@ impl PostgresFileCatalog {
             usage: usage_table(&files),
             files,
             tenant_limit_bytes: limit,
+            reservations: Arc::default(),
         })
     }
 
@@ -217,7 +227,12 @@ fn to_u32(count: u64) -> Result<u32, CatalogBackendError> {
 #[async_trait]
 impl FileCatalog for PostgresFileCatalog {
     async fn create_pending(&self, file: &NewFile) -> Result<u64, CatalogError> {
-        finish(with_retry(|| request::create_pending_once(self, file)).await)
+        finish(match file.charge {
+            FileCharge::Reserve { max_bytes } => reserve::reserve(self, file, max_bytes).await,
+            FileCharge::OnCompletion => {
+                with_retry(|| request::create_unreserved_once(self, file)).await
+            }
+        })
     }
 
     async fn complete_upload(

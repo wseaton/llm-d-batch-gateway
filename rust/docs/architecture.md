@@ -101,7 +101,9 @@ each batch's input file under `<spill_prefix>/<batch id>/input` and response bod
 
 ## How a batch flows
 
-1. **Create.** `POST /v1/files` streams the upload into the byte store and commits the file row.
+1. **Create.** `POST /v1/files` reserves the upload's size in the tenant's quota with a pending
+   row, streams the upload into the byte store and commits the file row with its actual size
+   (see [operations.md](operations.md#storage-quota-ledger)).
    `POST /v1/batches` checks the input file, endpoint and completion window, seals the
    pass-through headers, records the trace context (see [Trace context](#trace-context)), and
    inserts the batch as `validating` with `expires_at = created_at + completion_window`.
@@ -236,17 +238,18 @@ terminal batches that a crashed owner did not delete are swept by the gc role as
 Polling stays the source of truth; Postgres `LISTEN`/`NOTIFY` only shortens the waits.
 
 ```text
-  POST /v1/batches ── INSERT + pg_notify(batch_gateway_batch_created, id) ──┐  same transaction
-  POST /v1/batches/{id}/cancel ── UPDATE + pg_notify(batch_gateway_batch_cancelled, id) ──┐
+  POST /v1/batches ── INSERT, then pg_notify(batch_gateway_batch_created, id) ──┐  after commit
+  POST /v1/batches/{id}/cancel ── UPDATE, then pg_notify(batch_gateway_batch_cancelled, id) ──┐
                                                                             │      │
   worker process: one LISTEN session (BatchListener) ◀──────────────────────┴──────┘
         │ created hint ──▶ claim loop claims now
         └ cancelled hint ─▶ the run owning that batch renews now and sees cancelling
 ```
 
-- The API sends the notification in the transaction that inserts the batch or moves it to
-  `cancelling`, so it is delivered only on commit. A retried create that inserts nothing, or a
-  cancel of a never-claimed batch, sends none.
+- The API sends the notification in a statement of its own once the insert, or the move to
+  `cancelling`, has committed, so a change that does not commit is never announced. A retried
+  create that inserts nothing, or a cancel of a never-claimed batch, sends none, and a failed
+  notification is logged and leaves the change to the poll.
 - Each worker process holds one session on its own connection (`application_name`
   `batch-gateway-batch-listener`) and fans hints out to the claim loop and to every running
   batch. Payloads are batch ids and only hints; an unreadable payload wakes every waiter.

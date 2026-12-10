@@ -45,7 +45,7 @@ the worker role). The chart sets `compat` from its top-level `compat` value.
 | Option | `native` | `go` | Off or at its `go` value |
 |---|---|---|---|
 | `files.enforce_tenant_quota` | `true` | `false` | An upload takes no per-tenant advisory lock and reserves nothing. Usage is still appended to the [quota ledger](#storage-quota-ledger) at commit and purge, so turning enforcement back on starts from the right usage, but only reservations fold the ledger: it gains a row per upload and per purge until then. Lost: a tenant can store past `files.tenant_quota_bytes`. `files.max_file_bytes` still holds. |
-| `batches.notifications` | `true` | `false` | Batch create and cancel send no `pg_notify`, so their commits no longer serialize on the notification queue. Lost: a worker finds a new batch only at `worker.claim_interval_ms` and a cancellation only at `worker.lease_renew_interval_ms`. Set it with `worker.batch_notifications`: either one off leaves the other's work unused. |
+| `batches.notifications` | `true` | `false` | Batch create and cancel send no `pg_notify` after their commit, one statement less each. Lost: a worker finds a new batch only at `worker.claim_interval_ms` and a cancellation only at `worker.lease_renew_interval_ms`. Set it with `worker.batch_notifications`: either one off leaves the other's work unused. |
 | `worker.batch_notifications` | `true` | `false` | No `LISTEN` session per worker process. Lost: the same latency as above. |
 | `worker.max_concurrent_batches` | `4` | `5` | Go's `num_workers`. |
 | `worker.claim_interval_ms` | `1000` | `5000` | Go's `poll_interval`. Fewer claim queries; a new batch waits longer to be claimed. |
@@ -345,14 +345,18 @@ Transport requirements:
   (`application_name` `batch-gateway-batch-listener`) and, with
   `worker.transport.result_notifications`, one more to the transport database. Budget the
   server's `max_connections` for every replica plus the llm-d-async processor.
-- Batch create and cancel run `pg_notify` in their transactions, whether or not a worker
-  listens, unless `batches.notifications` is off. Postgres takes a database-wide lock on its notification queue while such a
-  transaction commits, so their commits are serialized with each other (not with other
-  transactions). A connection pooler in transaction mode must not sit
-  between the worker and Postgres, since `LISTEN` needs a session.
-- Timeouts are set per transaction: API statements run with `statement_timeout` 30 s and
-  `lock_timeout` 1 s, worker statements with 60 s and 5 s, transactional migrations with a 30 s
-  lock timeout. Retryable failures (serialization, lock timeouts, cancelled statements,
+- Batch create and cancel run `pg_notify` in a statement of their own after their write
+  commits, whether or not a worker listens, unless `batches.notifications` is off. Postgres
+  serializes the commits of transactions that notify on a database-wide lock; this statement
+  changes no rows, so its commit does not wait for a WAL flush while it holds that lock. A
+  connection pooler in transaction mode must not sit between the worker and Postgres, since
+  `LISTEN` needs a session.
+- Timeouts: API transactions set `statement_timeout` 30 s and `lock_timeout` 1 s, worker
+  transactions 60 s and 5 s, transactional migrations a 30 s lock timeout. Every pooled
+  connection starts with the API values as session defaults, which bound the API statements
+  that run outside a transaction (file reads, upload completion, batch create and its
+  notification); `migrate` clears them on its connection. Behind a pooler in transaction mode
+  the session defaults may not reach the server connection that runs a statement. Retryable failures (serialization, lock timeouts, cancelled statements,
   failover) get up to three attempts on the API path; the worker retries with backoff
   within `step_retry_budget_ms`.
 - `ssl_mode` defaults to `verify-full`: give `ssl_root_cert` for a private CA, or lower the mode.
@@ -365,8 +369,17 @@ every gateway statement that changes a row's bytes appends the change there, and
 reads the ledger, not the rows. A write to the files table from outside the gateway (a manual
 `UPDATE` or `DELETE`, a restore of the files table alone, a process of an older release still
 running) does not touch the ledger, and the tenant's quota is off by the difference until the
-ledger is rebuilt. Rebuild one tenant's ledger, with the gateway running, under the tenant's
-quota lock:
+ledger is rebuilt.
+
+An upload reserves the smaller of its size bound and the tenant's remaining quota with a pending
+row before it writes bytes, under the tenant's quota lock (below); completion replaces the
+reservation with the actual size, and a failed or abandoned upload keeps it until the gc role
+purges the row. A process runs one reservation transaction per tenant at a time and puts every
+reservation of that tenant that arrives meanwhile into the next one, granting each, in arrival
+order, what it would get alone; the tenant's total never passes `files.tenant_quota_bytes`
+through uploads.
+
+Rebuild one tenant's ledger, with the gateway running, under the tenant's quota lock:
 
 ```sql
 BEGIN;

@@ -595,9 +595,10 @@ async fn apply_locked(
     connection: &mut PgConnection,
     tables: &SchemaTables,
 ) -> Result<MigrationReport, MigrationError> {
-    let (version, _): (String, String) = sqlx::query_as(
+    let (version, _, _, _): (String, String, String, String) = sqlx::query_as(
         "SELECT current_setting('server_version_num'), \
-         set_config('client_min_messages', 'warning', false)",
+         set_config('client_min_messages', 'warning', false), \
+         set_config('lock_timeout', '0', false), set_config('statement_timeout', '0', false)",
     )
     .fetch_one(&mut *connection)
     .await?;

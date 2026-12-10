@@ -1,9 +1,9 @@
 //! Postgres implementations of the [`BatchCatalog`] and of the worker's
 //! batch ownership and request ledger.
 //!
-//! Each transition is one conditional statement in its own transaction.
-//! `create`, `request_cancel` and the reads are retried on retryable
-//! failures.
+//! Each transition is one conditional statement in its own transaction;
+//! `create` is one statement outside a transaction. `create`,
+//! `request_cancel` and the reads are retried on retryable failures.
 
 pub mod notify;
 mod request;
