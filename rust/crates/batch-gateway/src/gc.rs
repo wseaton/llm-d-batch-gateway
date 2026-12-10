@@ -1,6 +1,6 @@
 //! The `gc` role: periodic garbage collection sweeps.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use batch_gateway_core::files::service::{FileReaper, FileServiceError};
@@ -61,7 +61,7 @@ impl<R: FileReaper> Sweep for FileSweep<R> {
 /// superseded worker left behind.
 pub struct StrandedLedgerSweep {
     /// The worker sweeps.
-    pub gc: WorkerGc,
+    pub gc: Arc<WorkerGc>,
     /// Batches handled per pass.
     pub limit: u32,
 }
@@ -86,7 +86,7 @@ impl Sweep for StrandedLedgerSweep {
 /// references.
 pub struct OrphanedOutputSweep {
     /// The worker sweeps.
-    pub gc: WorkerGc,
+    pub gc: Arc<WorkerGc>,
     /// Finalization attempts handled per pass.
     pub limit: u32,
 }

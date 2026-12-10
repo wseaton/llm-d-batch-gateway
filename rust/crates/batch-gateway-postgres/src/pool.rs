@@ -126,8 +126,9 @@ impl PostgresSettings {
     /// Messages never contain the URL or its credentials.
     pub async fn connect(&self) -> Result<Database, PoolError> {
         let url = self.url.expose();
+        let redactor = Redactor::new(&self.url);
         let mut options: PgConnectOptions = url.parse().map_err(|error: sqlx::Error| {
-            PoolError::InvalidUrl(redact_connection_error(url, &error.to_string()))
+            PoolError::InvalidUrl(redactor.redact(&error.to_string()))
         })?;
         options = options.ssl_mode(self.ssl_mode.into());
         if let Some(root) = &self.ssl_root_cert {
@@ -161,15 +162,21 @@ impl PostgresSettings {
             })
             .connect_with(options)
             .await
-            .map_err(|error| {
-                PoolError::Connect(redact_connection_error(url, &error.to_string()))
-            })?;
+            .map_err(|error| PoolError::Connect(redactor.redact(&error.to_string())))?;
         Ok(Database {
             pool,
-            redactor: Redactor::new(&self.url),
-            losses,
+            shared: Arc::new(DatabaseShared { redactor, losses }),
         })
     }
+}
+
+/// Shared non-pool state of [`Database`], cloned via a single atomic refcount bump.
+#[derive(Debug)]
+struct DatabaseShared {
+    /// Scrubs the connection URL and password from messages.
+    redactor: Redactor,
+    /// When a connection of the pool last failed.
+    losses: Arc<Losses>,
 }
 
 /// A connected pool and the means to keep its credentials out of error
@@ -178,10 +185,8 @@ impl PostgresSettings {
 pub struct Database {
     /// The connection pool.
     pool: PgPool,
-    /// Scrubs the connection URL and password from messages.
-    redactor: Redactor,
-    /// When a connection of the pool last failed.
-    losses: Arc<Losses>,
+    /// Shared redactor and connection-loss tracker.
+    shared: Arc<DatabaseShared>,
 }
 
 impl Database {
@@ -202,9 +207,12 @@ impl Database {
     /// pinged before their next use.
     pub(crate) fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
         if is_connection_loss(error) {
-            self.losses.record();
+            self.shared.losses.record();
         }
-        CatalogBackendError::new(classify(error), self.redactor.redact(&error.to_string()))
+        CatalogBackendError::new(
+            classify(error),
+            self.shared.redactor.redact(&error.to_string()),
+        )
     }
 
     /// Open a transaction with `begin`, one of [`BEGIN_REQUEST`] and
@@ -316,7 +324,7 @@ impl Redactor {
     /// `message` with secrets removed.
     pub(crate) fn redact(&self, message: &str) -> String {
         self.passwords.iter().fold(
-            redact_connection_error(self.url.expose(), message),
+            scrub_userinfo(&message.replace(self.url.expose(), "<redacted database url>")),
             |redacted, password| redacted.replace(password.expose(), "<redacted>"),
         )
     }
@@ -371,21 +379,18 @@ pub enum PoolError {
     Connect(String),
 }
 
-/// Remove a connection URL, and any `user:password@` it echoes, from an
-/// error message.
-#[must_use]
-fn redact_connection_error(url: &str, message: &str) -> String {
-    scrub_userinfo(&message.replace(url, "<redacted database url>"))
-}
-
 /// Remove the `user:password@` credentials of a URL echoed in a message.
 #[must_use]
-fn scrub_userinfo(message: &str) -> String {
+pub(crate) fn scrub_userinfo(message: &str) -> String {
     let Some((before, rest)) = message.split_once("://") else {
         return message.to_owned();
     };
-    match rest.split_once('@') {
-        Some((_userinfo, after_at)) => format!("{before}://<redacted credentials>@{after_at}"),
+    let authority_end = rest
+        .find(['/', '?', '#', ' ', '\t', '\n'])
+        .unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at_checked(authority_end).unwrap_or((rest, ""));
+    match authority.rsplit_once('@') {
+        Some((_userinfo, host)) => format!("{before}://<redacted credentials>@{host}{tail}"),
         None => message.to_owned(),
     }
 }
@@ -400,19 +405,24 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
 
     use crate::pool::{
-        Database, Losses, PoolError, PostgresSettings, Redactor, SslMode, is_connection_loss,
-        percent_decode, redact_connection_error, url_password,
+        Database, DatabaseShared, Losses, PoolError, PostgresSettings, Redactor, SslMode,
+        is_connection_loss, percent_decode, scrub_userinfo, url_password,
     };
 
     #[test]
     fn redaction_removes_urls_and_credentials() {
         let url = "postgres://user:supersecret@host.example.com/db";
-        let redacted = redact_connection_error(url, &format!("failed to reach {url}"));
+        let redactor = Redactor::new(&Secret::new(url));
+        let redacted = redactor.redact(&format!("failed to reach {url}"));
         assert!(!redacted.contains("supersecret"), "{redacted}");
         assert!(redacted.contains("<redacted database url>"), "{redacted}");
-        let echoed = redact_connection_error(url, "error at postgres://user:supersecret@other/db");
+        let echoed = redactor.redact("error at postgres://user:supersecret@other/db");
         assert!(!echoed.contains("supersecret"), "{echoed}");
-        assert_eq!(redact_connection_error(url, "plain"), "plain");
+        assert_eq!(redactor.redact("plain"), "plain");
+        assert_eq!(
+            scrub_userinfo("error at postgres://u:p@ss@host.example.com/db"),
+            "error at postgres://<redacted credentials>@host.example.com/db"
+        );
     }
 
     #[test]
@@ -451,8 +461,10 @@ mod tests {
         let url = Secret::new("postgres://app:hunter2@db.internal:5432/files");
         let db = Database {
             pool: PgPoolOptions::new().connect_lazy(url.expose()).unwrap(),
-            redactor: Redactor::new(&url),
-            losses: Arc::new(Losses::new()),
+            shared: Arc::new(DatabaseShared {
+                redactor: Redactor::new(&url),
+                losses: Arc::new(Losses::new()),
+            }),
         };
         let error =
             sqlx::Error::Configuration(format!("bad {} (password hunter2)", url.expose()).into());
@@ -494,13 +506,15 @@ mod tests {
         let url = Secret::new("postgres://h/db");
         let db = Database {
             pool: PgPoolOptions::new().connect_lazy(url.expose()).unwrap(),
-            redactor: Redactor::new(&url),
-            losses: Arc::new(Losses::new()),
+            shared: Arc::new(DatabaseShared {
+                redactor: Redactor::new(&url),
+                losses: Arc::new(Losses::new()),
+            }),
         };
         db.backend_error(&sqlx::Error::RowNotFound);
-        assert!(!db.losses.idle_since_last(Duration::from_secs(3_600)));
+        assert!(!db.shared.losses.idle_since_last(Duration::from_secs(3_600)));
         db.backend_error(&sqlx::Error::Protocol("eof".into()));
-        assert!(db.losses.idle_since_last(Duration::from_millis(1)));
+        assert!(db.shared.losses.idle_since_last(Duration::from_millis(1)));
     }
 
     #[test]

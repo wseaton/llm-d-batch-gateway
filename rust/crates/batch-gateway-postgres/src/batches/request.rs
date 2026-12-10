@@ -163,7 +163,7 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
         .trace_context
         .as_ref()
         .and_then(|trace| trace.tracestate())
-        .map(|state| state.as_str().to_owned());
+        .map(|state| state.as_str());
     let mut connection =
         c.db.pool()
             .acquire()
@@ -190,7 +190,7 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(batch.sealed_headers.as_bytes())
     .bind(window)
     .bind(&traceparent)
-    .bind(&tracestate)
+    .bind(tracestate)
     .fetch_optional(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?;
@@ -217,7 +217,7 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(metadata)
     .bind(expires_after)
     .bind(&traceparent)
-    .bind(&tracestate)
+    .bind(tracestate)
     .fetch_optional(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?;
@@ -255,17 +255,15 @@ pub(crate) async fn get(
     owner: &StateOwner,
     id: &BatchId,
 ) -> Result<Option<BatchInfo>, CatalogBackendError> {
-    let mut tx = c.begin().await?;
     let row = sqlx::query(AssertSqlSafe(format!(
         "SELECT {RECORD_COLUMNS} FROM {} WHERE tenant_id = $1 AND id = $2",
         c.batches
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(c.db.pool())
     .await
     .map_err(|e| c.backend_error(&e))?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     row.as_ref().map(record_from_row).transpose()
 }
 
@@ -276,7 +274,11 @@ pub(crate) async fn list(
     query: &BatchListQuery,
 ) -> Attempt<BatchPage> {
     let tenant = owner.tenant_id();
-    let mut tx = c.begin().await?;
+    let mut connection =
+        c.db.pool()
+            .acquire()
+            .await
+            .map_err(|e| c.backend_error(&e))?;
     let cursor = match &query.after {
         None => None,
         Some(after) => {
@@ -286,7 +288,7 @@ pub(crate) async fn list(
             )))
             .bind(tenant)
             .bind(after.as_str())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(|e| c.backend_error(&e))?;
             match created_at {
@@ -305,10 +307,9 @@ pub(crate) async fn list(
     }
     let rows = statement
         .bind(Page::<BatchInfo>::fetch_size(query.limit.get()))
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|e| c.backend_error(&e))?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     let records = rows
         .iter()
         .map(record_from_row)
@@ -339,7 +340,11 @@ pub(crate) async fn request_cancel_once(
 ) -> Attempt<Option<BatchInfo>> {
     let never_claimed = "status = 'validating' AND worker_id IS NULL AND epoch = 0";
     let stamp = stamp();
-    let mut tx = c.begin().await?;
+    let mut connection =
+        c.db.pool()
+            .acquire()
+            .await
+            .map_err(|e| c.backend_error(&e))?;
     let updated = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {} SET \
            status = CASE WHEN {never_claimed} THEN 'cancelled' ELSE 'cancelling' END, \
@@ -353,7 +358,7 @@ pub(crate) async fn request_cancel_once(
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?;
     let notifies = updated.is_some();
@@ -366,20 +371,18 @@ pub(crate) async fn request_cancel_once(
             )))
             .bind(owner.tenant_id())
             .bind(id.as_str())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(|e| c.backend_error(&e))?;
             let Some(row) = current else {
-                tx.commit().await.map_err(|e| c.backend_error(&e))?;
                 return Ok(Ok(None));
             };
             row
         }
     };
     let record = record_from_row(&row)?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     if notifies && record.status == BatchStatus::Cancelling {
-        notify_committed(c, c.db.pool(), CANCELLED_CHANNEL, &record.id).await;
+        notify_committed(c, &mut *connection, CANCELLED_CHANNEL, &record.id).await;
     }
     Ok(match record.status {
         BatchStatus::Cancelling | BatchStatus::Cancelled => Ok(Some(record)),

@@ -66,7 +66,6 @@ pub(crate) async fn mark_expired(
     limit: u32,
 ) -> Result<u32, CatalogBackendError> {
     let files = &c.files;
-    let mut tx = c.begin().await?;
     let affected = sqlx::query(AssertSqlSafe(format!(
         "WITH batch AS ( \
            SELECT id FROM {files} WHERE state = 'ready' AND expires_at <= {NOW} \
@@ -75,11 +74,10 @@ pub(crate) async fn mark_expired(
          FROM batch WHERE f.id = batch.id AND f.state = 'ready'"
     )))
     .bind(i64::from(limit))
-    .execute(&mut *tx)
+    .execute(c.db.pool())
     .await
     .map_err(|e| c.backend_error(&e))?
     .rows_affected();
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     to_u32(affected)
 }
 
@@ -89,7 +87,6 @@ pub(crate) async fn fail_abandoned(
     limit: u32,
 ) -> Result<u32, CatalogBackendError> {
     let files = &c.files;
-    let mut tx = c.begin().await?;
     let affected = sqlx::query(AssertSqlSafe(format!(
         "WITH batch AS ( \
            SELECT id FROM {files} WHERE state = 'pending' AND abandon_at <= {NOW} \
@@ -98,11 +95,10 @@ pub(crate) async fn fail_abandoned(
          FROM batch WHERE f.id = batch.id AND f.state = 'pending'"
     )))
     .bind(i64::from(limit))
-    .execute(&mut *tx)
+    .execute(c.db.pool())
     .await
     .map_err(|e| c.backend_error(&e))?
     .rows_affected();
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     to_u32(affected)
 }
 
@@ -117,7 +113,6 @@ pub(crate) async fn claim(
 ) -> Result<Vec<CleanupClaim>, CatalogBackendError> {
     let files = &c.files;
     let lease_secs = secs_ceil(lease)?;
-    let mut tx = c.begin().await?;
     let rows = sqlx::query(AssertSqlSafe(format!(
         "WITH batch AS ( \
            SELECT id FROM {files} \
@@ -129,10 +124,9 @@ pub(crate) async fn claim(
     )))
     .bind(lease_secs)
     .bind(i64::from(limit))
-    .fetch_all(&mut *tx)
+    .fetch_all(c.db.pool())
     .await
     .map_err(|e| c.backend_error(&e))?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     Ok(rows
         .iter()
         .filter_map(|row| match claim_from_row(row) {
@@ -153,7 +147,6 @@ pub(crate) async fn complete_once(
     claim: &CleanupClaim,
 ) -> Result<bool, CatalogBackendError> {
     let (files, usage) = (&c.files, &c.usage);
-    let mut tx = c.begin().await?;
     let deleted: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
         "WITH purged AS ( \
            DELETE FROM {files} \
@@ -167,10 +160,9 @@ pub(crate) async fn complete_once(
     .bind(state_name(claim.state))
     .bind(&claim.storage_key)
     .bind(&claim.claim_token)
-    .fetch_one(&mut *tx)
+    .fetch_one(c.db.pool())
     .await
     .map_err(|e| c.backend_error(&e))?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     Ok(deleted == 1)
 }
 

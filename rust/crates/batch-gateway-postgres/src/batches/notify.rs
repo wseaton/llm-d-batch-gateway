@@ -92,6 +92,7 @@ impl BatchListener {
         let first = match session(&options).await {
             Ok(session) => Some(session),
             Err(error) => {
+                let error = crate::pool::scrub_userinfo(&error.to_string());
                 tracing::warn!(error = %error, "batch listener could not connect, polling until it does");
                 None
             }
@@ -240,6 +241,7 @@ async fn run(mut run: Run) {
                         session
                     }
                     Err(error) => {
+                        let error = crate::pool::scrub_userinfo(&error.to_string());
                         tracing::debug!(error = %error, retry_ms = retry.as_millis(), "batch listener reconnect failed");
                         continue;
                     }
@@ -257,7 +259,7 @@ async fn run(mut run: Run) {
                 received = listener.try_recv() => match received {
                     Ok(Some(notification)) => hint(&run.signals, &notification),
                     Ok(None) => break Some("connection lost".to_owned()),
-                    Err(error) => break Some(error.to_string()),
+                    Err(error) => break Some(crate::pool::scrub_userinfo(&error.to_string())),
                 },
             }
         };

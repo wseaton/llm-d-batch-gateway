@@ -34,9 +34,7 @@ const RECORD_COLUMNS: &str = "id, bytes, created_at, expires_at, filename, purpo
 
 /// Visibility predicate: a ready file. An expired file stays visible until
 /// the reaper marks it for deletion.
-fn visible() -> String {
-    "state = 'ready'".to_owned()
-}
+const VISIBLE: &str = "state = 'ready'";
 
 /// Whether `e` is a unique-constraint violation (`23505`).
 pub(crate) fn is_unique_violation(e: &sqlx::Error) -> bool {
@@ -222,7 +220,11 @@ pub(crate) async fn fail_upload_once(
     owner: &StateOwner,
     id: &FileId,
 ) -> Attempt<()> {
-    let mut tx = c.begin().await?;
+    let mut connection =
+        c.db.pool()
+            .acquire()
+            .await
+            .map_err(|e| c.backend_error(&e))?;
     let updated = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {} SET state = 'failed', lease_until = {NOW} \
          WHERE tenant_id = $1 AND id = $2 AND state = 'pending'",
@@ -230,12 +232,11 @@ pub(crate) async fn fail_upload_once(
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())
-    .execute(&mut *tx)
+    .execute(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?
     .rows_affected();
     if updated == 1 {
-        tx.commit().await.map_err(|e| c.backend_error(&e))?;
         return Ok(Ok(()));
     }
     let state: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -244,7 +245,7 @@ pub(crate) async fn fail_upload_once(
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|e| c.backend_error(&e))?;
     Ok(match state.as_deref() {
@@ -260,9 +261,8 @@ pub(crate) async fn get_ready(
     id: &FileId,
 ) -> Result<Option<StoredFile>, CatalogBackendError> {
     let row = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {RECORD_COLUMNS}, storage_key FROM {} WHERE tenant_id = $1 AND id = $2 AND {}",
+        "SELECT {RECORD_COLUMNS}, storage_key FROM {} WHERE tenant_id = $1 AND id = $2 AND {VISIBLE}",
         c.files,
-        visible()
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())
@@ -287,7 +287,11 @@ pub(crate) async fn list_ready(
     query: &FileListQuery,
 ) -> Attempt<FilePage> {
     let tenant = owner.tenant_id();
-    let mut tx = c.begin().await?;
+    let mut connection =
+        c.db.pool()
+            .acquire()
+            .await
+            .map_err(|e| c.backend_error(&e))?;
     let cursor = match &query.after {
         None => None,
         Some(after) => {
@@ -297,7 +301,7 @@ pub(crate) async fn list_ready(
             )))
             .bind(tenant)
             .bind(after.as_str())
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(|e| c.backend_error(&e))?;
             match created_at {
@@ -315,10 +319,9 @@ pub(crate) async fn list_ready(
     }
     let rows = statement
         .bind(Page::<FileInfo>::fetch_size(query.limit))
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|e| c.backend_error(&e))?;
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     let records = rows
         .iter()
         .map(record_from_row)
@@ -349,9 +352,8 @@ pub(crate) fn page_sql(files: &str, query: &FileListQuery) -> String {
         String::new()
     };
     format!(
-        "SELECT {RECORD_COLUMNS} FROM {files} WHERE tenant_id = $1 AND {}{purpose}{after} \
+        "SELECT {RECORD_COLUMNS} FROM {files} WHERE tenant_id = $1 AND {VISIBLE}{purpose}{after} \
          ORDER BY created_at {dir}, id {dir} LIMIT ${}",
-        visible(),
         n + 1
     )
 }
@@ -362,20 +364,17 @@ pub(crate) async fn mark_for_deletion_once(
     owner: &StateOwner,
     id: &FileId,
 ) -> Result<bool, CatalogBackendError> {
-    let mut tx = c.begin().await?;
     let updated = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {} SET state = 'deletion_pending', lease_until = {NOW} \
-         WHERE tenant_id = $1 AND id = $2 AND {}",
+         WHERE tenant_id = $1 AND id = $2 AND {VISIBLE}",
         c.files,
-        visible()
     )))
     .bind(owner.tenant_id())
     .bind(id.as_str())
-    .execute(&mut *tx)
+    .execute(c.db.pool())
     .await
     .map_err(|e| c.backend_error(&e))?
     .rows_affected();
-    tx.commit().await.map_err(|e| c.backend_error(&e))?;
     Ok(updated == 1)
 }
 

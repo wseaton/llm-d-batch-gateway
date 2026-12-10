@@ -292,8 +292,7 @@ pub(crate) fn fail_unfinished_sql(batches: &str, ledger: &str) -> String {
                          AND b.status IN ({OPEN_STATUSES})) \
            ORDER BY ordinal FOR UPDATE) \
          UPDATE {ledger} r SET state = 'done', error_code = $2, error_message = $3 \
-         FROM open WHERE r.batch_id = open.batch_id AND r.ordinal = open.ordinal \
-         RETURNING r.ordinal"
+         FROM open WHERE r.batch_id = open.batch_id AND r.ordinal = open.ordinal"
     )
 }
 
@@ -310,18 +309,18 @@ pub(crate) async fn fail_lines(
     let (code, message) = (storable(code), storable(message));
     let (code, message) = (code.as_ref(), message.as_ref());
     let mut tx = c.begin().await?;
-    let finished: Vec<i64> = match only {
-        None => sqlx::query_scalar(AssertSqlSafe(fail_unfinished_sql(
+    let done = match only {
+        None => sqlx::query(AssertSqlSafe(fail_unfinished_sql(
             c.batches.as_str(),
             &c.ledger,
         )))
         .bind(batch.as_str())
         .bind(code)
         .bind(message)
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(|e| c.backend_error(&e))?,
-        Some(only) => sqlx::query_scalar(AssertSqlSafe(format!(
+        Some(only) => sqlx::query(AssertSqlSafe(format!(
             "WITH open AS MATERIALIZED ( \
                SELECT batch_id, ordinal FROM {ledger} \
                WHERE batch_id = $1 AND ordinal = ANY($2) AND state <> 'done' \
@@ -329,8 +328,7 @@ pub(crate) async fn fail_lines(
                              AND b.status IN ({OPEN_STATUSES})) \
                ORDER BY ordinal FOR UPDATE) \
              UPDATE {ledger} r SET state = 'done', error_code = $3, error_message = $4 \
-             FROM open WHERE r.batch_id = open.batch_id AND r.ordinal = open.ordinal \
-             RETURNING r.ordinal",
+             FROM open WHERE r.batch_id = open.batch_id AND r.ordinal = open.ordinal",
             ledger = c.ledger,
             batches = c.batches,
         )))
@@ -338,11 +336,11 @@ pub(crate) async fn fail_lines(
         .bind(ordinals(only.iter().copied())?)
         .bind(code)
         .bind(message)
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(|e| c.backend_error(&e))?,
     };
-    let count = u64::try_from(finished.len()).unwrap_or(u64::MAX);
+    let count = done.rows_affected();
     if count > 0 {
         bump(c, &mut tx, batch, 0, count).await?;
     }
@@ -629,9 +627,43 @@ pub(crate) async fn locate(
     Ok(found)
 }
 
-/// Column arrays of the lines a checkpoint finishes.
-#[derive(Default)]
-struct Finishes {
+/// Grow counters for one or more batches in a single statement.
+async fn bump_many(
+    c: &PostgresWorkerCatalog,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    counts: &BTreeMap<BatchId, (u64, u64)>,
+) -> Result<(), CatalogBackendError> {
+    if counts.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::with_capacity(counts.len());
+    let mut completed = Vec::with_capacity(counts.len());
+    let mut failed = Vec::with_capacity(counts.len());
+    for (batch, &(ok, err)) in counts {
+        ids.push(batch.as_str());
+        completed.push(to_i64(ok, "completed")?);
+        failed.push(to_i64(err, "failed")?);
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {} b SET completed_requests = b.completed_requests + d.completed, \
+                         failed_requests = b.failed_requests + d.failed \
+         FROM unnest($1::text[], $2::bigint[], $3::bigint[]) \
+              AS d(id, completed, failed) \
+         WHERE b.id = d.id AND b.status IN ({OPEN_STATUSES})",
+        c.batches
+    )))
+    .bind(ids)
+    .bind(completed)
+    .bind(failed)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| c.backend_error(&e))?;
+    Ok(())
+}
+
+/// Column arrays of the lines a checkpoint finishes, borrowing payload bytes
+/// and text directly from the input [`LineResult`] slice.
+struct Finishes<'a> {
     /// Batch of each line.
     batch_id: Vec<String>,
     /// Ordinal of each line.
@@ -639,20 +671,34 @@ struct Finishes {
     /// Response status, or null for an error.
     status_code: Vec<Option<i32>>,
     /// Response request ID.
-    response_request_id: Vec<Option<String>>,
+    response_request_id: Vec<Option<Cow<'a, str>>>,
     /// Inline body.
-    body: Vec<Option<Vec<u8>>>,
+    body: Vec<Option<&'a [u8]>>,
     /// Spilled body key.
-    body_key: Vec<Option<String>>,
+    body_key: Vec<Option<&'a str>>,
     /// Error code.
-    error_code: Vec<Option<String>>,
+    error_code: Vec<Option<Cow<'a, str>>>,
     /// Error message.
-    error_message: Vec<Option<String>>,
+    error_message: Vec<Option<Cow<'a, str>>>,
 }
 
-impl Finishes {
+impl<'a> Finishes<'a> {
+    /// Preallocate column arrays for `capacity` finished lines.
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            batch_id: Vec::with_capacity(capacity),
+            ordinal: Vec::with_capacity(capacity),
+            status_code: Vec::with_capacity(capacity),
+            response_request_id: Vec::with_capacity(capacity),
+            body: Vec::with_capacity(capacity),
+            body_key: Vec::with_capacity(capacity),
+            error_code: Vec::with_capacity(capacity),
+            error_message: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Add one finished line.
-    fn push(&mut self, batch: &BatchId, ordinal: i64, outcome: &LineOutcome) {
+    fn push(&mut self, batch: &BatchId, ordinal: i64, outcome: &'a LineOutcome) {
         self.batch_id.push(batch.as_str().to_owned());
         self.ordinal.push(ordinal);
         match outcome {
@@ -662,16 +708,15 @@ impl Finishes {
                 body,
             } => {
                 self.status_code.push(Some(i32::from(*status_code)));
-                self.response_request_id
-                    .push(Some(storable(request_id).into_owned()));
+                self.response_request_id.push(Some(storable(request_id)));
                 match body {
                     ResponseBody::Inline(bytes) => {
-                        self.body.push(Some(bytes.to_vec()));
+                        self.body.push(Some(bytes.as_ref()));
                         self.body_key.push(None);
                     }
                     ResponseBody::Spilled(key) => {
                         self.body.push(None);
-                        self.body_key.push(Some(key.clone()));
+                        self.body_key.push(Some(key.as_str()));
                     }
                 }
                 self.error_code.push(None);
@@ -682,9 +727,8 @@ impl Finishes {
                 self.response_request_id.push(None);
                 self.body.push(None);
                 self.body_key.push(None);
-                self.error_code.push(Some(storable(code).into_owned()));
-                self.error_message
-                    .push(Some(storable(message).into_owned()));
+                self.error_code.push(Some(storable(code)));
+                self.error_message.push(Some(storable(message)));
             }
         }
     }
@@ -696,8 +740,11 @@ pub(crate) async fn checkpoint(
     c: &PostgresWorkerCatalog,
     results: &[LineResult],
 ) -> Result<Vec<Option<RecordedLine>>, CatalogBackendError> {
+    if results.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut recorded = vec![None; results.len()];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(results.len());
     let first: Vec<bool> = results
         .iter()
         .map(|result| seen.insert((&result.request_id, &result.token)))
@@ -707,9 +754,6 @@ pub(crate) async fn checkpoint(
             .iter()
             .map(|result| (&result.request_id, &result.token)),
     );
-    if ids.is_empty() {
-        return Ok(recorded);
-    }
     let mut tx = c.begin().await?;
     let rows = sqlx::query(AssertSqlSafe(lock_results_sql(
         c.batches.as_str(),
@@ -720,7 +764,7 @@ pub(crate) async fn checkpoint(
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;
-    let mut finishes = Finishes::default();
+    let mut finishes = Finishes::with_capacity(rows.len());
     let mut counts: BTreeMap<BatchId, (u64, u64)> = BTreeMap::new();
     for row in &rows {
         let (position, batch, ordinal) = located(row)?;
@@ -766,9 +810,7 @@ pub(crate) async fn checkpoint(
         .await
         .map_err(|e| c.backend_error(&e))?;
     }
-    for (batch, (completed, failed)) in &counts {
-        bump(c, &mut tx, batch, *completed, *failed).await?;
-    }
+    bump_many(c, &mut tx, &counts).await?;
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
     Ok(recorded)
 }

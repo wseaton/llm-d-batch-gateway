@@ -617,9 +617,13 @@ async fn apply_locked(
         None
     };
     let mut applied = Vec::new();
+    let mut previous_min_compatible = status.applied.last().map(|row| row.min_compatible);
     for migration in status.pending.clone() {
-        run(connection, tables, migration, status.applied.last()).await?;
+        previous_min_compatible =
+            Some(run(connection, tables, migration, previous_min_compatible).await?);
         applied.push(migration);
+    }
+    if !applied.is_empty() {
         status = read_status(connection, tables).await?;
     }
     validate_tables(connection, &contracts(tables)).await?;
@@ -716,15 +720,16 @@ fn check_history(
     }
 }
 
-/// Apply `migration` and record it after `previous`.
+/// Apply `migration` and record it after `previous_min_compatible`, returning
+/// the new `min_compatible` number.
 async fn run(
     connection: &mut PgConnection,
     tables: &SchemaTables,
     migration: &'static Migration,
-    previous: Option<&AppliedMigration>,
-) -> Result<(), MigrationError> {
-    let min_compatible = match (migration.compatibility, previous) {
-        (Compatibility::Compatible, Some(previous)) => previous.min_compatible,
+    previous_min_compatible: Option<MigrationNumber>,
+) -> Result<MigrationNumber, MigrationError> {
+    let min_compatible = match (migration.compatibility, previous_min_compatible) {
+        (Compatibility::Compatible, Some(previous)) => previous,
         _ => migration.number,
     };
     let steps = migration.steps(tables);
@@ -782,7 +787,7 @@ async fn run(
         }
     }
     tracing::info!(number = %migration.number, name = migration.name, "applied migration");
-    Ok(())
+    Ok(min_compatible)
 }
 
 /// Build `index` without blocking writes: skip a valid index of that name,

@@ -218,6 +218,78 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
             ))
             .map_err(StartupError::Services)
     };
+    let (ready_trigger, not_ready) = ShutdownTrigger::new();
+    let (roles_trigger, shutdown) = ShutdownTrigger::new();
+    let uploads = UploadTasks::default();
+    let (observability_trigger, observability_shutdown) = ShutdownTrigger::new();
+    let grace = config.api.shutdown_timeout;
+
+    let observability_listener = bind(
+        "observability",
+        config.observability.listen,
+        &config.observability.connections,
+        observability_tls,
+    )
+    .await?;
+    let observability_address =
+        local_address(&observability_listener, config.observability.listen)?;
+    let observability_router = observability::router(ObservabilityState {
+        metrics: metrics.clone(),
+        db: services.db.clone(),
+        tables: tables.clone(),
+        readiness_timeout: config.observability.readiness_timeout,
+        shutdown: not_ready,
+    });
+
+    let mut api_address = None;
+    let api_role = if let (Some(tenancy), Some(sealer)) = (&validated.tenancy, sealer.clone()) {
+        let api = services
+            .api_over(sealer, files_of(StoreComponent::Apiserver)?)
+            .map_err(StartupError::Services)?;
+        let listener = bind("api", config.api.listen, &config.api.connections, api_tls).await?;
+        api_address = Some(local_address(&listener, config.api.listen)?);
+        let router = http::router(ApiState {
+            api,
+            tenancy: tenancy.clone(),
+            metrics: metrics.clone(),
+            request_timeout: validated.shared.limits.request_timeout,
+            max_json_body_bytes: validated.shared.limits.max_json_body_bytes,
+            upload_body_limit: validated.shared.limits.upload_body_limit,
+            uploads: uploads.clone(),
+        });
+        Some((listener, router))
+    } else {
+        None
+    };
+
+    let gc_role = if config.roles.contains(&Role::Gc) {
+        let files = files_of(StoreComponent::GarbageCollector)?;
+        let mut gc = Gc::new(validated.gc_interval, metrics.clone());
+        gc.register(Box::new(FileSweep(files.clone())));
+        if let (Some(settings), Some(catalog)) = (&validated.worker_gc, &worker_catalog) {
+            let spill = SpillStore::new(Arc::clone(&object_store), &settings.spill_prefix)
+                .map_err(StartupError::SpillStore)?;
+            let worker_gc = Arc::new(WorkerGc::new(
+                Box::new(catalog.clone()),
+                Box::new(catalog.clone()),
+                Box::new(files.clone()),
+                spill,
+                settings.orphaned_output_grace,
+            ));
+            gc.register(Box::new(StrandedLedgerSweep {
+                gc: Arc::clone(&worker_gc),
+                limit: settings.limit,
+            }));
+            gc.register(Box::new(OrphanedOutputSweep {
+                gc: worker_gc,
+                limit: settings.limit,
+            }));
+        }
+        Some(gc)
+    } else {
+        None
+    };
+
     let worker = match (&validated.worker, &worker_catalog, &sealer) {
         (Some(validated_worker), Some(catalog), Some(sealer)) => {
             let worker_metrics = WorkerMetrics::new(metrics.registry())
@@ -242,7 +314,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
                     files: Box::new(files_of(StoreComponent::Processor)?),
                     sealer: sealer.clone(),
                     pass_through_headers: validated.shared.pass_through_headers.clone(),
-                    spill_store: Arc::clone(&object_store),
+                    spill_store: object_store,
                     metrics: worker_metrics,
                     signals,
                     signal_source,
@@ -255,46 +327,8 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         _ => None,
     };
 
-    let (ready_trigger, not_ready) = ShutdownTrigger::new();
-    let (roles_trigger, shutdown) = ShutdownTrigger::new();
-    let uploads = UploadTasks::default();
-    let (observability_trigger, observability_shutdown) = ShutdownTrigger::new();
     let mut roles = JoinSet::new();
-    let grace = config.api.shutdown_timeout;
-
-    let observability_listener = bind(
-        "observability",
-        config.observability.listen,
-        &config.observability.connections,
-        observability_tls,
-    )
-    .await?;
-    let observability_address =
-        local_address(&observability_listener, config.observability.listen)?;
-    let observability_router = observability::router(ObservabilityState {
-        metrics: metrics.clone(),
-        db: services.db.clone(),
-        tables: tables.clone(),
-        readiness_timeout: config.observability.readiness_timeout,
-        shutdown: not_ready,
-    });
-
-    let mut api_address = None;
-    if let (Some(tenancy), Some(sealer)) = (&validated.tenancy, sealer) {
-        let api = services
-            .api_over(sealer, files_of(StoreComponent::Apiserver)?)
-            .map_err(StartupError::Services)?;
-        let listener = bind("api", config.api.listen, &config.api.connections, api_tls).await?;
-        api_address = Some(local_address(&listener, config.api.listen)?);
-        let router = http::router(ApiState {
-            api,
-            tenancy: tenancy.clone(),
-            metrics: metrics.clone(),
-            request_timeout: validated.shared.limits.request_timeout,
-            max_json_body_bytes: validated.shared.limits.max_json_body_bytes,
-            upload_body_limit: validated.shared.limits.upload_body_limit,
-            uploads: uploads.clone(),
-        });
+    if let Some((listener, router)) = api_role {
         let shutdown = shutdown.clone();
         roles.spawn(async move { ("api", serve(listener, router, shutdown, grace).await) });
     }
@@ -307,31 +341,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         let shutdown = shutdown.clone();
         roles.spawn(async move { ("worker", within_grace("worker", run, shutdown, grace).await) });
     }
-    if config.roles.contains(&Role::Gc) {
-        let files = files_of(StoreComponent::GarbageCollector)?;
-        let mut gc = Gc::new(validated.gc_interval, metrics.clone());
-        gc.register(Box::new(FileSweep(files.clone())));
-        if let (Some(settings), Some(catalog)) = (&validated.worker_gc, &worker_catalog) {
-            let spill = SpillStore::new(object_store, &settings.spill_prefix)
-                .map_err(StartupError::SpillStore)?;
-            let worker_gc = || {
-                WorkerGc::new(
-                    Box::new(catalog.clone()),
-                    Box::new(catalog.clone()),
-                    Box::new(files.clone()),
-                    spill.clone(),
-                    settings.orphaned_output_grace,
-                )
-            };
-            gc.register(Box::new(StrandedLedgerSweep {
-                gc: worker_gc(),
-                limit: settings.limit,
-            }));
-            gc.register(Box::new(OrphanedOutputSweep {
-                gc: worker_gc(),
-                limit: settings.limit,
-            }));
-        }
+    if let Some(gc) = gc_role {
         let shutdown = shutdown.clone();
         roles.spawn(async move {
             gc.run(shutdown).await;
@@ -418,11 +428,12 @@ impl Running {
             tokio::time::sleep(self.shutdown_delay).await;
         }
         tracing::info!("shutting down");
+        let drain_deadline = tokio::time::Instant::now() + self.grace;
         self.roles_trigger.trigger();
         while let Some(joined) = self.roles.join_next().await {
             errors.extend(role_outcome(joined).err());
         }
-        if tokio::time::timeout(self.grace, self.uploads.idle())
+        if tokio::time::timeout_at(drain_deadline, self.uploads.idle())
             .await
             .is_err()
         {

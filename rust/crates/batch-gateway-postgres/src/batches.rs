@@ -10,6 +10,7 @@ mod request;
 pub mod schema;
 pub mod worker;
 
+use crate::{pool::Database, retry::with_retry, schema::TableName};
 use async_trait::async_trait;
 use batch_gateway_core::{
     batches::{
@@ -18,13 +19,6 @@ use batch_gateway_core::{
     },
     files::catalog::CatalogBackendError,
     owner::StateOwner,
-};
-use sqlx::{Postgres, Transaction};
-
-use crate::{
-    pool::{BEGIN_REQUEST, Database},
-    retry::with_retry,
-    schema::TableName,
 };
 
 /// Postgres-backed batch catalog. One table holds every batch row across all
@@ -77,11 +71,6 @@ impl PostgresBatchCatalog {
     /// removed.
     fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
         self.db.backend_error(error)
-    }
-
-    /// Open a transaction with local lock and statement timeouts.
-    async fn begin(&self) -> Result<Transaction<'_, Postgres>, CatalogBackendError> {
-        self.db.begin(BEGIN_REQUEST).await
     }
 }
 
