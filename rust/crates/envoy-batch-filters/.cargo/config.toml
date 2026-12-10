@@ -1,0 +1,8 @@
+# Envoy provides `envoy_dynamic_module_callback_*` symbols at `dlopen` time.
+# Linux ELF allows undefined symbols in shared libraries by default; macOS
+# Mach-O requires `-undefined dynamic_lookup`.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-undefined,dynamic_lookup"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-undefined,dynamic_lookup"]

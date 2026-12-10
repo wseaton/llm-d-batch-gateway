@@ -1,0 +1,28 @@
+[package]
+name = "envoy-batch-filters"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Standalone spike workspace so normal `cargo test --workspace` in `rust/`
+# does not require `libclang` (needed by `envoy-proxy-dynamic-modules-rust-sdk`'s
+# `bindgen` build script).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+batch-gateway-config = { path = "../batch-gateway-config" }
+batch-gateway-core = { path = "../batch-gateway-core" }
+bytes = "1.12.2"
+envoy-proxy-dynamic-modules-rust-sdk = { git = "https://github.com/envoyproxy/envoy", tag = "v1.36.0" }
+futures = "0.3.34"
+multer = "3.1.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
