@@ -1,83 +1,180 @@
 # batch-gateway (Rust)
 
-Rust implementation of the OpenAI-compatible Batch (`/v1/batches`) and Files (`/v1/files`)
-APIs. It runs standalone as the `batch-gateway` binary, or with the HTTP API embedded in
-praxis-ai as filters. Every batch line is dispatched through llm-d-async over Redis or Postgres;
-the gateway never calls an inference server itself. Postgres holds all metadata and
-coordination state, and an S3, GCS or local filesystem store holds file bytes.
+OpenAI-compatible Batch and Files APIs for llm-d. Upload a JSONL file, create a batch, download
+the results.
 
-| Crate | Role |
-|---|---|
-| `batch-gateway-core` | Wire contracts, domain models, services, the transport-neutral HTTP API, storage traits, byte stores, header sealing |
-| `batch-gateway-postgres` | Postgres catalogs, request ledger, batch ownership, schema and migrations |
-| `batch-gateway-config` | Configuration sections, secret overrides and service construction shared by the binary and the filters |
-| `llm-d-async-producer` | llm-d-async producer over Redis sorted sets and Postgres |
-| `batch-gateway-worker` | Ingest, dispatch, result collection, finalize, cancel, expiry, and the worker gc sweeps |
-| `batch-gateway` | Binary with the `api`, `worker` and `gc` roles |
-| `praxis-batch-filters` | `batch_gateway_files` and `batch_gateway_batches` praxis filters |
-| `difftest` | Harness that diffs the Go and Rust gateways |
+```mermaid
+flowchart LR
+    client([OpenAI SDK]) --> api
+
+    subgraph gw [batch-gateway]
+        api[api]
+        worker[worker]
+        gc[gc]
+    end
+
+    api --> pg[(Postgres)]
+    api --> store[(S3 / GCS / files)]
+    worker --> pg
+    worker --> store
+    gc --> pg
+    gc --> store
+
+    worker -- requests --> async[llm-d-async]
+    async -- results --> worker
+    async --> epp[endpoint picker] --> model[model servers]
+```
+
+- **One binary, three roles.** `api`, `worker` and `gc` run together or as separate deployments.
+- **Async only.** Every line goes through llm-d-async (Redis or Postgres transport). The gateway
+  never calls a model server.
+- **One coordination store.** Postgres holds metadata, leases and the per-line ledger. The object
+  store holds bytes.
+- **Embeddable.** The same HTTP API runs inside praxis-ai as two filters.
+
+## How a batch runs
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as api
+    participant P as Postgres
+    participant W as worker
+    participant L as llm-d-async
+    participant M as Model server
+
+    C->>A: POST /v1/files
+    C->>A: POST /v1/batches
+    A->>P: insert batch, NOTIFY
+    P-->>W: wake
+    W->>P: claim lease, write ledger rows
+    W->>L: submit lines
+    L->>M: inference
+    M-->>L: response
+    L-->>W: results
+    W->>P: record results
+    W->>A: output and error files
+    C->>A: GET /v1/files/{id}/content
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> validating
+    validating --> in_progress
+    validating --> failed
+    in_progress --> finalizing
+    finalizing --> completed
+    in_progress --> cancelling
+    cancelling --> cancelled
+    in_progress --> expired
+    completed --> [*]
+```
+
+A worker that dies loses its lease; another worker takes the batch over and resubmits only the
+lines without a recorded result.
+
+## Compared with the Go gateway
+
+Same cluster, same Postgres, same object store, a replaying model server.
+
+```mermaid
+xychart-beta
+    title "Batch throughput, lines per second (higher is better)"
+    x-axis ["Go 1k lines", "Rust 1k lines", "Go 10k lines", "Rust 10k lines"]
+    y-axis "lines/s" 0 --> 2200
+    bar [431, 1235, 1166, 1978]
+```
+
+| | Go | Rust |
+|---|---|---|
+| Image pull, all roles | 64.7 MiB | 24.6 MiB |
+| Cold start to ready | 150 ms | 23 ms |
+| Batch, 1,000 lines | 431 lines/s | 1,235 lines/s |
+| Batch, 10,000 lines | 1,166 lines/s | 1,978 lines/s |
+| Real model, 200 lines | 13.0 s | 13.0 s |
+
+When inference is the limit the two are equal. Some API operations are slower than Go under
+load; see [conclusions](docs/conclusions.md) for the full list and what was not measured.
+
+`compat: go` turns off the features Go does not have, for a like-for-like comparison
+([options](docs/operations.md#go-compatibility)).
 
 ## Quick start
-
-Standalone, against Postgres 13 or newer, a byte store, and an llm-d-async v1.1.0 processor with
-its Redis (see [operations](docs/operations.md#llm-d-async)):
 
 ```sh
 cargo build --release -p batch-gateway
 openssl rand -hex 32 > k1.key && chmod 600 k1.key
 cp crates/batch-gateway/config.example.yaml config.yaml
-# edit config.yaml: postgres.ssl_mode, store, worker.routing, worker.transport, sealing key file
+
 export BATCH_GATEWAY_POSTGRES_URL=postgres://batch:secret@127.0.0.1:5432/batch
 export BATCH_GATEWAY_PROXY_TOKEN=change-me
+
+target/release/batch-gateway --config config.yaml migrate
 target/release/batch-gateway --config config.yaml --check
 target/release/batch-gateway --config config.yaml
-curl -H 'X-MaaS-Username: acme' -H 'X-Gateway-Token: change-me' http://127.0.0.1:8000/v1/batches
 ```
 
-The difftest stack builds the images and runs the Go gateway and the Rust gateway side by side,
-with Postgres, Redis, SeaweedFS, llm-d-async and a replaying inference server:
+```sh
+curl -H 'X-MaaS-Username: acme' -H 'X-Gateway-Token: change-me' \
+  http://127.0.0.1:8000/v1/batches
+```
+
+Needs Postgres 13 or newer, a byte store, and an llm-d-async v1.1.0 processor
+([setup](docs/operations.md#llm-d-async)).
+
+## Try it against the Go gateway
 
 ```sh
-just diff-up-rust        # Rust gateway on 127.0.0.1:18180, Go on 127.0.0.1:18080
-just difftest            # diff every scenario, transcripts and metrics
-just difftest-sdk        # the OpenAI Python SDK against both
+just diff-up-rust     # Rust on :18180, Go on :18080, with every dependency
+just difftest         # same scenarios against both, diff transcripts and metrics
+just difftest-sdk     # OpenAI Python SDK against both
 just diff-down
 ```
 
-`just diff-up-rust-sql` runs the Rust gateway on the llm-d-async SQL transport instead.
+## Develop
 
-## Build and test
-
-Run from this directory. The toolchain is pinned in `rust-toolchain.toml`. TLS and crypto use
-the system OpenSSL.
-
-```console
+```sh
 just build
-just fmt
 just lint
 just test
-just test-crate batch-gateway-core
-just deny
+just --list
 ```
 
-Tests that need Postgres, Redis, SeaweedFS or llm-d-async start them with testcontainers and a
-container engine. `just --list` shows every recipe.
+Tests start Postgres, Redis, SeaweedFS and llm-d-async with testcontainers.
 
-## Documentation
+## Layout
 
-- [Architecture](docs/architecture.md): components, crates, how a batch flows, states, crash
-  behaviour, sealing.
-- [Operations](docs/operations.md): configuration, secrets, keys, scaling, monitoring, gc,
-  dependencies, upgrades, praxis.
-- [Known gaps](docs/known-gaps.md): what is not supported, not verified, or different from Go.
-- [Upstream proposals](docs/upstream-proposals.md): changes worth proposing to llm-d-async and
-  praxis.
-- [Metrics](docs/metrics.md): every family and how it maps to the Go gateway.
-- [Conclusions](docs/conclusions.md): what the test and benchmark evidence supports.
-- [Configuration reference](crates/batch-gateway/config.example.yaml): every key with its
-  default.
-- [Deployment](deploy/README.md): Helm chart, secrets, end-to-end run on a GPU cluster.
-- [praxis filters](crates/praxis-batch-filters/README.md): building praxis-ai with the filters,
-  their configuration and differences.
-- [difftest](difftest/README.md) and [bench](difftest/bench/README.md): the differential test
-  and the benchmark.
+```mermaid
+flowchart BT
+    core[batch-gateway-core<br/>API, services, traits]
+    pg[batch-gateway-postgres<br/>catalogs, ledger, migrations]
+    cfg[batch-gateway-config]
+    prod[llm-d-async-producer<br/>Redis and SQL]
+    wk[batch-gateway-worker]
+    bin[batch-gateway<br/>binary]
+    px[praxis-batch-filters]
+
+    pg --> core
+    cfg --> core
+    cfg --> pg
+    wk --> core
+    wk --> prod
+    bin --> cfg
+    bin --> wk
+    px --> cfg
+```
+
+## Read more
+
+| If you want to | Read |
+|---|---|
+| Understand the design | [Architecture](docs/architecture.md) |
+| Run it | [Operations](docs/operations.md), [config reference](crates/batch-gateway/config.example.yaml) |
+| Deploy on Kubernetes | [Deployment](deploy/README.md) |
+| Know what differs from Go | [Known gaps](docs/known-gaps.md) |
+| See the evidence | [Conclusions](docs/conclusions.md), [difftest](difftest/README.md), [bench](difftest/bench/README.md) |
+| Map metrics from Go | [Metrics](docs/metrics.md) |
+| Embed in praxis | [praxis filters](crates/praxis-batch-filters/README.md) |
+| Follow upstream work | [Upstream proposals](docs/upstream-proposals.md) |
