@@ -80,11 +80,11 @@ impl Default for UploadTasks {
 
 /// One counted upload task; uncounts it when dropped.
 #[derive(Debug)]
-struct UploadGuard(watch::Sender<usize>);
+pub(crate) struct UploadGuard(watch::Sender<usize>);
 
 impl UploadTasks {
     /// Count a task until the returned guard is dropped.
-    fn start(&self) -> UploadGuard {
+    pub(crate) fn start(&self) -> UploadGuard {
         self.0.send_modify(|count| *count = count.saturating_add(1));
         UploadGuard(self.0.clone())
     }
@@ -299,14 +299,7 @@ async fn serve(
 /// The liveness answer: `GET` only.
 fn health(method: &str) -> ApiResponse {
     if method == "GET" {
-        ApiResponse {
-            status: 200,
-            headers: vec![(
-                ResponseHeader::ContentType,
-                batch_gateway_core::api::response::JSON_CONTENT_TYPE.to_owned(),
-            )],
-            body: ApiBody::Json(br#"{"status":"ok"}"#.to_vec()),
-        }
+        ApiResponse::json(200, &serde_json::json!({"status": "ok"}))
     } else {
         ApiResponse::method_not_allowed(method, HEALTH_PATH, &[HttpMethod::Get])
     }

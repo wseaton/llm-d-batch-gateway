@@ -24,7 +24,7 @@ pub const UNMATCHED_ROUTE: &str = "/";
 /// Every metric family of the process.
 #[derive(Clone, Debug)]
 pub struct Metrics {
-    /// Shared metric handles, cloned via a single atomic refcount bump.
+    /// Shared metric handles.
     inner: Arc<MetricsInner>,
 }
 

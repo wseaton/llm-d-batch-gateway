@@ -31,8 +31,12 @@ use batch_gateway_core::{
     ids::OpensslRandom,
     owner::StateOwner,
     sealing::SealedBytes,
+    secret::Secret,
 };
-use batch_gateway_postgres::batches::{PostgresBatchCatalog, worker::PostgresWorkerCatalog};
+use batch_gateway_postgres::{
+    batches::{PostgresBatchCatalog, worker::PostgresWorkerCatalog},
+    pool::{PostgresSettings, SslMode},
+};
 use common::{Postgres, fid, owner};
 use sqlx::AssertSqlSafe;
 use tokio::task::JoinSet;
@@ -1352,6 +1356,112 @@ async fn concurrent_checkpoints_count_every_line_once() {
             )
         );
         assert_eq!(completed + failed_count, 200);
+    }
+}
+
+/// A worker catalog over its own pool of one connection, whose session runs
+/// with `planner`, a list of `-c` settings for libpq `options`.
+async fn worker_with_planner(h: &Harness, planner: &str) -> Arc<PostgresWorkerCatalog> {
+    let db = PostgresSettings {
+        ssl_mode: SslMode::Disable,
+        max_connections: 1,
+        ..PostgresSettings::new(Secret::new(format!(
+            "{}?options={}",
+            h.pg.url,
+            planner.replace(' ', "%20").replace('=', "%3D")
+        )))
+    }
+    .connect()
+    .await
+    .unwrap();
+    Arc::new(PostgresWorkerCatalog::new(db, h.batches.table().clone()))
+}
+
+/// Wait until `count` sessions of the database wait on a lock.
+async fn wait_for_lock_waiters(h: &Harness, count: i64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&h.pg.pool)
+            .await
+            .unwrap();
+            if waiting >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_multi_batch_checkpoints_do_not_deadlock() {
+    const BATCHES: u32 = 8;
+    const ROUNDS: u64 = 30;
+    let h = Harness::new().await;
+    let mut keys = Vec::new();
+    for n in (1..=BATCHES).rev() {
+        h.started(n, 2 * ROUNDS).await;
+        keys.push(enqueue_all(&h, &bid(n)).await);
+    }
+    let nested = worker_with_planner(&h, "-c enable_hashjoin=off -c enable_mergejoin=off").await;
+    let hashed = worker_with_planner(
+        &h,
+        "-c enable_nestloop=off -c enable_mergejoin=off -c enable_indexscan=off \
+         -c enable_bitmapscan=off",
+    )
+    .await;
+    let results = |round: u64, side: u64| -> Vec<LineResult> {
+        keys.iter()
+            .map(|lines| {
+                let (request_id, token) = &lines[usize::try_from(2 * round + side).unwrap()];
+                LineResult {
+                    request_id: request_id.clone(),
+                    token: token.clone(),
+                    outcome: if side == 0 { ok("{}") } else { error("boom") },
+                }
+            })
+            .collect()
+    };
+    for round in 0..ROUNDS {
+        let mut blocker = h.pg.pool.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT 1 FROM {} WHERE id = $1 FOR UPDATE",
+            h.table()
+        )))
+        .bind(bid(3 + u32::try_from(round % 4).unwrap()).as_str())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+        let (first, second) = (results(round, 0), results(round, 1));
+        let (a, b) = (Arc::clone(&nested), Arc::clone(&hashed));
+        let first = tokio::spawn(async move { a.checkpoint(&first).await });
+        let second = tokio::spawn(async move { b.checkpoint(&second).await });
+        wait_for_lock_waiters(&h, 2).await;
+        blocker.commit().await.unwrap();
+        for (side, recorded) in [first.await.unwrap(), second.await.unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            let recorded =
+                recorded.unwrap_or_else(|error| panic!("round {round} side {side}: {error:?}"));
+            assert!(recorded.iter().all(Option::is_some), "round {round}");
+        }
+    }
+    let rounds = i64::try_from(ROUNDS).unwrap();
+    for n in 1..=BATCHES {
+        let (_, _, _, completed, failed_count, _) = h.row(&bid(n)).await;
+        assert_eq!((completed, failed_count), (rounds, rounds), "batch {n}");
+        let summary = h.worker.summary(&bid(n)).await.unwrap();
+        assert_eq!(
+            (summary.responses, summary.errors, summary.completed),
+            (ROUNDS, ROUNDS, ROUNDS),
+            "batch {n}"
+        );
     }
 }
 

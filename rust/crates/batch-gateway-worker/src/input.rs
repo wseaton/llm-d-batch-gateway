@@ -347,7 +347,7 @@ fn message_text(content: Option<&RawValue>) -> std::borrow::Cow<'_, str> {
 }
 
 /// The hash of the first `system` message with non-empty text, or
-/// [`PrefixHash::NONE`].
+/// [`PrefixHash::NONE`], also when `messages` is not an array of messages.
 fn prefix_hash(messages: Option<&RawValue>) -> PrefixHash {
     struct FirstSystemHash(PrefixHash);
 
@@ -364,11 +364,8 @@ fn prefix_hash(messages: Option<&RawValue>) -> PrefixHash {
                     mut seq: A,
                 ) -> Result<FirstSystemHash, A::Error> {
                     let mut found = None;
-                    while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                        if found.is_none()
-                            && let Ok(message) = serde_json::from_str::<Message<'_>>(raw.get())
-                            && message.role.as_deref() == Some("system")
-                        {
+                    while let Some(message) = seq.next_element::<Message<'de>>()? {
+                        if found.is_none() && message.role.as_deref() == Some("system") {
                             let text = message_text(message.content);
                             if !text.is_empty() {
                                 found = Some(PrefixHash::of(&text));
@@ -660,6 +657,26 @@ mod tests {
                 PrefixHash::NONE,
             ),
             (r#"{"messages":[{"role":"system"}]}"#, PrefixHash::NONE),
+            (
+                r#"{"messages":[{"role":"system","content":"A"},5]}"#,
+                PrefixHash::NONE,
+            ),
+            (
+                r#"{"messages":[5,{"role":"system","content":"A"}]}"#,
+                PrefixHash::NONE,
+            ),
+            (
+                r#"{"messages":[{"role":"system","content":"A"},{"role":7}]}"#,
+                PrefixHash::NONE,
+            ),
+            (
+                r#"{"messages":[{"role":"system","content":"A"},null]}"#,
+                PrefixHash::NONE,
+            ),
+            (
+                r#"{"messages":[{"role":null,"content":"x"},{"role":"system","content":"A","name":"n"}]}"#,
+                PrefixHash::of("A"),
+            ),
             (r#"{"messages":"nope"}"#, PrefixHash::NONE),
             (r#"{"prompt":"You are terse."}"#, PrefixHash::NONE),
             (r#"{}"#, PrefixHash::NONE),

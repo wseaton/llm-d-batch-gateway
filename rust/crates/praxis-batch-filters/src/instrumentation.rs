@@ -107,7 +107,7 @@ impl Drop for RequestGuard {
     }
 }
 
-/// Static status code label for common HTTP statuses, avoiding heap allocation on the hot path.
+/// The label of an HTTP status code, static for common statuses.
 fn status_label(status: u16) -> std::borrow::Cow<'static, str> {
     use std::borrow::Cow;
     match status {

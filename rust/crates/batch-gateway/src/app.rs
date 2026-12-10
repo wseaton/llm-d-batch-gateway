@@ -428,17 +428,8 @@ impl Running {
             tokio::time::sleep(self.shutdown_delay).await;
         }
         tracing::info!("shutting down");
-        let drain_deadline = tokio::time::Instant::now() + self.grace;
         self.roles_trigger.trigger();
-        while let Some(joined) = self.roles.join_next().await {
-            errors.extend(role_outcome(joined).err());
-        }
-        if tokio::time::timeout_at(drain_deadline, self.uploads.idle())
-            .await
-            .is_err()
-        {
-            errors.push(RunError::DrainTimedOut { task: "uploads" });
-        }
+        errors.extend(stop_roles(&mut self.roles, &self.uploads, self.grace).await);
         self.observability_trigger.trigger();
         if !observability_done {
             errors.extend(listener_outcome(self.observability.await).err());
@@ -459,6 +450,23 @@ impl Running {
     pub async fn shutdown(self) -> Result<(), RunError> {
         self.run_until(async { Ok(()) }).await
     }
+}
+
+/// Wait for every role to stop, then give the upload tasks `grace` to
+/// finish. Returns the errors of both.
+async fn stop_roles(
+    roles: &mut JoinSet<(&'static str, Result<(), RunError>)>,
+    uploads: &UploadTasks,
+    grace: Duration,
+) -> Vec<RunError> {
+    let mut errors = Vec::new();
+    while let Some(joined) = roles.join_next().await {
+        errors.extend(role_outcome(joined).err());
+    }
+    if tokio::time::timeout(grace, uploads.idle()).await.is_err() {
+        errors.push(RunError::DrainTimedOut { task: "uploads" });
+    }
+    errors
 }
 
 /// The name of a role task that stopped cleanly, or its error.
@@ -557,5 +565,56 @@ async fn within_grace(
     tokio::select! {
         result = work => result,
         () = deadline => Err(RunError::DrainTimedOut { task }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::task::JoinSet;
+
+    use crate::{
+        app::{RunError, stop_roles},
+        http::UploadTasks,
+    };
+
+    const GRACE: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn uploads_get_the_full_grace_after_roles_that_used_theirs() {
+        let uploads = UploadTasks::default();
+        let upload = uploads.start();
+        let mut roles = JoinSet::new();
+        roles.spawn(async {
+            tokio::time::sleep(GRACE - Duration::from_millis(20)).await;
+            ("worker", Ok(()))
+        });
+        let finishing = tokio::spawn(async move {
+            tokio::time::sleep(GRACE + GRACE / 2).await;
+            drop(upload);
+        });
+        let errors = stop_roles(&mut roles, &uploads, GRACE).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        finishing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uploads_still_running_after_the_grace_are_reported() {
+        let uploads = UploadTasks::default();
+        let _upload = uploads.start();
+        let mut roles = JoinSet::new();
+        roles.spawn(async { ("api", Err(RunError::DrainTimedOut { task: "api" })) });
+        let errors = stop_roles(&mut roles, &uploads, GRACE).await;
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [
+                    RunError::DrainTimedOut { task: "api" },
+                    RunError::DrainTimedOut { task: "uploads" }
+                ]
+            ),
+            "{errors:?}"
+        );
     }
 }

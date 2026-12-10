@@ -23,10 +23,6 @@ use futures::stream::{self, StreamExt as _};
 use llm_d_async_producer::producer::{Delivery, Producer, ProducerError};
 use tokio::sync::watch;
 
-/// Maximum concurrent network I/O operations for collector lease renewals,
-/// spill puts/deletes, and acknowledgements.
-const IO_CONCURRENCY: usize = 16;
-
 use crate::{
     batch::{StepError, chain},
     metrics::{Counter, Executions, TokenUsage},
@@ -151,6 +147,10 @@ impl ParsedMeta {
         }
     }
 }
+
+/// Most lease renewals, spill puts and deletes, and acknowledgements in
+/// flight at once.
+const IO_CONCURRENCY: usize = 16;
 
 /// Message of a line whose result did not parse.
 const UNPARSABLE_MESSAGE: &str = "the inference result could not be parsed";

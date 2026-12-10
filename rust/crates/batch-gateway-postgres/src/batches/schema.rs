@@ -124,17 +124,15 @@ pub(crate) const CLOCK: &str = "floor(extract(epoch FROM statement_timestamp()))
 /// any lifecycle timestamp the row already has, so concurrent transitions
 /// whose statements started in a different order than they took the row
 /// lock cannot record an inverted history.
-pub(crate) const fn stamp() -> &'static str {
-    "GREATEST(floor(extract(epoch FROM statement_timestamp()))::bigint, \
-     created_at, in_progress_at, finalizing_at, cancelling_at)"
+pub(crate) fn stamp() -> String {
+    format!("GREATEST({CLOCK}, created_at, in_progress_at, finalizing_at, cancelling_at)")
 }
 
 /// SQL predicate of a claimable batch: non-terminal, and unowned or with a
 /// lapsed lease. It matches the predicate and leading key of the claim
 /// index.
-pub(crate) const fn claimable_predicate() -> &'static str {
-    "status IN ('validating', 'in_progress', 'finalizing', 'cancelling') \
-     AND COALESCE(lease_expires_at, 0) < floor(extract(epoch FROM statement_timestamp()))::bigint"
+pub(crate) fn claimable_predicate() -> String {
+    format!("status IN ({ACTIVE_STATUSES}) AND COALESCE(lease_expires_at, 0) < {CLOCK}")
 }
 
 /// The claim statement: lease up to `$3` claimable batches, earliest
@@ -288,9 +286,9 @@ mod tests {
 
     use crate::{
         batches::schema::{
-            ACTIVE_STATUSES, DEFAULT_BATCHES_TABLE, TERMINAL_STATUSES, TRACE_CHECK_SUFFIX,
-            VERSION_SUFFIX, batches_table, legacy_version_table, table_ddl, takeover_upgrade,
-            trace_upgrade,
+            ACTIVE_STATUSES, CLOCK, DEFAULT_BATCHES_TABLE, OWNED_COLUMNS, TERMINAL_STATUSES,
+            TRACE_CHECK_SUFFIX, VERSION_SUFFIX, batches_table, legacy_version_table, table_ddl,
+            takeover_upgrade, trace_upgrade,
         },
         schema::POSTGRES_MAX_IDENTIFIER_LEN,
     };
@@ -371,5 +369,10 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn owned_columns_read_the_batch_clock() {
+        assert!(OWNED_COLUMNS.ends_with(&format!(", {CLOCK} AS clock")));
     }
 }

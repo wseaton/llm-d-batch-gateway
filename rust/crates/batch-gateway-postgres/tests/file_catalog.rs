@@ -1417,6 +1417,56 @@ async fn a_recently_used_dead_connection_fails_once_and_retried_operations_recov
 }
 
 #[tokio::test]
+async fn a_dead_connection_found_by_an_acquire_ping_marks_every_older_connection() {
+    let pg = Postgres::start().await;
+    let (db, c, info) = warm_pool(&pg).await;
+    let a = owner("t1", "alice");
+    pg.terminate_other_sessions().await;
+    tokio::time::sleep(PING_IDLE_AFTER + Duration::from_millis(100)).await;
+    assert_eq!(c.get_ready(&a, &fid(1)).await.unwrap().unwrap().info, info);
+    pg.terminate_other_sessions().await;
+    assert_eq!(c.get_ready(&a, &fid(1)).await.unwrap().unwrap().info, info);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(db.pool().acquire().await.unwrap());
+    }
+    for (n, connection) in held.iter_mut().enumerate() {
+        sqlx::query("SELECT 1")
+            .execute(&mut **connection)
+            .await
+            .unwrap_or_else(|error| panic!("connection {n} was handed out dead: {error}"));
+    }
+    drop(held);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_connection_held_across_a_loss_is_not_handed_out_dead() {
+    let pg = Postgres::start().await;
+    let (db, c, info) = warm_pool(&pg).await;
+    let a = owner("t1", "alice");
+    for round in 0..3 {
+        let mut held = db.pool().acquire().await.unwrap();
+        pg.terminate_other_sessions().await;
+        let error = c.claim_cleanup(LONG, 10).await.unwrap_err();
+        assert_eq!(failure(&error), BackendFailure::Retryable, "round {round}");
+        assert!(c.claim_cleanup(LONG, 10).await.unwrap().is_empty());
+        assert!(
+            sqlx::query("SELECT 1").execute(&mut *held).await.is_err(),
+            "round {round}: the held connection died with the others"
+        );
+        drop(held);
+        use_every_connection(&db).await;
+        assert_eq!(
+            c.get_ready(&a, &fid(1)).await.unwrap().unwrap().info,
+            info,
+            "round {round}"
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_non_retryable_error_is_a_backend_error() {
     let pg = Postgres::start().await;
     let c = pg.catalog(LIMIT).await;

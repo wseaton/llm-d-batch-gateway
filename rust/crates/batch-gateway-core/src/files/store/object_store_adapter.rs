@@ -177,7 +177,7 @@ pub(crate) struct ObjectStoreFileWriter {
 }
 
 impl ObjectStoreFileWriter {
-    /// Append `chunk` directly without trait-object boxing.
+    /// Append `chunk`.
     pub(crate) async fn write_chunk_inner(
         &mut self,
         mut chunk: Bytes,
@@ -203,7 +203,7 @@ impl ObjectStoreFileWriter {
         Ok(())
     }
 
-    /// Commit the staged object directly without trait-object boxing.
+    /// Commit the staged object.
     pub(crate) async fn finish_inner(mut self) -> Result<u64, FileStoreError> {
         if let Err(error) = self.writer.shutdown().await {
             clean_failed_commit(self.store.as_ref(), &self.location).await;
@@ -212,7 +212,7 @@ impl ObjectStoreFileWriter {
         Ok(self.written)
     }
 
-    /// Abort the staged object directly without trait-object boxing.
+    /// Abort the staged object.
     pub(crate) async fn abort_inner(mut self) -> Result<(), FileStoreError> {
         self.writer
             .abort()
@@ -237,7 +237,8 @@ impl FileStoreWriter for ObjectStoreFileWriter {
 }
 
 impl ObjectStoreFileStore {
-    /// Open a concrete [`ObjectStoreFileWriter`] without trait-object boxing.
+    /// Open an [`ObjectStoreFileWriter`] for `key` that accepts at most
+    /// `reserved_bytes`.
     pub(crate) fn begin_write_concrete(
         &self,
         key: &str,

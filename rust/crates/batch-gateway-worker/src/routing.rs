@@ -95,19 +95,6 @@ impl Router {
             headers.insert(OBJECTIVE_HEADER.to_owned(), objective.clone());
         }
     }
-
-    /// Gateway headers of a request on `route` for `tenant`, set over any
-    /// pass-through header of the same name.
-    #[cfg(test)]
-    pub(crate) fn apply_headers(
-        &self,
-        route: &Route,
-        tenant: &str,
-        headers: &mut BTreeMap<String, String>,
-    ) {
-        self.apply_route_header(route, headers);
-        self.apply_tenant_header(tenant, headers);
-    }
 }
 
 /// The error message of a line whose model has no route.
@@ -206,14 +193,16 @@ mod tests {
             (FAIRNESS_HEADER.to_owned(), "spoofed".to_owned()),
             ("authorization".to_owned(), "Bearer x".to_owned()),
         ]);
-        router.apply_headers(&target, "tenant-a", &mut headers);
+        router.apply_tenant_header("tenant-a", &mut headers);
+        router.apply_route_header(&target, &mut headers);
         assert_eq!(headers[OBJECTIVE_HEADER], "critical");
         assert_eq!(headers[FAIRNESS_HEADER], "tenant-a");
         assert_eq!(headers["authorization"], "Bearer x");
 
         let router = Router::new(&config, false);
         let mut headers = BTreeMap::new();
-        router.apply_headers(&target, "tenant-a", &mut headers);
+        router.apply_tenant_header("tenant-a", &mut headers);
+        router.apply_route_header(&target, &mut headers);
         assert_eq!(headers.len(), 1);
         assert!(!headers.contains_key(FAIRNESS_HEADER));
     }

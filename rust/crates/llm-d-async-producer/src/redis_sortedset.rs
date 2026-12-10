@@ -470,8 +470,8 @@ struct SubmitRoute<'a> {
     payload_keys: bool,
 }
 
-/// Keys and arguments of one run of the submit script, borrowing slices from
-/// the originating [`Request`] and route to avoid redundant copies.
+/// Keys and arguments of one run of the submit script, borrowed from its
+/// [`Request`] and route.
 #[derive(Debug, PartialEq, Eq)]
 struct SubmitPlan<'a> {
     seq_key: String,

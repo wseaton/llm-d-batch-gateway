@@ -116,9 +116,10 @@ impl PostgresSettings {
     /// pooled connection starts with the request-path lock and statement
     /// timeouts as session defaults; transactions set their own. A
     /// connection is pinged before use when it has been idle for
-    /// [`PING_IDLE_AFTER`] or since before a catalog last saw a connection
-    /// fail, so after a server restart one statement fails, retryably,
-    /// before every idle connection is checked.
+    /// [`PING_IDLE_AFTER`] or since before the pool last saw a connection
+    /// fail, in a statement or in such a ping, so after a server restart
+    /// one statement fails, retryably, before every idle connection is
+    /// checked.
     ///
     /// # Errors
     ///
@@ -142,11 +143,15 @@ impl PostgresSettings {
             .before_acquire({
                 let losses = Arc::clone(&losses);
                 move |connection, metadata| {
-                    let check = metadata.idle_for >= PING_IDLE_AFTER
-                        || losses.idle_since_last(metadata.idle_for);
+                    let check = (metadata.idle_for >= PING_IDLE_AFTER
+                        || losses.idle_since_last(metadata.idle_for))
+                    .then(|| Arc::clone(&losses));
                     Box::pin(async move {
-                        if check {
-                            connection.ping().await?;
+                        if let Some(losses) = check {
+                            connection
+                                .ping()
+                                .await
+                                .inspect_err(|_error| losses.record())?;
                         }
                         Ok(true)
                     })
@@ -170,7 +175,7 @@ impl PostgresSettings {
     }
 }
 
-/// Shared non-pool state of [`Database`], cloned via a single atomic refcount bump.
+/// Shared non-pool state of [`Database`].
 #[derive(Debug)]
 struct DatabaseShared {
     /// Scrubs the connection URL and password from messages.
@@ -379,20 +384,29 @@ pub enum PoolError {
     Connect(String),
 }
 
-/// Remove the `user:password@` credentials of a URL echoed in a message.
+/// Remove the `user:password@` credentials of every URL echoed in a
+/// message: everything between `://` and the last `@` before the next
+/// whitespace.
 #[must_use]
 pub(crate) fn scrub_userinfo(message: &str) -> String {
-    let Some((before, rest)) = message.split_once("://") else {
-        return message.to_owned();
-    };
-    let authority_end = rest
-        .find(['/', '?', '#', ' ', '\t', '\n'])
-        .unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at_checked(authority_end).unwrap_or((rest, ""));
-    match authority.rsplit_once('@') {
-        Some((_userinfo, host)) => format!("{before}://<redacted credentials>@{host}{tail}"),
-        None => message.to_owned(),
+    let mut scrubbed = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some((before, after)) = rest.split_once("://") {
+        scrubbed.push_str(before);
+        scrubbed.push_str("://");
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
+        let (url, tail) = after.split_at_checked(end).unwrap_or((after, ""));
+        match url.rsplit_once('@') {
+            Some((_userinfo, host)) => {
+                scrubbed.push_str("<redacted credentials>@");
+                scrubbed.push_str(host);
+            }
+            None => scrubbed.push_str(url),
+        }
+        rest = tail;
     }
+    scrubbed.push_str(rest);
+    scrubbed
 }
 
 #[cfg(test)]
@@ -423,6 +437,36 @@ mod tests {
             scrub_userinfo("error at postgres://u:p@ss@host.example.com/db"),
             "error at postgres://<redacted credentials>@host.example.com/db"
         );
+    }
+
+    #[test]
+    fn scrubbing_removes_userinfo_with_reserved_characters_in_the_password() {
+        for password in ["p@ss", "pa/ss", "pa?ss", "pa#ss", "a@b/c?d#e", "p:a:ss"] {
+            let message = format!("listen failed: postgres://app:{password}@db.internal:5432/x");
+            let scrubbed = scrub_userinfo(&message);
+            assert_eq!(
+                scrubbed, "listen failed: postgres://<redacted credentials>@db.internal:5432/x",
+                "{password}"
+            );
+        }
+        assert_eq!(
+            scrub_userinfo("a postgres://u:pa/ss@h/db b postgres://v:w@k c"),
+            "a postgres://<redacted credentials>@h/db b postgres://<redacted credentials>@k c"
+        );
+        assert_eq!(
+            scrub_userinfo("at postgres://u:p@h/db?application_name=a@b\tthen"),
+            "at postgres://<redacted credentials>@b\tthen"
+        );
+        for untouched in [
+            "postgres://db.internal:5432/x failed",
+            "postgres://h/db?sslmode=disable#frag",
+            "see https://example.com/a?b=c and mail ops@example.com",
+            "no url at all",
+            "",
+            "trailing ://",
+        ] {
+            assert_eq!(scrub_userinfo(untouched), untouched);
+        }
     }
 
     #[test]

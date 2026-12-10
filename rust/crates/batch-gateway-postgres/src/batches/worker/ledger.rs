@@ -627,6 +627,23 @@ pub(crate) async fn locate(
     Ok(found)
 }
 
+/// The statement that grows the counters of the open batches among `$1`,
+/// by `$2` completed and `$3` failed lines, after locking their rows in
+/// `id` order.
+fn bump_many_sql(batches: &str) -> String {
+    format!(
+        "WITH open AS MATERIALIZED ( \
+           SELECT id FROM {batches} \
+           WHERE id = ANY($1::text[]) AND status IN ({OPEN_STATUSES}) \
+           ORDER BY id FOR UPDATE) \
+         UPDATE {batches} b SET completed_requests = b.completed_requests + d.completed, \
+                                failed_requests = b.failed_requests + d.failed \
+         FROM unnest($1::text[], $2::bigint[], $3::bigint[]) AS d(id, completed, failed) \
+         JOIN open ON open.id = d.id \
+         WHERE b.id = d.id"
+    )
+}
+
 /// Grow counters for one or more batches in a single statement.
 async fn bump_many(
     c: &PostgresWorkerCatalog,
@@ -644,25 +661,18 @@ async fn bump_many(
         completed.push(to_i64(ok, "completed")?);
         failed.push(to_i64(err, "failed")?);
     }
-    sqlx::query(AssertSqlSafe(format!(
-        "UPDATE {} b SET completed_requests = b.completed_requests + d.completed, \
-                         failed_requests = b.failed_requests + d.failed \
-         FROM unnest($1::text[], $2::bigint[], $3::bigint[]) \
-              AS d(id, completed, failed) \
-         WHERE b.id = d.id AND b.status IN ({OPEN_STATUSES})",
-        c.batches
-    )))
-    .bind(ids)
-    .bind(completed)
-    .bind(failed)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| c.backend_error(&e))?;
+    sqlx::query(AssertSqlSafe(bump_many_sql(c.batches.as_str())))
+        .bind(ids)
+        .bind(completed)
+        .bind(failed)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| c.backend_error(&e))?;
     Ok(())
 }
 
-/// Column arrays of the lines a checkpoint finishes, borrowing payload bytes
-/// and text directly from the input [`LineResult`] slice.
+/// Column arrays of the lines a checkpoint finishes, borrowed from their
+/// [`LineResult`]s.
 struct Finishes<'a> {
     /// Batch of each line.
     batch_id: Vec<String>,
