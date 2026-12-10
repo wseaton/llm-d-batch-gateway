@@ -437,6 +437,38 @@ async fn an_extra_unique_index_is_rejected() {
 }
 
 #[tokio::test]
+async fn the_binding_and_usage_tables_are_both_checked() {
+    let pg = Postgres::start().await;
+    let files = table(&pg, "files_derived");
+    init(&pg.pool, &files).await.unwrap();
+    let (binding, usage) = (store_binding_table(&files), usage_table(&files));
+    exec(
+        &pg.pool,
+        &format!(
+            "CREATE UNIQUE INDEX {binding}_uq ON {binding} (store_id); \
+             ALTER TABLE {usage} ADD PRIMARY KEY (tenant_id)"
+        ),
+    )
+    .await;
+    let error = schema_error(init(&pg.pool, &files).await);
+    let SchemaError::Incompatible(message) = &error else {
+        panic!("expected Incompatible, got {error:?}");
+    };
+    assert!(
+        message.contains(&format!(
+            "table '{binding}' has unexpected unique index '{binding}_uq' on (store_id)"
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "table '{usage}' has primary key (tenant_id), expected ()"
+        )),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_validation_leaves_no_version_stamp() {
     let pg = Postgres::start().await;
     let files = table(&pg, "files_rollback");

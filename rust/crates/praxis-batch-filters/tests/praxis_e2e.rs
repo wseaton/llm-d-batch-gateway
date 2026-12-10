@@ -566,7 +566,13 @@ async fn files_and_batches_are_served_inside_praxis() {
         let (status, headers, body) = json_of(request.send().await.unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
         assert_eq!(
-            body["error"]["message"], "Missing or mismatched proxy token",
+            body["error"],
+            json!({
+                "message": "Missing or mismatched proxy token",
+                "type": "authentication_error",
+                "param": null,
+                "code": null,
+            }),
             "{token:?}"
         );
         assert_eq!(headers["x-content-type-options"], "nosniff");

@@ -18,6 +18,8 @@ use utoipa::{
 pub enum ErrorType {
     /// The request was rejected because of its content or target.
     InvalidRequestError,
+    /// The request did not carry the credentials the gateway requires.
+    AuthenticationError,
     /// The server failed to handle a valid request.
     ServerError,
 }
@@ -140,6 +142,14 @@ mod tests {
         assert_eq!(server["error"]["type"], "server_error");
         assert_eq!(server["error"]["code"], "internal");
         assert!(server["error"]["param"].is_null());
+        let authentication = serde_json::to_value(ErrorResponse::new(
+            "denied",
+            ErrorType::AuthenticationError,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(authentication["error"]["type"], "authentication_error");
     }
 
     #[test]

@@ -128,7 +128,7 @@ async fn routing_and_owner_errors_are_openai_envelopes() {
         assert_error(
             response,
             401,
-            "invalid_request_error",
+            "authentication_error",
             "Missing or mismatched proxy token",
             None,
         )

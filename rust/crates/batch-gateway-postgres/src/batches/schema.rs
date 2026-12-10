@@ -23,7 +23,7 @@ use sqlx::PgPool;
 
 use crate::schema::{
     ExpectedTable, SchemaError, TableName, begin_initialization, run_ddl, stamp_schema_version,
-    stored_schema_version, validate_table,
+    stored_schema_version, validate_tables,
 };
 
 /// Default name of the batches table.
@@ -319,7 +319,7 @@ pub async fn initialize_batches_schema(
 ) -> Result<(), SchemaError> {
     let mut tx = begin_initialization(pool).await?;
     run_ddl(&mut tx, &[table_ddl(batches)]).await?;
-    validate_table(&mut tx, batches.as_str(), BATCHES_TABLE).await?;
+    validate_tables(&mut tx, &[(batches.as_str(), BATCHES_TABLE)]).await?;
     run_ddl(&mut tx, &dependent_ddl(batches)).await?;
     let versions = version_table(batches);
     match stored_schema_version(&mut tx, &versions).await? {
@@ -342,8 +342,14 @@ pub async fn initialize_batches_schema(
             });
         }
     }
-    validate_table(&mut tx, batches.as_str(), TRACE_COLUMNS).await?;
-    validate_table(&mut tx, batches.as_str(), TAKEOVER_COLUMNS).await?;
+    validate_tables(
+        &mut tx,
+        &[
+            (batches.as_str(), TRACE_COLUMNS),
+            (batches.as_str(), TAKEOVER_COLUMNS),
+        ],
+    )
+    .await?;
     tx.commit().await.map_err(SchemaError::Database)
 }
 

@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::{
     api::response::invalid_request,
-    error::HttpError,
+    error::{ErrorResponse, ErrorType, HttpError},
     owner::{OwnerComponent, StateOwner, StateOwnerError, validate_component},
 };
 
@@ -212,7 +212,7 @@ impl Tenancy {
         if let Some(token) = &self.proxy_token
             && !token.accepts(headers)
         {
-            return Err(unauthorized("Missing or mismatched proxy token".to_owned()));
+            return Err(proxy_token_rejected());
         }
         let Some(value) = last_value(headers, &self.header) else {
             return self
@@ -247,9 +247,22 @@ fn owner_for(tenant: &str) -> Result<StateOwner, StateOwnerError> {
     StateOwner::from_trusted_parts(tenant, TRUSTED_HEADER_ISSUER, tenant)
 }
 
-/// A 401 envelope.
+/// A 401 envelope for a missing or invalid tenant.
 fn unauthorized(message: String) -> HttpError {
     invalid_request(401, message, None)
+}
+
+/// The 401 envelope for a missing or wrong proxy token.
+fn proxy_token_rejected() -> HttpError {
+    HttpError {
+        status: 401,
+        body: ErrorResponse::new(
+            "Missing or mismatched proxy token",
+            ErrorType::AuthenticationError,
+            None,
+            None,
+        ),
+    }
 }
 
 /// Whether `name` is a non-empty RFC 9110 token.
@@ -442,6 +455,13 @@ mod tests {
                 error.body.error.message, "Missing or mismatched proxy token",
                 "{headers:?}"
             );
+            assert_eq!(
+                error.body.error.error_type,
+                ErrorType::AuthenticationError,
+                "{headers:?}"
+            );
+            assert!(error.body.error.code.is_none(), "{headers:?}");
+            assert!(error.body.error.param.is_none(), "{headers:?}");
         }
         assert_eq!(
             tenancy

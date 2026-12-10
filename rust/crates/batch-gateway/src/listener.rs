@@ -218,7 +218,7 @@ impl Listener {
             let (stream, peer) = tokio::select! {
                 biased;
                 () = shutdown.signalled() => break,
-                accepted = socket.accept() => match accepted {
+                accepted = accept(name, &socket) => match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
                         accept_failed(name, &error).await;
@@ -326,6 +326,19 @@ async fn detect(stream: &TcpStream) -> std::io::Result<HttpVersion> {
     }
 }
 
+/// Accept a connection with Nagle's algorithm turned off (`TCP_NODELAY`). A
+/// socket that refuses the option is still served.
+async fn accept(
+    name: &'static str,
+    socket: &TcpListener,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = socket.accept().await?;
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(listener = name, peer = %peer, error = %error, "set TCP_NODELAY failed");
+    }
+    Ok((stream, peer))
+}
+
 /// Log an accept error; pause unless it concerns only the one connection.
 async fn accept_failed(name: &'static str, error: &std::io::Error) {
     if matches!(
@@ -424,4 +437,22 @@ async fn handshake(stream: TcpStream, tls: &Tls) -> Result<SslStream<TcpStream>,
         .map_err(|_elapsed| HandshakeError::TimedOut)?
         .map_err(HandshakeError::Failed)?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use crate::listener::accept;
+
+    #[tokio::test]
+    async fn accepted_connections_have_nagle_turned_off() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let client = TcpStream::connect(address).await.unwrap();
+        let (stream, peer) = accept("test", &socket).await.unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert!(stream.nodelay().unwrap());
+        assert!(!client.nodelay().unwrap());
+    }
 }

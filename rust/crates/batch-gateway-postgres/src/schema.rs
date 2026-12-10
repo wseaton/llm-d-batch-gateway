@@ -5,9 +5,9 @@
 //! initialization lock, idempotent DDL, table contract checks and the schema
 //! version stamp.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Row as _, Transaction};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Row as _, Transaction, types::Json};
 
 /// Postgres truncates identifiers longer than this many bytes.
 pub const POSTGRES_MAX_IDENTIFIER_LEN: usize = 63;
@@ -135,27 +135,23 @@ pub(crate) struct ExpectedTable {
     pub(crate) unique_indexes: &'static [&'static [&'static str]],
 }
 
-/// Open the initialization transaction, check the server version and take
-/// the schema lock, so that concurrent processes initialize one at a time.
+/// Open the initialization transaction, take the schema lock, so that
+/// concurrent processes initialize one at a time, and check the server
+/// version.
 pub(crate) async fn begin_initialization(
     pool: &PgPool,
 ) -> Result<Transaction<'_, Postgres>, SchemaError> {
     let mut tx = pool.begin().await.map_err(SchemaError::Database)?;
-    let version_num: String = sqlx::query_scalar("SHOW server_version_num")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(SchemaError::Database)?;
-    check_server_version(&version_num)?;
-    sqlx::query("SET LOCAL lock_timeout = '30s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(SchemaError::Database)?;
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('batch-gateway-schema-init'), hashtext(current_schema()))",
+    let row = sqlx::raw_sql(
+        "SET LOCAL lock_timeout = '30s'; \
+         SELECT current_setting('server_version_num') FROM pg_advisory_xact_lock(\
+         hashtext('batch-gateway-schema-init'), hashtext(current_schema()))",
     )
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(SchemaError::Database)?;
+    let version_num: String = row.try_get(0).map_err(SchemaError::Database)?;
+    check_server_version(&version_num)?;
     Ok(tx)
 }
 
@@ -171,71 +167,73 @@ fn check_server_version(version_num: &str) -> Result<(), SchemaError> {
     Ok(())
 }
 
-/// Run DDL statements in order.
+/// Run DDL statements in order, in one round trip.
 pub(crate) async fn run_ddl(
     connection: &mut PgConnection,
     ddl: &[String],
 ) -> Result<(), SchemaError> {
-    for statement in ddl {
-        sqlx::query(AssertSqlSafe(statement.as_str()))
-            .execute(&mut *connection)
-            .await
-            .map_err(SchemaError::Database)?;
-    }
+    sqlx::raw_sql(AssertSqlSafe(ddl.join(";\n")))
+        .execute(&mut *connection)
+        .await
+        .map_err(SchemaError::Database)?;
     Ok(())
 }
 
-/// Compare an existing table against its contract.
-pub(crate) async fn validate_table(
+/// One row per table named in `$1`, in order: its columns, its ordered
+/// primary key columns, and its other unique indexes as an object from index
+/// name to columns.
+const TABLE_SHAPES: &str = "\
+SELECT \
+  ARRAY(SELECT c.column_name::text FROM information_schema.columns c \
+        WHERE c.table_schema = current_schema() AND c.table_name = r.name) AS columns, \
+  ARRAY(SELECT a.attname::text FROM pg_index i \
+        JOIN pg_class t ON t.oid = i.indrelid \
+        JOIN pg_namespace n ON n.oid = t.relnamespace \
+        CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
+        WHERE i.indisprimary AND k.ord <= i.indnkeyatts \
+          AND t.relname = r.name AND n.nspname = current_schema() \
+        ORDER BY k.ord) AS primary_key, \
+  (SELECT COALESCE(jsonb_object_agg(u.index_name, u.columns), '{}') FROM ( \
+     SELECT ix.relname::text AS index_name, array_agg(a.attname::text ORDER BY k.ord) AS columns \
+     FROM pg_index i \
+     JOIN pg_class t ON t.oid = i.indrelid \
+     JOIN pg_class ix ON ix.oid = i.indexrelid \
+     JOIN pg_namespace n ON n.oid = t.relnamespace \
+     JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true \
+     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
+     WHERE i.indisunique AND NOT i.indisprimary \
+       AND t.relname = r.name AND n.nspname = current_schema() \
+     GROUP BY ix.relname) u) AS unique_indexes \
+FROM unnest($1::name[]) WITH ORDINALITY AS r(name, ord) ORDER BY r.ord";
+
+/// Compare existing tables against their contracts in one query.
+pub(crate) async fn validate_tables(
     connection: &mut PgConnection,
-    table: &str,
-    expected: ExpectedTable,
+    tables: &[(&str, ExpectedTable)],
 ) -> Result<(), SchemaError> {
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name::text FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = $1",
-    )
-    .bind(table)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(SchemaError::Database)?;
-    let primary_key: Vec<String> = sqlx::query_scalar(
-        "SELECT a.attname::text FROM pg_index i \
-         JOIN pg_class t ON t.oid = i.indrelid \
-         JOIN pg_namespace n ON n.oid = t.relnamespace \
-         CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
-         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
-         WHERE i.indisprimary AND k.ord <= i.indnkeyatts \
-           AND t.relname = $1 AND n.nspname = current_schema() \
-         ORDER BY k.ord",
-    )
-    .bind(table)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(SchemaError::Database)?;
-    let unique_rows = sqlx::query(
-        "SELECT ix.relname::text AS index_name, array_agg(a.attname::text ORDER BY k.ord) AS columns \
-         FROM pg_index i \
-         JOIN pg_class t ON t.oid = i.indrelid \
-         JOIN pg_class ix ON ix.oid = i.indexrelid \
-         JOIN pg_namespace n ON n.oid = t.relnamespace \
-         JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true \
-         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum \
-         WHERE i.indisunique AND NOT i.indisprimary \
-           AND t.relname = $1 AND n.nspname = current_schema() \
-         GROUP BY ix.relname ORDER BY ix.relname",
-    )
-    .bind(table)
-    .fetch_all(&mut *connection)
-    .await
-    .map_err(SchemaError::Database)?;
-    let mut unique_indexes = Vec::with_capacity(unique_rows.len());
-    for row in &unique_rows {
-        let name: String = row.try_get("index_name").map_err(SchemaError::Database)?;
+    let names: Vec<&str> = tables.iter().map(|(table, _expected)| *table).collect();
+    let rows = sqlx::query(TABLE_SHAPES)
+        .bind(&names)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(SchemaError::Database)?;
+    let mut errors = Vec::new();
+    for ((table, expected), row) in tables.iter().zip(&rows) {
         let columns: Vec<String> = row.try_get("columns").map_err(SchemaError::Database)?;
-        unique_indexes.push((name, columns));
+        let primary_key: Vec<String> = row.try_get("primary_key").map_err(SchemaError::Database)?;
+        let Json(unique_indexes): Json<BTreeMap<String, Vec<String>>> = row
+            .try_get("unique_indexes")
+            .map_err(SchemaError::Database)?;
+        let unique_indexes: Vec<(String, Vec<String>)> = unique_indexes.into_iter().collect();
+        errors.extend(table_deviations(
+            table,
+            *expected,
+            &columns,
+            &primary_key,
+            &unique_indexes,
+        ));
     }
-    let errors = table_deviations(table, expected, &columns, &primary_key, &unique_indexes);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -297,11 +295,14 @@ pub(crate) async fn stored_schema_version(
     connection: &mut PgConnection,
     version_table: &str,
 ) -> Result<Option<i64>, SchemaError> {
-    sqlx::query_scalar(AssertSqlSafe(format!(
+    sqlx::raw_sql(AssertSqlSafe(format!(
         "SELECT version FROM {version_table}"
     )))
     .fetch_optional(&mut *connection)
     .await
+    .map_err(SchemaError::Database)?
+    .map(|row| row.try_get(0))
+    .transpose()
     .map_err(SchemaError::Database)
 }
 

@@ -14,7 +14,7 @@ use sqlx::PgPool;
 
 use crate::schema::{
     ExpectedTable, SchemaError, TableName, begin_initialization, run_ddl, stamp_schema_version,
-    stored_schema_version, validate_table,
+    stored_schema_version, validate_tables,
 };
 
 /// Current worker schema version. Bump it when the DDL changes.
@@ -253,8 +253,14 @@ pub async fn initialize_worker_schema(
     let mut tx = begin_initialization(pool).await?;
     run_ddl(&mut tx, &table_ddl(batches)).await?;
     let ledger = ledger_table(batches);
-    validate_table(&mut tx, &ledger, LEDGER_TABLE).await?;
-    validate_table(&mut tx, &attempts_table(batches), ATTEMPTS_TABLE).await?;
+    validate_tables(
+        &mut tx,
+        &[
+            (&ledger, LEDGER_TABLE),
+            (&attempts_table(batches), ATTEMPTS_TABLE),
+        ],
+    )
+    .await?;
     run_ddl(&mut tx, &dependent_ddl(batches)).await?;
     let versions = worker_version_table(batches);
     match stored_schema_version(&mut tx, &versions).await? {
@@ -271,7 +277,7 @@ pub async fn initialize_worker_schema(
             });
         }
     }
-    validate_table(&mut tx, &ledger, DISPATCH_COLUMNS).await?;
+    validate_tables(&mut tx, &[(&ledger, DISPATCH_COLUMNS)]).await?;
     run_ddl(&mut tx, &[order_index_ddl(batches)]).await?;
     tx.commit().await.map_err(SchemaError::Database)
 }

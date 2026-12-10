@@ -10,7 +10,7 @@ use sqlx::PgPool;
 
 use crate::schema::{
     ExpectedTable, SchemaError, TableName, begin_initialization, run_ddl, stamp_schema_version,
-    stored_schema_version, validate_table,
+    stored_schema_version, validate_tables,
 };
 
 /// Default name of the files table.
@@ -240,11 +240,17 @@ pub async fn initialize_files_schema(
 ) -> Result<(), FilesSchemaError> {
     let mut tx = begin_initialization(pool).await?;
     run_ddl(&mut tx, &[table_ddl(files)]).await?;
-    validate_table(&mut tx, files.as_str(), FILES_TABLE).await?;
+    validate_tables(&mut tx, &[(files.as_str(), FILES_TABLE)]).await?;
     run_ddl(&mut tx, &dependent_ddl(files)).await?;
     let binding = store_binding_table(files);
-    validate_table(&mut tx, &binding, STORE_BINDING_TABLE).await?;
-    validate_table(&mut tx, &usage_table(files), USAGE_TABLE).await?;
+    validate_tables(
+        &mut tx,
+        &[
+            (&binding, STORE_BINDING_TABLE),
+            (&usage_table(files), USAGE_TABLE),
+        ],
+    )
+    .await?;
     let versions = version_table(files);
     match stored_schema_version(&mut tx, &versions).await? {
         None => stamp_schema_version(&mut tx, &versions, FILES_SCHEMA_VERSION).await?,
