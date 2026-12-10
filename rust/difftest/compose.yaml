@@ -180,6 +180,19 @@ services:
       go-apiserver:
         condition: service_started
 
+  rust-migrate:
+    profiles: [rust]
+    image: localhost/batch-gateway-difftest-rust:latest
+    pull_policy: never
+    command: ["--config", "/etc/batch-gateway/config.yaml", "migrate"]
+    environment:
+      RUST_LOG: info
+    volumes:
+      - ./config/${DIFFTEST_RUST_CONFIG:-rust-gateway.yaml}:/etc/batch-gateway/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   rust-gateway:
     profiles: [rust]
     image: localhost/batch-gateway-difftest-rust:latest
@@ -202,6 +215,8 @@ services:
       redis:
         condition: service_healthy
       s3-init:
+        condition: service_completed_successfully
+      rust-migrate:
         condition: service_completed_successfully
 
   vector:

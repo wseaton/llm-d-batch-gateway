@@ -371,6 +371,7 @@ dependencies = [
  "batch-gateway-core",
  "bytes",
  "futures",
+ "openssl",
  "serde",
  "serde_json",
  "sqlx",

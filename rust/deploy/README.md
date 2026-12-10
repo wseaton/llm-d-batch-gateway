@@ -34,9 +34,22 @@ chart mounts the key and sets `VARIABLE_FILE`):
 | `BATCH_GATEWAY_WORKER_SQL_URL` | `worker.transport.url` | `transport.kind: sql` |
 
 `devSecrets` and `sealing.devKeys` create them from values, for development only. Probes:
-`/health` (liveness, startup) and `/ready` (Postgres and schema) on the observability port,
-over HTTPS when `config.observability.tls` is set, which also serves `/metrics`
+`/health` (liveness, startup) and `/ready` (Postgres and schema version) on the observability
+port, over HTTPS when `config.observability.tls` is set, which also serves `/metrics`
 (`serviceMonitor.enabled: true`).
+
+## Schema migrations
+
+Every Deployment runs `batch-gateway migrate` as an initContainer named `migrate`, with the
+same config, secret files and extra env, so its pods start only against a current schema;
+concurrent runs apply each migration once. The serving containers run no DDL. Set
+`migrations.postgresUrl.secretName` (and `key`) to a Secret holding the URL of a role with DDL
+grants: the initContainer reads it as `BATCH_GATEWAY_POSTGRES_URL` instead, and the serving
+containers can use a role limited to `SELECT, INSERT, UPDATE, DELETE`. `migrations.resources`
+sizes the initContainer. With `migrations.enabled: false`, run `batch-gateway migrate` before
+each upgrade yourself; pods refuse to start until it has run. The chart uses no Helm hooks.
+Grants, rolling upgrades and adoption of earlier schemas:
+[operations.md](../docs/operations.md#schema-migrations).
 
 ## Proxy token
 
@@ -157,9 +170,16 @@ just e2e-deploy coreweave wseaton-batch-rs redis "$IMG"                  # (M) b
 Deploying either variant removes the other's pieces; `e2e-teardown` removes both. `e2e-test`
 with `--variant gateway` first checks that vLLM has no Service and the pool fails closed, then
 port-forwards Jaeger, the endpoint picker metrics, the gateway and llm-d-async metrics on the
-four ports after `--local-port`, and runs the gateway scenarios before the base ones. The
-report records each scenario's measurements (queue peaks, waits, latencies, span counts) and
-the tolerance of every timing-dependent check. `e2e-test`
+four ports after `--local-port`, and runs the gateway scenarios before the base ones;
+`--scenario NAME` (repeatable) runs only those. Every local port must be free: `e2e-test`
+refuses one that already answers. fairness, priority, ttl-retry and ttl-expire size their
+batches from the pool's throughput, which the test measures once per line length (64 and 128
+tokens) with 64 concurrent interactive requests on the idle pool, so they need no retuning for
+faster or slower hardware. fairness also keeps its two batches within llm-d-async's
+`--concurrency` (`--async-concurrency`, default 256 as in the manifests), so every line waits in
+the endpoint picker where fairness applies. The report records each scenario's measurements (throughput, batch
+sizes, queue peaks, waits, latencies, span counts) and the tolerance of every timing-dependent
+check. `e2e-test`
 writes `target/e2e/report.json` (per scenario: wall time, request counts, HTTP status and error
 code counts, token totals). Against any gateway URL:
 

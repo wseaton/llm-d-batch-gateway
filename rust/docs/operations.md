@@ -108,11 +108,13 @@ as it does. Uploads are bounded by `files.upload_timeout`, other requests by
 
 The observability listener serves `GET /health` (liveness), `GET /ready` and `GET /metrics`. The
 API listener also answers `GET /health`. `/ready` returns 200 when Postgres answers within
-`observability.readiness_timeout` and every schema the process uses has its version row; it
-does not check Redis, the llm-d-async schema or the object store.
+`observability.readiness_timeout` and the schema is at a migration this binary serves (one
+query, see [Schema migrations](#schema-migrations)); it does not check Redis, the llm-d-async
+schema or the object store.
 
-Startup connects to Postgres, opens the byte store and applies the schema; a worker also opens
-its transport. Any failure exits the process, so it restarts until its dependencies are up.
+Startup connects to Postgres, checks the schema version, and opens the byte store; a worker also
+opens its transport. It runs no DDL. Any failure exits the process, so it restarts until its
+dependencies are up and the schema is migrated.
 
 On SIGTERM or SIGINT:
 
@@ -188,8 +190,14 @@ ignoring the parent). How the context travels is in
 - Per hop, to see the whole trace: llm-d-async needs `OTEL_EXPORTER_OTLP_ENDPOINT` (without it,
   it neither exports nor extracts, and forwards our header unchanged); the endpoint picker needs
   `--tracing=true` (chart `router.tracing.enabled`); vLLM needs `--otlp-traces-endpoint` and
-  records one `llm_request` span per request. Working settings:
-  [`deploy/e2e`](../deploy/e2e) (gateway variant).
+  records one `llm_request` span per request (the stock `vllm/vllm-openai:v0.31.0` image has the
+  OpenTelemetry packages). Working settings: [`deploy/e2e`](../deploy/e2e) (gateway variant).
+- Spans per line, as the gateway e2e records them in Jaeger: `dispatch` (worker), then
+  llm-d-async `process-request` and its `http-request`, then the endpoint picker's `request`
+  (children `request_orchestration`, `tokenize`, `run_scheduler_profile`, `filter_endpoints`,
+  `scoring`, `scorer.<plugin>`, `pick_endpoints`), with vLLM's `llm_request` a child of `request`.
+  An Istio gateway without a mesh tracing provider passes `traceparent` through unchanged and
+  adds no span.
 - Batches created before the upgrade to batches schema 2 have no stored context; their worker
   spans start new traces.
 
@@ -210,7 +218,12 @@ What the endpoint picker needs for batch traffic:
   flows in arrival order and lets one tenant's large batch hold everyone else back.
 - llm-d-async `--concurrency` well above the pool's dispatch capacity. llm-d-async drains its
   queue earliest deadline first, so tenants interleave only among requests waiting in the
-  endpoint picker at the same time.
+  endpoint picker at the same time. The endpoint picker's queue holds at most `--concurrency`
+  minus the running requests (248 in the e2e: 256 less 8 slots); the rest wait in llm-d-async,
+  where a later batch of another tenant waits behind them regardless of fairness. In the e2e,
+  with a 32-line batch sent behind a large one under round-robin, the share of the large batch
+  served after the small one fell from 0.79 (224 lines, all in the endpoint picker) to 0.67
+  (315 lines).
 - InferencePool `failureMode: FailClose` if fairness must hold: under `FailOpen` an unreachable
   endpoint picker lets requests through unqueued.
 
@@ -221,9 +234,16 @@ What shedding looks like: a request rejected for capacity or a per-flow limit ge
 request's deadline, which is the batch's `expires_at`, so shedding delays lines rather than
 failing them. A line still refused when the batch expires ends in the error or output file with
 `batch_expired` or the last 429 or 503 response. Watch
-`llm_d_epp_flow_control_requests_total{outcome=~"Rejected.*|Evicted.*"}`, the queue size and
-wait per `fairness_id`, and llm-d-async's retry counters; a steady rejection rate means every
-retry costs an llm-d-async round trip and an admission. The worker does not send
+`llm_d_epp_flow_control_requests_total{outcome=~"Rejected.*|Evicted.*"}` (outcomes seen in the
+e2e: `Dispatched`, `EvictedTTL` for a queue TTL, `EvictedContextCancelled` for a caller that
+closed the request while it was queued), `llm_d_epp_flow_control_queue_size` and
+`llm_d_epp_flow_control_request_queue_duration_seconds` per `fairness_id` and `priority`,
+`llm_d_epp_flow_control_pool_saturation`, and llm-d-async's
+`llm_d_async_async_request_retries_total` and `llm_d_async_async_shedded_requests_total`; a
+steady rejection rate means every retry costs an llm-d-async round trip and an admission. With
+the tenant as fairness ID, `fairness_id` takes one label value per tenant up to the endpoint
+picker's label cap; `llm_d_epp_fairness_id_overflow_total` counts requests folded into the
+overflow value past it. The worker does not send
 `x-llm-d-slo-ttft-ms` ([known-gaps.md](known-gaps.md)).
 
 ## Garbage collection
@@ -274,7 +294,7 @@ Transport requirements:
 
 ## Postgres
 
-- Version 13 or newer; older servers are refused at schema initialization.
+- Version 13 or newer; `batch-gateway migrate` refuses older servers.
 - Connections per process: `postgres.max_connections` (default 10), one pool shared by every
   role in the process. A worker on the `sql` transport adds one pool per distinct request queue
   in `worker.routing`, each up to `worker.transport.max_connections` (default 8). A worker
@@ -288,7 +308,7 @@ Transport requirements:
   transactions). A connection pooler in transaction mode must not sit
   between the worker and Postgres, since `LISTEN` needs a session.
 - Timeouts are set per transaction: API statements run with `statement_timeout` 30 s and
-  `lock_timeout` 1 s, worker statements with 60 s and 5 s, schema initialization with a 30 s
+  `lock_timeout` 1 s, worker statements with 60 s and 5 s, transactional migrations with a 30 s
   lock timeout. Retryable failures (serialization, lock timeouts, cancelled statements,
   failover) get up to three attempts on the API path; the worker retries with backoff
   within `step_retry_budget_ms`.
@@ -336,29 +356,132 @@ FROM batch_gateway_files GROUP BY tenant_id HAVING sum(bytes) <> 0` in one trans
   aborts incomplete multipart uploads; a crash mid-write leaves parts behind.
 - Client timeouts and retries are under `store.s3.client` and `store.gcs.client`.
 
-## Upgrades and schema versions
+## Schema migrations
 
-Each table group carries a version: files 2, batches 3, worker tables 2. Startup creates
-missing tables and indexes (`CREATE ... IF NOT EXISTS`), checks every existing table against
-its expected columns and keys, and stamps the version on first use. Files version 1 (no usage
-ledger) is upgraded at startup in the same transaction: the ledger is created and filled with
-each tenant's `sum(bytes)`, then the version is set to 2. Stop every process of the older
-release before the first process of the new one starts; one still running after the upgrade
-changes rows without the ledger (see [Storage quota ledger](#storage-quota-ledger)). Batches
-version 1 is upgraded the same way: the nullable `traceparent` and `tracestate` columns and
-their check are added, existing rows keep no trace context, and the version is set to 2. A
-process of the older release that is already running keeps working against the upgraded table
-(the batches it creates carry no trace context) but cannot start again. Batches version 1 or 2
-gets the `takeovers` column (0 for existing rows) and moves to 3. Worker tables version 1 gets
-the ledger's `prefix_hash`, `line_offset` and `line_length` columns and the dispatch order index,
-and moves to 2; lines ingested before the upgrade keep no prompt hash and are read from the
-input file itself, so a batch in flight across the upgrade finishes in ordinal order. A worker
-of the older release still running after the upgrade keeps working, but its claims count no
-takeovers and the lines it ingests carry no prompt hash; it cannot start again. Any other
-stored version different from the one the binary writes stops startup with `schema version
-mismatch`; an existing table missing a column or key stops it with a table contract error.
-Concurrent starts serialize on a schema lock, so the upgrade runs once and rolling restarts
-within one version are safe.
+`batch-gateway migrate` applies the numbered migrations of the `files.table` and
+`batches.table` pair, checks every table against its contract (columns, primary keys, unique
+indexes), and exits. It reads only `postgres` and the two table names from the configuration.
+Serving processes (every role and the praxis filters) never run DDL.
+
+```sh
+batch-gateway --config config.yaml migrate            # apply pending migrations
+batch-gateway --config config.yaml migrate --dry-run  # print what would be applied
+batch-gateway --config config.yaml migrate --status   # applied and pending migrations
+batch-gateway --config config.yaml migrate --verify   # history and table contracts, no changes
+```
+
+Exit codes: 0 when the schema is current (after applying, for `migrate`), 1 on an error, 2 on a
+usage error, 3 when `--dry-run`, `--status` or `--verify` find migrations pending. Reports go to
+standard output, logs to standard error.
+
+The chart runs `migrate` as an initContainer of every Deployment (`migrations.enabled`, default
+`true`; see [deploy/README.md](../deploy/README.md)). Concurrent runs are safe: a run polls
+`pg_try_advisory_lock(hashtext('batch-gateway-migrate'), hashtext(current_schema()))` every
+250 ms, so each migration is applied once, and a waiting run holds no snapshot that a
+concurrent index build would wait for. Transactional migrations run with `lock_timeout` 30 s.
+
+| Number | Name | Kind | Applied as | What |
+| --- | --- | --- | --- | --- |
+| 0001 | `baseline` | breaking | one transaction | every table and index but the dispatch order index |
+| 0002 | `ledger_dispatch_order_index` | compatible | autocommit | `CREATE INDEX CONCURRENTLY <batches.table>_req_ord_idx` |
+
+### History
+
+`batch_gateway_migrations`, in the current schema, holds one row per applied migration of each
+pair: `files_table`, `batches_table`, `number`, `name`, `checksum` (SHA-256 of the rendered
+statements), `min_compatible`, `adopted_from` and `applied_at`. `migrate` refuses to run, and
+changes nothing, when an applied migration's name or checksum differs from the binary's (an
+edited migration), when the history skips a number, when the database has a migration that is
+breaking for this binary, and when tables of the pair exist without a history and match no
+earlier build (below). A files or batches table belongs to one pair: using it with a different
+partner table is refused the same way.
+
+### Version check and rolling upgrades
+
+A binary supports migrations up to its latest, K. The database is at D, the highest applied
+migration, whose row records `min_compatible`, M: the number of the latest breaking migration at
+or below D. A serving process reads D and M in one query at start and on each `/ready`:
+
+- D = K: serves.
+- D > K and M ≤ K: every migration it lacks is compatible; it serves (a `debug` log line notes
+  the newer schema).
+- D < K, or no history: refuses to start with `run batch-gateway migrate`; `/ready` answers 503
+  with that reason.
+- M > K: refuses with `needs a binary supporting migration M or newer`.
+
+So the previous release keeps serving while every migration of the new one is compatible: run
+`migrate` with the new binary (the initContainer of the first new pod does), then roll the pods.
+A release with a breaking migration needs every pod of the previous release stopped first. There
+are no down migrations; roll back the binary alone only while every migration it lacks is
+compatible, otherwise restore the database.
+
+### Credentials and grants
+
+The serving processes need only `USAGE` on the schema and `SELECT, INSERT, UPDATE, DELETE` on
+the tables. `migrate` needs `CREATE` on the schema, and owns the tables it creates; `ALTER` and
+`CREATE INDEX` on a table need its owner. With a separate migration role:
+
+```sql
+CREATE ROLE batch_gateway_migrate LOGIN PASSWORD '...';
+CREATE ROLE batch_gateway_app LOGIN PASSWORD '...';
+GRANT USAGE, CREATE ON SCHEMA public TO batch_gateway_migrate;
+GRANT USAGE ON SCHEMA public TO batch_gateway_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE batch_gateway_migrate IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO batch_gateway_app;
+```
+
+Give the chart the migration URL in `migrations.postgresUrl.secretName` and the serving URL in
+`secretFiles.BATCH_GATEWAY_POSTGRES_URL`. Tables created by an earlier build are owned by the
+role that ran it: adopt them with that role, or `ALTER TABLE ... OWNER TO` the migration role
+first.
+
+### Adoption from earlier builds
+
+Builds before migrations kept a version table per table group: `<files.table>_schema_version`
+(1 or 2), `<batches.table>_schema_version` (1 to 3) and `<batches.table>_wrk_version` (1 or 2).
+When the pair has no history and such tables exist, `migrate` adopts them in one transaction
+under the lock those builds took at startup: it checks each group against the contract of its
+version, creates absent groups, applies the upgrades those builds ran at startup (files 1: the
+usage ledger, filled with each tenant's `sum(bytes)`; batches 1: the trace context columns;
+batches 1 and 2: `takeovers`, 0 for existing rows; worker 1: the ledger's dispatch columns),
+checks every table, drops the version tables and records 0001 with `adopted_from` (for example
+`files 1, batches 3, worker 2`). Migration 0002 then builds the dispatch order index
+concurrently, or skips it when the earlier build already made it. Rows are kept; lines ingested
+before the upgrade keep no prompt hash and are read from the input file itself, so a batch in
+flight across the upgrade finishes in ordinal order. A table group with only some of its
+tables, a version this build does not know, or a table breaking its contract is refused and left
+untouched.
+
+Stop every process of the earlier build before migrating. One still running writes files rows
+without the usage ledger (see [Storage quota ledger](#storage-quota-ledger)), and one that
+starts again recreates its version tables (the next `migrate` drops them).
+
+### Writing a migration
+
+1. Append a `Migration` to `MIGRATIONS` in `crates/batch-gateway-postgres/src/migrations.rs`
+   with the next number. Never edit, renumber or remove an applied one: its checksum is
+   recorded.
+2. Mark it `Compatible` only when the previous release keeps working against the result: new
+   tables, nullable columns, columns with a constant default, non-unique indexes. Dropping,
+   renaming, retyping, `NOT NULL`, new constraints and unique indexes, and new meanings or
+   values for existing columns are `Breaking`.
+3. Build an index on an existing table with `Step::CreateIndexConcurrently` in an `Autocommit`
+   migration; every SQL step of an autocommit migration must be repeatable (`IF [NOT] EXISTS`).
+   Keep everything else in `Transaction` migrations.
+4. Update the table contracts in the `schema` modules and the statements reading the new
+   columns, then add an integration test that migrates a pair holding rows.
+5. `cargo test -p batch-gateway-postgres migrations` runs the lint over every migration.
+
+The lint rejects, in compatible migrations: `DROP`, `RENAME`, `TRUNCATE`, `ALTER ... TYPE`,
+`SET DATA TYPE`, `SET NOT NULL`, an added `NOT NULL` column without `DEFAULT`, added table
+constraints (`CONSTRAINT`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `EXCLUDE`) and unique
+indexes; in every migration after the baseline: `CREATE INDEX` on a table the migration does not
+create; in autocommit migrations: SQL steps without `IF [NOT] EXISTS`; `CONCURRENTLY` outside
+autocommit migrations. It reads words, not SQL semantics, so it misses: a new value written into
+an existing column that older binaries cannot parse, a backfill that changes what rows mean,
+DDL inside `DO` blocks or functions, table rewrites and long locks of statements it allows
+(a volatile default, a `CHECK` added inline with a column); it does not check `Breaking`
+migrations at all. Review those by hand.
 
 ## Embedded in praxis
 

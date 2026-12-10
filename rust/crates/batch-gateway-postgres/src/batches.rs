@@ -22,10 +22,9 @@ use batch_gateway_core::{
 use sqlx::{Postgres, Transaction};
 
 use crate::{
-    batches::schema::initialize_batches_schema,
     pool::{BEGIN_REQUEST, Database},
     retry::with_retry,
-    schema::{SchemaError, TableName},
+    schema::TableName,
 };
 
 /// Postgres-backed batch catalog. One table holds every batch row across all
@@ -39,15 +38,10 @@ pub struct PostgresBatchCatalog {
 }
 
 impl PostgresBatchCatalog {
-    /// Initialize the schema of `batches` and open the catalog over `db`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SchemaError`] when initialization fails.
-    pub async fn new(db: Database, batches: TableName) -> Result<Self, SchemaError> {
-        initialize_batches_schema(db.pool(), &batches).await?;
-        tracing::info!(batches = %batches, "postgres batch catalog initialized");
-        Ok(Self { db, batches })
+    /// The catalog of the migrated table `batches` over `db`.
+    #[must_use]
+    pub const fn new(db: Database, batches: TableName) -> Self {
+        Self { db, batches }
     }
 
     /// The batches table.

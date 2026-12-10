@@ -27,16 +27,7 @@ use batch_gateway_core::{
     sealing::SealedBytes,
     trace_context::TraceContext,
 };
-use batch_gateway_postgres::{
-    batches::{
-        PostgresBatchCatalog,
-        schema::{
-            BATCHES_SCHEMA_VERSION, batches_table, claim_statement, initialize_batches_schema,
-            version_table,
-        },
-    },
-    schema::{SchemaError, TableName},
-};
+use batch_gateway_postgres::batches::{PostgresBatchCatalog, schema::claim_statement};
 use common::{Postgres, fid, owner};
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::task::JoinSet;
@@ -46,10 +37,8 @@ fn bid(n: u32) -> BatchId {
 }
 
 async fn catalog(pg: &Postgres) -> PostgresBatchCatalog {
-    let table = batches_table(&pg.table_name("batches")).unwrap();
+    let table = pg.migrated("batch").await.batches;
     PostgresBatchCatalog::new(pg.db.clone(), table)
-        .await
-        .unwrap()
 }
 
 /// Run SQL against `c`'s table; `{b}` is replaced by its name.
@@ -884,152 +873,9 @@ async fn corrupt_rows_are_reported_not_returned() {
     }
     let error = c.list(&a, &query(10, None)).await.unwrap_err();
     assert_eq!(failure(&error), BackendFailure::NonRetryable);
-    exec(&pg, &c, "DROP TABLE {b}").await;
+    exec(&pg, &c, "DROP TABLE {b} CASCADE").await;
     let error = c.create(&new_batch(7, &a)).await.unwrap_err();
     assert_eq!(failure(&error), BackendFailure::NonRetryable);
-}
-
-fn table(pg: &Postgres, prefix: &str) -> TableName {
-    batches_table(&pg.table_name(prefix)).unwrap()
-}
-
-async fn raw(pool: &PgPool, sql: &str) {
-    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn schema_initialization_is_idempotent_and_concurrent_safe() {
-    let pg = Postgres::start().await;
-    let batches = table(&pg, "batches_init");
-    let mut tasks = JoinSet::new();
-    for _ in 0..6 {
-        let (pool, batches) = (pg.pool.clone(), batches.clone());
-        tasks.spawn(async move { initialize_batches_schema(&pool, &batches).await });
-    }
-    while let Some(result) = tasks.join_next().await {
-        result.unwrap().unwrap();
-    }
-    initialize_batches_schema(&pg.pool, &batches).await.unwrap();
-    PostgresBatchCatalog::new(pg.db.clone(), batches.clone())
-        .await
-        .unwrap();
-    let versions: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT version FROM {}",
-        version_table(&batches)
-    )))
-    .fetch_all(&pg.pool)
-    .await
-    .unwrap();
-    assert_eq!(versions, [BATCHES_SCHEMA_VERSION]);
-    let indexes: Vec<String> = sqlx::query_scalar(
-        "SELECT indexname::text FROM pg_indexes WHERE tablename = $1 ORDER BY indexname",
-    )
-    .bind(batches.as_str())
-    .fetch_all(&pg.pool)
-    .await
-    .unwrap();
-    let expected: Vec<String> = ["_claim_idx", "_list_idx", "_pkey"]
-        .iter()
-        .map(|suffix| batches.derived(suffix))
-        .collect();
-    assert_eq!(indexes, expected);
-
-    let other = table(&pg, "batches_other");
-    initialize_batches_schema(&pg.pool, &other).await.unwrap();
-    initialize_batches_schema(&pg.pool, &batches).await.unwrap();
-}
-
-#[tokio::test]
-async fn schema_mismatches_are_detected() {
-    let pg = Postgres::start().await;
-
-    let batches = table(&pg, "batches_ver");
-    initialize_batches_schema(&pg.pool, &batches).await.unwrap();
-    raw(
-        &pg.pool,
-        &format!("UPDATE {} SET version = 99", version_table(&batches)),
-    )
-    .await;
-    let error = initialize_batches_schema(&pg.pool, &batches)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            SchemaError::VersionMismatch { stored: 99, expected, .. } if *expected == BATCHES_SCHEMA_VERSION
-        ),
-        "{error:?}"
-    );
-
-    let batches = table(&pg, "batches_cols");
-    raw(
-        &pg.pool,
-        &format!("CREATE TABLE {batches} (id TEXT PRIMARY KEY, tenant_id TEXT)"),
-    )
-    .await;
-    let error = initialize_batches_schema(&pg.pool, &batches)
-        .await
-        .unwrap_err();
-    let SchemaError::Incompatible(message) = &error else {
-        panic!("expected Incompatible, got {error:?}");
-    };
-    assert!(
-        message.contains("missing columns: owner_issuer"),
-        "{message}"
-    );
-    assert!(message.contains("lease_expires_at"), "{message}");
-    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(version_table(&batches))
-        .fetch_one(&pg.pool)
-        .await
-        .unwrap();
-    assert!(!exists, "a failed validation leaves no version stamp");
-
-    let batches = table(&pg, "batches_pk");
-    initialize_batches_schema(&pg.pool, &batches).await.unwrap();
-    raw(
-        &pg.pool,
-        &format!(
-            "ALTER TABLE {batches} DROP CONSTRAINT {pkey}; \
-             ALTER TABLE {batches} ADD CONSTRAINT {pkey} PRIMARY KEY (tenant_id, id)",
-            pkey = batches.derived("_pkey")
-        ),
-    )
-    .await;
-    let error = initialize_batches_schema(&pg.pool, &batches)
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("primary key (tenant_id, id), expected (id)"),
-        "{error}"
-    );
-
-    let batches = table(&pg, "batches_uq");
-    initialize_batches_schema(&pg.pool, &batches).await.unwrap();
-    raw(
-        &pg.pool,
-        &format!("CREATE UNIQUE INDEX {batches}_input_uq ON {batches} (input_file_id)"),
-    )
-    .await;
-    let error = initialize_batches_schema(&pg.pool, &batches)
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains(&format!(
-            "unexpected unique index '{batches}_input_uq' on (input_file_id)"
-        )),
-        "{error}"
-    );
-
-    assert!(matches!(
-        batches_table("Bad-Name"),
-        Err(SchemaError::InvalidTableName { .. })
-    ));
 }
 
 /// Seed a mixed-status, multi-tenant table large enough for the planner to

@@ -124,6 +124,23 @@ sealing:
   devKeys: {}
   mountPath: /etc/batch-gateway/sealing
 
+# Schema migrations. Every Deployment runs `batch-gateway migrate` as an
+# initContainer, which applies pending migrations (concurrent runs apply each
+# once) and exits, so serving containers start only against a current
+# schema. Serving roles never run DDL. Disable to run `batch-gateway migrate`
+# yourself before each upgrade; pods then refuse to start until it has run.
+migrations:
+  enabled: true
+  # Existing Secret holding a Postgres URL for a role with DDL grants. The
+  # initContainer reads it as BATCH_GATEWAY_POSTGRES_URL instead of the URL
+  # the serving containers use, so those can run as a role that only reads
+  # and writes rows. Empty: the initContainer uses the serving URL.
+  postgresUrl:
+    secretName: ""
+    key: url
+    mountPath: /etc/batch-gateway/migrate
+  resources: {}
+
 # Plain environment variables for every container, for example RUST_LOG.
 extraEnv: []
 

@@ -138,6 +138,23 @@
       "additionalProperties": {"type": "string"}
     },
     "secretMountPath": {"type": "string", "pattern": "^/"},
+    "migrations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "postgresUrl": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "secretName": {"type": "string"},
+            "key": {"type": "string", "minLength": 1},
+            "mountPath": {"type": "string", "pattern": "^/"}
+          }
+        },
+        "resources": {"type": "object"}
+      }
+    },
     "proxyToken": {
       "type": "object",
       "additionalProperties": false,

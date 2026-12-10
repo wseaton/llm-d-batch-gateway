@@ -24,8 +24,9 @@ use batch_gateway_core::{
 use batch_gateway_postgres::{
     batches::schema::{DEFAULT_BATCHES_TABLE, batches_table},
     files::schema::{DEFAULT_FILES_TABLE, files_table},
+    migrations::SchemaTables,
     pool::PostgresSettings,
-    schema::{SchemaError, TableName},
+    schema::SchemaError,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 
@@ -263,10 +264,8 @@ pub struct ServiceSettings {
     pub postgres: PostgresSettings,
     /// The byte store.
     pub store: StoreConfig,
-    /// Files table.
-    pub files_table: TableName,
-    /// Batches table.
-    pub batches_table: TableName,
+    /// The files and batches tables, migrated by `batch-gateway migrate`.
+    pub tables: SchemaTables,
     /// Bytes every tenant may store; fits an `i64`.
     pub tenant_quota_bytes: u64,
     /// Files service limits.
@@ -321,6 +320,19 @@ pub enum SharedConfigError {
 }
 
 impl SharedConfig {
+    /// The configured files and batches tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SharedConfigError::FilesTable`] or
+    /// [`SharedConfigError::BatchesTable`] for an invalid name.
+    pub fn tables(&self) -> Result<SchemaTables, SharedConfigError> {
+        Ok(SchemaTables {
+            files: files_table(&self.files.table).map_err(SharedConfigError::FilesTable)?,
+            batches: batches_table(&self.batches.table).map_err(SharedConfigError::BatchesTable)?,
+        })
+    }
+
     /// Check the shared sections and the `api` request limits, and derive
     /// the typed settings.
     ///
@@ -339,9 +351,7 @@ impl SharedConfig {
             StoreConfig::S3(settings) => settings.validate().map_err(SharedConfigError::Store)?,
             StoreConfig::Gcs(settings) => settings.validate().map_err(SharedConfigError::Store)?,
         }
-        let files_table = files_table(&self.files.table).map_err(SharedConfigError::FilesTable)?;
-        let batches_table =
-            batches_table(&self.batches.table).map_err(SharedConfigError::BatchesTable)?;
+        let tables = self.tables()?;
         let file_service = self.files.service_config();
         file_service.validate().map_err(SharedConfigError::Files)?;
         if i64::try_from(self.files.tenant_quota_bytes).is_err() {
@@ -377,8 +387,7 @@ impl SharedConfig {
             services: ServiceSettings {
                 postgres: self.postgres.clone(),
                 store: self.store.clone(),
-                files_table,
-                batches_table,
+                tables,
                 tenant_quota_bytes: self.files.tenant_quota_bytes,
                 file_service,
                 batch_service,
@@ -602,8 +611,8 @@ store: {filesystem: {root: /var/lib/bg}}
         assert!(!settings.pass_through_headers.allows("authorization"));
         let services = &settings.services;
         assert_eq!(services.file_service, FileServiceConfig::default());
-        assert_eq!(services.files_table.as_str(), "batch_gateway_files");
-        assert_eq!(services.batches_table.as_str(), "batch_gateway_batches");
+        assert_eq!(services.tables.files.as_str(), "batch_gateway_files");
+        assert_eq!(services.tables.batches.as_str(), "batch_gateway_batches");
         assert_eq!(services.tenant_quota_bytes, 10 * 1024 * 1024 * 1024);
         assert!(services.api.pass_through_headers.is_empty());
         assert_eq!(
@@ -679,8 +688,8 @@ sealing: {enabled: false, accept_plaintext: true}
             panic!("s3 store expected");
         };
         assert_eq!(s3.secret_access_key.as_ref().unwrap().expose(), "key");
-        assert_eq!(services.files_table.as_str(), "f_table");
-        assert_eq!(services.batches_table.as_str(), "b_table");
+        assert_eq!(services.tables.files.as_str(), "f_table");
+        assert_eq!(services.tables.batches.as_str(), "b_table");
         assert_eq!(services.tenant_quota_bytes, 2_097_152);
         assert_eq!(
             services.file_service,

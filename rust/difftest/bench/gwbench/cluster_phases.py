@@ -58,7 +58,10 @@ STARTUP_METHOD = (
     "({image}) that shares the process namespace; it polls /proc every 1 ms until the gateway process appears "
     "(after exec), then GETs /health and /ready on 127.0.0.1 every 1 ms (50 ms timeout) and records each "
     "first 200 on the monotonic clock. Startup is first 200 minus process appearance. Cold: the side's startup "
-    "database is dropped and recreated first; warm: its schema is present. The pod is pinned to the gateway node "
+    "database is dropped and recreated first; warm: its schema is present. The Rust pod template runs "
+    "`batch-gateway migrate` as an initContainer, which finishes before the sidecar and the gateway start, so "
+    "Rust's cold prober view excludes schema creation while Go's includes it; the kubelet view's pod creation "
+    "to Ready includes the initContainer. The pod is pinned to the gateway node "
     "with the image cached, and deleted after each start."
 ).format(image=PROBER_IMAGE)
 API_METHOD = (

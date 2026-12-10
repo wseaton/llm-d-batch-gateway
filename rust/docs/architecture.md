@@ -84,8 +84,10 @@ lock service. Table names derive from `files.table` and `batches.table`:
 | ledger (`<batches>_req`) | One row per input line: ordinal, byte offset and length in the input copy, `custom_id`, request id, model, system prompt hash, state, token, attempts, and the outcome (status code, inline body or spill key, error) |
 | attempts (`<batches>_fin`) | One row per finalization attempt, keyed by batch and epoch |
 
-Each table group has a version table that the schema code stamps on first start
-([`schema.rs`](../crates/batch-gateway-postgres/src/schema.rs)). The store binding records
+`batch-gateway migrate` creates and changes these tables through numbered migrations, recorded
+per pair of files and batches tables in `batch_gateway_migrations`
+([`migrations.rs`](../crates/batch-gateway-postgres/src/migrations.rs)); serving processes only
+read the latest number and refuse a schema they cannot serve. The store binding records
 which bucket or directory the file catalog belongs to, so a catalog never serves rows whose
 bytes live in another store, including its key `prefix`.
 
@@ -317,7 +319,7 @@ The owner of a request is resolved from one trusted header (`tenancy.header`, de
 value counts. Requests without it get 401 unless `tenancy.default_tenant` is set. Without a
 default tenant, the proxy must also send the shared token in `tenancy.proxy_token_header`
 (default `X-Gateway-Token`), compared in constant time before the tenant is read; a missing or
-different token is a 401 "Missing or mismatched proxy token". The token comes only from
-`BATCH_GATEWAY_PROXY_TOKEN` or its `_FILE` form.
+different token is a 401 `authentication_error` "Missing or mismatched proxy token". The token
+comes only from `BATCH_GATEWAY_PROXY_TOKEN` or its `_FILE` form.
 Every catalog read and write is scoped to the tenant; another tenant's file or batch is a 404
 indistinguishable from a missing one.

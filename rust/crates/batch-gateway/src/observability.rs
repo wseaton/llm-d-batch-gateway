@@ -11,8 +11,10 @@ use axum::{
     routing::get,
 };
 use batch_gateway_core::api::response::ApiResponse;
-use batch_gateway_postgres::pool::Database;
-use sqlx::AssertSqlSafe;
+use batch_gateway_postgres::{
+    migrations::{self, SchemaCheckError, SchemaTables},
+    pool::Database,
+};
 
 use crate::{
     http::{HEALTH_PATH, to_response},
@@ -31,8 +33,8 @@ pub struct ObservabilityState {
     pub metrics: Metrics,
     /// The metadata database.
     pub db: Database,
-    /// Schema version tables whose rows prove the schemas are initialized.
-    pub version_tables: Vec<String>,
+    /// The tables whose schema version readiness checks.
+    pub tables: SchemaTables,
     /// Longest the readiness probe waits for Postgres.
     pub readiness_timeout: Duration,
     /// Readiness turns false once shutdown starts.
@@ -57,8 +59,8 @@ async fn health(State(state): State<ObservabilityState>) -> Response {
     )
 }
 
-/// Readiness: not shutting down, Postgres reachable and every schema
-/// stamped with its version.
+/// Readiness: not shutting down, Postgres reachable and the schema at a
+/// version this binary serves.
 async fn ready(State(state): State<ObservabilityState>) -> Response {
     let (status, reason) = if state.shutdown.is_signalled() {
         (503, Some("shutting down".to_owned()))
@@ -76,23 +78,16 @@ async fn ready(State(state): State<ObservabilityState>) -> Response {
     to_response(ApiResponse::json(status, &body), &state.metrics)
 }
 
-/// Check that every version table holds its row.
+/// Check the schema version in one query.
 async fn schemas_ready(state: &ObservabilityState) -> Result<(), String> {
-    for table in &state.version_tables {
-        let stamped: Option<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT version FROM {table} LIMIT 1"
-        )))
-        .fetch_optional(state.db.pool())
-        .await
-        .map_err(|error| {
-            tracing::warn!(error = %error, table = %table, "readiness query failed");
-            "postgres is unavailable".to_owned()
-        })?;
-        if stamped.is_none() {
-            return Err(format!("schema `{table}` is not initialized"));
+    match migrations::check(&state.db, &state.tables).await {
+        Ok(_version) => Ok(()),
+        Err(SchemaCheckError::Database(error)) => {
+            tracing::warn!(error = %error, "readiness query failed");
+            Err("postgres is unavailable".to_owned())
         }
+        Err(error) => Err(error.to_string()),
     }
-    Ok(())
 }
 
 /// The Prometheus text exposition.

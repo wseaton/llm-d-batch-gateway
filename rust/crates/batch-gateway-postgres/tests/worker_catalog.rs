@@ -32,17 +32,7 @@ use batch_gateway_core::{
     owner::StateOwner,
     sealing::SealedBytes,
 };
-use batch_gateway_postgres::{
-    batches::{
-        PostgresBatchCatalog,
-        schema::batches_table,
-        worker::{
-            PostgresWorkerCatalog,
-            schema::{WORKER_SCHEMA_VERSION, initialize_worker_schema, worker_version_table},
-        },
-    },
-    schema::SchemaError,
-};
+use batch_gateway_postgres::batches::{PostgresBatchCatalog, worker::PostgresWorkerCatalog};
 use common::{Postgres, fid, owner};
 use sqlx::AssertSqlSafe;
 use tokio::task::JoinSet;
@@ -72,15 +62,9 @@ struct Harness {
 impl Harness {
     async fn new() -> Self {
         let pg = Postgres::start().await;
-        let table = batches_table(&pg.table_name("batches")).unwrap();
-        let batches = PostgresBatchCatalog::new(pg.db.clone(), table.clone())
-            .await
-            .unwrap();
-        let worker = Arc::new(
-            PostgresWorkerCatalog::new(pg.db.clone(), table)
-                .await
-                .unwrap(),
-        );
+        let table = pg.migrated("worker").await.batches;
+        let batches = PostgresBatchCatalog::new(pg.db.clone(), table.clone());
+        let worker = Arc::new(PostgresWorkerCatalog::new(pg.db.clone(), table));
         Self {
             pg,
             batches,
@@ -1584,51 +1568,6 @@ async fn ledger_rows_are_constrained() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn worker_schema_initialization_is_idempotent_and_versioned() {
-    let h = Harness::new().await;
-    let table = h.batches.table().clone();
-    let mut tasks = JoinSet::new();
-    for _ in 0..4 {
-        let (pool, table) = (h.pg.pool.clone(), table.clone());
-        tasks.spawn(async move { initialize_worker_schema(&pool, &table).await });
-    }
-    while let Some(result) = tasks.join_next().await {
-        result.unwrap().unwrap();
-    }
-    let versions: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT version FROM {}",
-        worker_version_table(&table)
-    )))
-    .fetch_all(&h.pg.pool)
-    .await
-    .unwrap();
-    assert_eq!(versions, [WORKER_SCHEMA_VERSION]);
-    let indexes: Vec<String> = sqlx::query_scalar(
-        "SELECT indexname::text FROM pg_indexes WHERE tablename = $1 ORDER BY indexname",
-    )
-    .bind(format!("{table}_req"))
-    .fetch_all(&h.pg.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        indexes,
-        ["_req_disp_idx", "_req_ord_idx", "_req_pkey", "_req_tok_idx"]
-            .iter()
-            .map(|suffix| table.derived(suffix))
-            .collect::<Vec<_>>()
-    );
-    h.exec(&format!(
-        "UPDATE {} SET version = 99",
-        worker_version_table(&table)
-    ))
-    .await;
-    assert!(matches!(
-        initialize_worker_schema(&h.pg.pool, &table).await,
-        Err(SchemaError::VersionMismatch { stored: 99, .. })
-    ));
-}
-
 /// The plan the planner picks for `sql` with `types` and `args`.
 async fn explain(h: &Harness, sql: &str, types: &str, args: &str) -> String {
     let mut tx = h.pg.pool.begin().await.unwrap();
@@ -1728,4 +1667,68 @@ async fn ledger_statements_use_their_indexes() {
             "{sql}\n{plan}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_baseline_constrains_trace_takeover_and_dispatch_columns() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    for (sql, accepted) in [
+        (
+            "UPDATE {b} SET traceparent = NULL, tracestate = 'a=1'",
+            false,
+        ),
+        ("UPDATE {b} SET traceparent = 'p', tracestate = 'a=1'", true),
+        ("UPDATE {b} SET takeovers = -1", false),
+    ] {
+        assert_eq!(h.try_exec(sql).await, accepted, "{sql}");
+    }
+    for (ordinal, (values, accepted)) in (10_u32..).zip([
+        ("0, 0, 0", true),
+        ("4294967295, NULL, NULL", true),
+        ("4294967296, 0, 1", false),
+        ("-1, 0, 1", false),
+        ("1, 0, NULL", false),
+        ("1, NULL, 3", false),
+        ("1, -1, 3", false),
+        ("1, 0, -3", false),
+    ]) {
+        let sql = format!(
+            "INSERT INTO {{r}} (batch_id, ordinal, custom_id, request_id, state, \
+                               prefix_hash, line_offset, line_length) \
+             VALUES ('{one}', {ordinal}, 'z', 'z', 'pending', {values})",
+            one = bid(1)
+        );
+        assert_eq!(h.try_exec(&sql).await, accepted, "{values}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_trace_context_is_dropped_on_claim() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    h.create(2, "24h").await;
+    h.exec(&format!(
+        "UPDATE {{b}} SET traceparent = 'garbage' WHERE id = '{}'; \
+         UPDATE {{b}} SET traceparent = \
+           '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' WHERE id = '{}'",
+        bid(1),
+        bid(2)
+    ))
+    .await;
+    let mut claimed = h.claim(&worker(), 10).await;
+    claimed.sort_by(|a, b| a.info.id.cmp(&b.info.id));
+    let found: Vec<(BatchId, BatchStatus)> = claimed
+        .iter()
+        .map(|owned| (owned.info.id.clone(), owned.info.status))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (bid(1), BatchStatus::Validating),
+            (bid(2), BatchStatus::Validating)
+        ]
+    );
+    assert!(claimed[0].trace_context.is_none(), "never fails the batch");
+    assert!(claimed[1].trace_context.is_some());
 }

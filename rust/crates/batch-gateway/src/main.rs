@@ -1,15 +1,20 @@
 //! `batch-gateway`: the OpenAI-compatible Files and Batch API gateway.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::Context as _;
 use batch_gateway::{
     app,
     config::Config,
+    migrate::{self, Mode, Outcome},
     shutdown,
     telemetry::{self, Telemetry},
 };
-use clap::Parser;
+use clap::{CommandFactory as _, Parser, Subcommand, error::ErrorKind};
+
+/// Exit code of `migrate --dry-run`, `--verify` and `--status` when
+/// migrations are pending.
+const EXIT_PENDING: u8 = 3;
 
 /// Command line arguments.
 #[derive(Debug, Parser)]
@@ -18,13 +23,45 @@ struct Args {
     /// Path of the YAML configuration file.
     #[arg(long, env = "BATCH_GATEWAY_CONFIG")]
     config: PathBuf,
-    /// Validate the configuration and exit without starting any role.
+    /// Validate the configuration and exit without starting any role or
+    /// connecting to anything.
     #[arg(long)]
     check: bool,
+    /// Run a command instead of the configured roles.
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-fn main() -> anyhow::Result<()> {
+/// Commands besides serving.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Apply pending schema migrations to the configured tables and exit.
+    /// Exits 0 when the schema is current, 1 on error, and 3 when
+    /// `--dry-run`, `--verify` or `--status` find migrations pending.
+    Migrate {
+        /// Print the pending migrations without applying them.
+        #[arg(long, conflicts_with_all = ["verify", "status"])]
+        dry_run: bool,
+        /// Check the history and every table against its contract without
+        /// changing anything.
+        #[arg(long, conflicts_with = "status")]
+        verify: bool,
+        /// Print the applied and pending migrations.
+        #[arg(long)]
+        status: bool,
+    },
+}
+
+fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
+    if args.check && args.command.is_some() {
+        Args::command()
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--check cannot be used with a command",
+            )
+            .exit();
+    }
     let config = Config::load(&args.config, |name| std::env::var(name).ok())
         .with_context(|| format!("load {}", args.config.display()))?;
     let rust_log = std::env::var("RUST_LOG").ok();
@@ -34,19 +71,43 @@ fn main() -> anyhow::Result<()> {
             .validate()
             .with_context(|| format!("validate {}", args.config.display()))?;
         app::preflight(&config).context("check the configuration")?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("start the Tokio runtime")?
-        .block_on(async move {
-            let telemetry = Telemetry::init(&config.logging, &config.tracing, rust_log.as_deref())
-                .context("set up logging")?;
-            let result = run(&args, &config).await;
-            telemetry.shutdown();
-            result
-        })
+        .context("start the Tokio runtime")?;
+    if let Some(Command::Migrate {
+        dry_run,
+        verify,
+        status,
+    }) = args.command
+    {
+        telemetry::init_stderr(&config.logging, rust_log.as_deref()).context("set up logging")?;
+        let mode = if dry_run {
+            Mode::DryRun
+        } else if verify {
+            Mode::Verify
+        } else if status {
+            Mode::Status
+        } else {
+            Mode::Apply
+        };
+        let outcome = runtime
+            .block_on(migrate::run(&config, mode, &mut std::io::stdout().lock()))
+            .context("migrate")?;
+        return Ok(match outcome {
+            Outcome::Current => ExitCode::SUCCESS,
+            Outcome::Pending => ExitCode::from(EXIT_PENDING),
+        });
+    }
+    runtime.block_on(async move {
+        let telemetry = Telemetry::init(&config.logging, &config.tracing, rust_log.as_deref())
+            .context("set up logging")?;
+        let result = run(&args, &config).await;
+        telemetry.shutdown();
+        result.map(|()| ExitCode::SUCCESS)
+    })
 }
 
 /// Validate the configuration, start every role and run until SIGTERM or

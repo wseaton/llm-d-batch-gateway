@@ -10,14 +10,8 @@ use batch_gateway_core::{
     sealing::{SealingConfigError, sealer::EnvelopeSealer},
 };
 use batch_gateway_postgres::{
-    batches::{
-        notify::BatchListener,
-        schema as batch_schema,
-        worker::{PostgresWorkerCatalog, schema as worker_schema},
-    },
-    files::schema as file_schema,
+    batches::{notify::BatchListener, worker::PostgresWorkerCatalog},
     pool::Database,
-    schema::SchemaError,
 };
 use batch_gateway_worker::{
     config::ConfigError as WorkerConfigError,
@@ -53,9 +47,6 @@ pub enum StartupError {
     /// The shared services could not be started.
     #[error(transparent)]
     Services(ServiceSetError),
-    /// The batch worker catalog could not be opened.
-    #[error("open the batch worker catalog")]
-    WorkerCatalog(#[source] SchemaError),
     /// The spill store settings are invalid.
     #[error("configure the spill store")]
     SpillStore(#[source] WorkerConfigError),
@@ -215,16 +206,9 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         .await
         .map_err(StartupError::Services)?;
     let object_store = services.store.object_store();
-    let tables = &validated.shared.services;
-    let worker_catalog = if validated.worker.is_some() || validated.worker_gc.is_some() {
-        Some(
-            PostgresWorkerCatalog::new(services.db.clone(), tables.batches_table.clone())
-                .await
-                .map_err(StartupError::WorkerCatalog)?,
-        )
-    } else {
-        None
-    };
+    let tables = &validated.shared.services.tables;
+    let worker_catalog = (validated.worker.is_some() || validated.worker_gc.is_some())
+        .then(|| PostgresWorkerCatalog::new(services.db.clone(), tables.batches.clone()));
     let files_of = |component| {
         services
             .files_over(ObservedFileStore::new(
@@ -285,17 +269,10 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
     .await?;
     let observability_address =
         local_address(&observability_listener, config.observability.listen)?;
-    let mut version_tables = vec![
-        file_schema::version_table(&tables.files_table),
-        batch_schema::version_table(&tables.batches_table),
-    ];
-    if worker.is_some() {
-        version_tables.push(worker_schema::worker_version_table(&tables.batches_table));
-    }
     let observability_router = observability::router(ObservabilityState {
         metrics: metrics.clone(),
         db: services.db.clone(),
-        version_tables,
+        tables: tables.clone(),
         readiness_timeout: config.observability.readiness_timeout,
         shutdown: not_ready,
     });

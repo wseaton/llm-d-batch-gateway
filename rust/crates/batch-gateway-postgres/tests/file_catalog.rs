@@ -21,17 +21,19 @@ use batch_gateway_core::{
         },
         contracts::FilePurpose,
         model::{FileId, FileListQuery, FilePage},
+        store::{FileStore as _, StoreIdentity, object_store_adapter::ObjectStoreFileStore},
     },
     pagination::SortOrder,
 };
 use batch_gateway_postgres::{
     files::{
         FileCatalogInitError, PostgresFileCatalog, QUOTA_LOCK_SQL,
-        schema::{files_table, usage_table},
+        schema::{files_table, store_binding_table, usage_table},
     },
     pool::{PostgresSettings, SslMode},
+    schema::TableName,
 };
-use common::{Postgres, completion, fid, new_file, owner, ready, system_file, test_store};
+use common::{Postgres, TempDir, completion, fid, new_file, owner, ready, system_file, test_store};
 use sqlx::AssertSqlSafe;
 use tokio::task::JoinSet;
 
@@ -1288,7 +1290,7 @@ async fn a_dead_pooled_connection_is_replaced_before_use() {
     .connect()
     .await
     .unwrap();
-    let table = files_table(&pg.table_name("files_dead")).unwrap();
+    let table = pg.migrated("dead").await.files;
     let c = PostgresFileCatalog::new(db.clone(), table, LIMIT, &test_store())
         .await
         .unwrap();
@@ -1509,7 +1511,7 @@ async fn runtime_errors_never_carry_the_database_password() {
     .connect()
     .await
     .unwrap();
-    let table = files_table(&pg.table_name("files_redact")).unwrap();
+    let table = pg.migrated("redact").await.files;
     let c = PostgresFileCatalog::new(db.clone(), table, LIMIT, &test_store())
         .await
         .unwrap();
@@ -1716,4 +1718,92 @@ async fn statements_use_their_indexes() {
     )
     .await;
     assert_uses(&plan, &c, "_lease_idx", true);
+}
+
+/// Open a catalog bound to `store` on the files table `files`.
+async fn open(
+    pg: &Postgres,
+    files: &TableName,
+    store: &StoreIdentity,
+) -> Result<(), FileCatalogInitError> {
+    PostgresFileCatalog::new(pg.db.clone(), files.clone(), 1 << 20, store)
+        .await
+        .map(|_| ())
+}
+
+fn assert_store_mismatch(
+    result: Result<(), FileCatalogInitError>,
+    bound: &StoreIdentity,
+    configured: &StoreIdentity,
+) {
+    let Err(error) = result else {
+        panic!("a different store must be refused");
+    };
+    let FileCatalogInitError::StoreMismatch {
+        bound: got_bound,
+        configured: got_configured,
+    } = &error
+    else {
+        panic!("expected StoreMismatch, got {error:?}");
+    };
+    assert_eq!((got_bound, got_configured), (bound, configured));
+    let message = error.to_string();
+    assert!(message.contains(bound.as_str()), "{message}");
+    assert!(message.contains(configured.as_str()), "{message}");
+}
+
+#[tokio::test]
+async fn the_catalog_is_bound_to_its_first_store() {
+    let pg = Postgres::start().await;
+    let first = StoreIdentity::s3("files-a");
+    let files = pg.migrated("bound").await.files;
+    open(&pg, &files, &first).await.unwrap();
+    open(&pg, &files, &first).await.unwrap();
+    let other_bucket = StoreIdentity::s3("files-b");
+    assert_store_mismatch(
+        open(&pg, &files, &other_bucket).await,
+        &first,
+        &other_bucket,
+    );
+    let gcs = StoreIdentity::gcs("files-a");
+    assert_store_mismatch(open(&pg, &files, &gcs).await, &first, &gcs);
+    let bound: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT store_id FROM {}",
+        store_binding_table(&files)
+    )))
+    .fetch_all(&pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(bound, [first.as_str()], "a refused store changes nothing");
+    let other = pg.migrated("other").await.files;
+    open(&pg, &other, &other_bucket).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_local_catalog_is_bound_to_its_canonical_root() {
+    let pg = Postgres::start().await;
+    let (a, b) = (TempDir::new(), TempDir::new());
+    let hour = Duration::from_secs(3_600);
+    let root_a = ObjectStoreFileStore::local(a.path(), hour).unwrap();
+    std::fs::create_dir_all(a.path().join("sub")).unwrap();
+    let root_a_again = ObjectStoreFileStore::local(&a.path().join("sub").join(".."), hour).unwrap();
+    let root_b = ObjectStoreFileStore::local(b.path(), hour).unwrap();
+    let files = pg.migrated("local").await.files;
+    open(&pg, &files, root_a.identity()).await.unwrap();
+    open(&pg, &files, root_a_again.identity()).await.unwrap();
+    assert_store_mismatch(
+        open(&pg, &files, root_b.identity()).await,
+        root_a.identity(),
+        root_b.identity(),
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_on_an_unmigrated_table_fails_to_open() {
+    let pg = Postgres::start().await;
+    let files = files_table(&pg.table_name("unmigrated")).unwrap();
+    assert!(matches!(
+        open(&pg, &files, &test_store()).await,
+        Err(FileCatalogInitError::Binding(_))
+    ));
 }

@@ -18,6 +18,13 @@ The filters serve HTTP only. A `batch-gateway` process with the roles
 tables and byte store. That process ingests and dispatches batches, finalizes
 them, and removes expired files.
 
+The filters run no DDL. Run `batch-gateway migrate` with the same `postgres`,
+`files.table` and `batches.table` settings before they serve and before each
+upgrade; until then every request gets a 503 and praxis logs `run
+batch-gateway migrate`. The filters accept a schema newer than they support
+while every newer migration is compatible (see `docs/operations.md`, Schema
+migrations).
+
 ## Building praxis-ai with this crate
 
 praxis-ai finds filter crates at build time: every dependency of its server

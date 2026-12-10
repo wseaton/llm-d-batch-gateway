@@ -20,12 +20,13 @@ would close some of them.
 - **Origin authentication under `kem`.** Anyone who can write the batches table and knows the
   public key can replace sealed headers with ones that open. The worker still forwards only
   allowlisted headers. Use `symmetric` where database writers are not trusted.
-- **Schema migrations.** Only files version 1 (to 2, filling the usage ledger), batches
-  versions 1 and 2 (to 3, adding the trace context columns and the takeover count) and worker
-  tables version 1 (to 2, adding the ledger's dispatch order columns) are upgraded. Any other
-  stored schema version different from the binary's stops startup; a release that changes another version
-  needs a manual migration. Writes to the files table from outside the gateway
-  leave the usage ledger stale until it is rebuilt (`operations.md`, Storage quota ledger).
+- **Schema migrations.** There are no down migrations: rolling back past a breaking migration
+  means restoring the database. The guard against a breaking change marked compatible is a
+  word-level lint plus review (`operations.md`, Writing a migration); it misses semantic
+  changes. A files or batches table cannot be shared between two pairs of tables. Adoption
+  covers only the schema versions earlier builds wrote (files 1 and 2, batches 1 to 3, worker
+  tables 1 and 2). Writes to the files table from outside the gateway leave the usage ledger
+  stale until it is rebuilt (`operations.md`, Storage quota ledger).
 - **TLS certificate reload.** Certificates and keys are read at startup; a renewed certificate
   takes a restart.
 - **HTTP/2 idle timeout.** An HTTP/2 connection whose client answers keep-alive pings stays
@@ -49,7 +50,7 @@ would close some of them.
 - **Baggage.** `baggage` is never propagated and cannot be allowlisted as a pass-through header;
   it may carry user data. Go does not propagate it either.
 - **Readiness of the transport and object store.** `/ready` checks only Postgres and the schema
-  versions. A worker that loses Redis or the object store stays ready and retries its steps.
+  version. A worker that loses Redis or the object store stays ready and retries its steps.
 
 ## Not verified
 
@@ -62,17 +63,11 @@ would close some of them.
   worker.
 - **Dashboards.** The Grafana dashboards are rendered by `helm unittest` and have not been
   loaded into a running Grafana.
-- **The gateway variant of the GPU end to end.** The trace, path, saturation, fairness,
-  priority and TTL scenarios (`deploy/e2e`, `--variant gateway`) are written and type-checked,
-  and every manifest passes a client-side dry run, but the scenarios have not run on a cluster.
-  Their timing-dependent thresholds (fairness share, priority latency factor) are estimates from
-  the configured capacity, not measurements.
-- **OTel in the stock vLLM image.** `vllm/vllm-openai:v0.31.0` should include the OpenTelemetry
-  packages (they are in vLLM's common requirements); without them `--otlp-traces-endpoint` fails
-  at startup.
-- **The Istio gateway's tracer.** The mesh configuration has no tracing provider, so the gateway
-  Envoy should pass `traceparent` through. If it had one, its own span would sit between
-  llm-d-async and the endpoint picker, and the trace scenario would fail on that span missing.
+- **The gateway variant of the GPU end to end.** Every scenario of `--variant gateway` passed
+  twice in a row on one CoreWeave cluster (Qwen2.5-32B-Instruct on two GPUs, 8 slots) with the
+  redis transport; the sql transport has not run in this variant. Batch sizes follow the throughput
+  measured at the start of each run, but the pass thresholds (round-robin share 0.5,
+  global-strict share 0.25, priority p95 at most 3x the idle median) come from that one pool.
 - **Benchmark numbers.** Local results come from containers in one podman VM on a laptop;
   only the Go to Rust ratio under identical conditions means anything
   ([bench README](../difftest/bench/README.md)).
@@ -110,9 +105,9 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
   the limit high to approximate Go.
 - **Proxy token and tenant header.** As in Go, the tenant comes from `X-MaaS-Username` (last
   value wins) and the api role requires `X-Gateway-Token` to match the shared token in constant
-  time. Differences: a missing or wrong token is 401 with type `invalid_request_error` (Go:
-  `authentication_error`); a missing tenant says "Missing tenant header" (Go: "Missing tenant
-  identity"); the token header cannot be configured as a pass-through header (startup refuses)
+  time; a missing or wrong token is 401 `authentication_error` "Missing or mismatched proxy
+  token", as in Go. Differences: a missing tenant is 401 `invalid_request_error` "Missing tenant
+  header" (Go: `authentication_error` "Missing tenant identity"); the token header cannot be configured as a pass-through header (startup refuses)
   where Go deletes it from the request; the token is read only from
   `BATCH_GATEWAY_PROXY_TOKEN` or `BATCH_GATEWAY_PROXY_TOKEN_FILE`.
 - **OPTIONS.** Go's security header middleware answers any `OPTIONS` request with 204. The Rust

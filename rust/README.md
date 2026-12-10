@@ -9,7 +9,7 @@ coordination state, and an S3, GCS or local filesystem store holds file bytes.
 | Crate | Role |
 |---|---|
 | `batch-gateway-core` | Wire contracts, domain models, services, the transport-neutral HTTP API, storage traits, byte stores, header sealing |
-| `batch-gateway-postgres` | Postgres catalogs, request ledger, batch ownership and schema |
+| `batch-gateway-postgres` | Postgres catalogs, request ledger, batch ownership, schema and migrations |
 | `batch-gateway-config` | Configuration sections, secret overrides and service construction shared by the binary and the filters |
 | `llm-d-async-producer` | llm-d-async producer over Redis sorted sets and Postgres |
 | `batch-gateway-worker` | Ingest, dispatch, result collection, finalize, cancel, expiry, and the worker gc sweeps |

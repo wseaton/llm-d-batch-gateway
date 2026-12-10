@@ -12,6 +12,7 @@ use std::{
 use batch_gateway::{
     app::{self, Running},
     config::Config,
+    migrate::{self, Mode},
 };
 use batch_gateway_core::ids::{OpensslRandom, random_token};
 use reqwest::{Client, Method, RequestBuilder, Response, multipart};
@@ -181,6 +182,13 @@ pub fn sealing_section(dir: &Path) -> String {
     )
 }
 
+/// Apply the migrations of the tables `config` names.
+pub async fn migrated(config: &Config) {
+    migrate::run(config, Mode::Apply, &mut std::io::sink())
+        .await
+        .unwrap();
+}
+
 /// The configuration text of a test gateway.
 pub fn config_text(postgres_url: &str, dir: &Path, options: &Options) -> String {
     let root = dir.join("store");
@@ -258,6 +266,7 @@ impl Gateway {
         let text = config_text(&postgres.url, dir.path(), &options);
         let config = Config::parse(&text, env).unwrap();
         let validated = config.validate().unwrap();
+        migrated(&config).await;
         let running = app::start(&config, validated).await.unwrap();
         let api = running
             .api_address()

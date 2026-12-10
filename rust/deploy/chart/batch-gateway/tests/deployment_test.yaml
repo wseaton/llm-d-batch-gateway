@@ -822,3 +822,125 @@ tests:
       - notEqual:
           path: spec.template.metadata.annotations["checksum/secrets"]
           value: fd6c79d46ad9828fbaeaf54f90facf96e6c7f0eadeacd4a7d2f8b637d5029af2
+
+  - it: runs migrate as an initContainer of every Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: migrate
+      - equal:
+          path: spec.template.spec.initContainers[0].args
+          value:
+            - --config
+            - /etc/batch-gateway/config/config.yaml
+            - migrate
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: quay.io/wseaton/batch-gateway-rs:0.1.0
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          value:
+            - name: config
+              mountPath: /etc/batch-gateway/config
+              readOnly: true
+      - notExists:
+          path: spec.template.spec.initContainers[0].env
+      - notExists:
+          path: spec.template.spec.initContainers[0].resources
+
+  - it: omits the migrate initContainer when migrations are disabled
+    set:
+      migrations.enabled: false
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  - it: gives migrate the serving secret files and extra env by default
+    set:
+      secretFiles:
+        BATCH_GATEWAY_POSTGRES_URL: {secretName: pg, key: url}
+      extraEnv:
+        - {name: RUST_LOG, value: debug}
+      migrations.resources:
+        limits: {memory: 64Mi}
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].env
+          value:
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: /etc/batch-gateway/secrets/BATCH_GATEWAY_POSTGRES_URL
+            - name: RUST_LOG
+              value: debug
+      - contains:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          content:
+            name: secret-files
+            mountPath: /etc/batch-gateway/secrets
+            readOnly: true
+      - equal:
+          path: spec.template.spec.initContainers[0].resources
+          value:
+            limits: {memory: 64Mi}
+
+  - it: gives migrate its own Postgres URL with DDL grants
+    set:
+      secretFiles:
+        BATCH_GATEWAY_POSTGRES_URL: {secretName: pg-app, key: url}
+        BATCH_GATEWAY_S3_SECRET_ACCESS_KEY: {secretName: s3, key: secret}
+      migrations.postgresUrl.secretName: pg-migrate
+      migrations.postgresUrl.key: ddl-url
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].env
+          value:
+            - name: BATCH_GATEWAY_S3_SECRET_ACCESS_KEY_FILE
+              value: /etc/batch-gateway/secrets/BATCH_GATEWAY_S3_SECRET_ACCESS_KEY
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: /etc/batch-gateway/migrate/ddl-url
+      - contains:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          content:
+            name: migrate-postgres
+            mountPath: /etc/batch-gateway/migrate
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: migrate-postgres
+            secret:
+              secretName: pg-migrate
+              defaultMode: 0440
+              items:
+                - key: ddl-url
+                  path: ddl-url
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BATCH_GATEWAY_POSTGRES_URL_FILE
+            value: /etc/batch-gateway/secrets/BATCH_GATEWAY_POSTGRES_URL
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: migrate-postgres
+          any: true
+
+  - it: mounts no migrate secret when migrations are disabled
+    set:
+      migrations.enabled: false
+      migrations.postgresUrl.secretName: pg-migrate
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: migrate-postgres
+          any: true
+
+  - it: rejects a migrate URL mount path that is not absolute
+    set:
+      migrations.postgresUrl.mountPath: relative
+    asserts:
+      - failedTemplate: {}

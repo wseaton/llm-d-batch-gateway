@@ -27,10 +27,10 @@ use batch_gateway_core::{
     },
     owner::StateOwner,
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Transaction};
 
 use crate::{
-    files::schema::{FilesSchemaError, initialize_files_schema, usage_table},
+    files::schema::{store_binding_table, usage_table},
     pool::{BEGIN_REQUEST, Database},
     retry::{invalid, with_retry},
     schema::TableName,
@@ -63,22 +63,37 @@ pub enum FileCatalogInitError {
     /// The tenant limit does not fit the `BIGINT` usage column.
     #[error("tenant_limit_bytes {0} exceeds the Postgres BIGINT maximum")]
     TenantLimitTooLarge(u64),
-    /// Schema initialization or the store binding check failed.
-    #[error("initialize file catalog schema")]
-    Schema(#[source] FilesSchemaError),
+    /// The store binding could not be read or written.
+    #[error("check the store binding of the file catalog")]
+    Binding(#[source] sqlx::Error),
+    /// The catalog is bound to a different byte store than the one
+    /// configured. Point the gateway back at the bound store, or use another
+    /// files table for the new store.
+    #[error("file catalog is bound to byte store `{bound}` but `{configured}` is configured")]
+    StoreMismatch {
+        /// The store recorded by the first catalog opened on the table.
+        bound: StoreIdentity,
+        /// The store this process was configured with.
+        configured: StoreIdentity,
+    },
 }
 
 impl PostgresFileCatalog {
-    /// Initialize the schema of `files`, bind it to `store`, and open the
-    /// catalog over `db`. `tenant_limit_bytes` is the one storage quota every
-    /// tenant gets.
+    /// Open the catalog of the migrated table `files` over `db`, binding the
+    /// table to `store` when it is not bound yet. `tenant_limit_bytes` is the
+    /// one storage quota every tenant gets.
+    ///
+    /// The first catalog opened on a table records `store`; every later one
+    /// must name the same store, so a catalog never points at rows whose
+    /// bytes live elsewhere.
     ///
     /// # Errors
     ///
     /// Returns [`FileCatalogInitError::TenantLimitTooLarge`] before touching
-    /// the database when the limit exceeds `i64::MAX`, or
-    /// [`FileCatalogInitError::Schema`] when initialization fails or `files`
-    /// is bound to a different store.
+    /// the database when the limit exceeds `i64::MAX`,
+    /// [`FileCatalogInitError::StoreMismatch`] when `files` is bound to a
+    /// different store, and [`FileCatalogInitError::Binding`] when the
+    /// binding cannot be read or written.
     pub async fn new(
         db: Database,
         files: TableName,
@@ -87,10 +102,23 @@ impl PostgresFileCatalog {
     ) -> Result<Self, FileCatalogInitError> {
         let limit = i64::try_from(tenant_limit_bytes)
             .map_err(|_overflow| FileCatalogInitError::TenantLimitTooLarge(tenant_limit_bytes))?;
-        initialize_files_schema(db.pool(), &files, store)
-            .await
-            .map_err(FileCatalogInitError::Schema)?;
-        tracing::info!(files = %files, store = %store, "postgres file catalog initialized");
+        let bound: String = sqlx::query_scalar(AssertSqlSafe(format!(
+            "WITH bound AS (INSERT INTO {binding} (store_id) VALUES ($1) \
+             ON CONFLICT (singleton) DO NOTHING RETURNING store_id) \
+             SELECT store_id FROM bound UNION ALL SELECT store_id FROM {binding} LIMIT 1",
+            binding = store_binding_table(&files)
+        )))
+        .bind(store.as_str())
+        .fetch_one(db.pool())
+        .await
+        .map_err(FileCatalogInitError::Binding)?;
+        if bound != store.as_str() {
+            return Err(FileCatalogInitError::StoreMismatch {
+                bound: StoreIdentity::new(bound),
+                configured: store.clone(),
+            });
+        }
+        tracing::info!(files = %files, store = %store, "postgres file catalog opened");
         Ok(Self {
             db,
             usage: usage_table(&files),

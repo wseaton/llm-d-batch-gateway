@@ -2,6 +2,8 @@
 //! against Postgres, Redis, vllm-vcr and the Go llm-d-async worker: a batch
 //! from upload to downloaded output over HTTP, cancel mid-flight, and a
 //! graceful shutdown that releases an in-progress batch to a second process.
+//! The tables are migrated by a role with DDL grants, and both processes
+//! serve as a role that can only read and write rows.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,10 +22,9 @@ use std::{collections::BTreeSet, time::Duration};
 use batch_gateway::{
     app::{self, Running},
     config::Config,
+    migrate::{self, Mode, Outcome},
 };
-use batch_gateway_postgres::batches::{
-    schema::batches_table, worker::schema::worker_version_table,
-};
+use batch_gateway_postgres::migrations::HISTORY_TABLE;
 use reqwest::{Client, multipart};
 use serde_json::Value;
 
@@ -451,13 +452,33 @@ async fn the_worker_role_runs_batches_end_to_end() {
         recorder_port,
     )
     .await;
-    let postgres_url = harness::postgres_url(pg_port);
+    let admin_url = harness::postgres_url(pg_port);
     for _ in 0..100 {
-        if sqlx::PgPool::connect(&postgres_url).await.is_ok() {
+        if sqlx::PgPool::connect(&admin_url).await.is_ok() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE bg_migrate LOGIN PASSWORD 'migrate';
+         CREATE ROLE bg_app LOGIN PASSWORD 'app';
+         GRANT USAGE, CREATE ON SCHEMA public TO bg_migrate;
+         GRANT USAGE ON SCHEMA public TO bg_app;
+         ALTER DEFAULT PRIVILEGES FOR ROLE bg_migrate IN SCHEMA public
+           GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bg_app;",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let role_url = |user: &str, password: &str| {
+        admin_url.replacen(
+            &format!("postgres:{}@", harness::POSTGRES_PASSWORD),
+            &format!("{user}:{password}@"),
+            1,
+        )
+    };
+    let postgres_url = role_url("bg_app", "app");
     let dir = TempDir::new();
     let sealing = sealing_section(dir.path());
     let setup = Setup {
@@ -466,6 +487,31 @@ async fn the_worker_role_runs_batches_end_to_end() {
         dir,
         sealing,
     };
+    let migrate_config = Config::parse(
+        &setup
+            .config_text()
+            .replace(&postgres_url, &role_url("bg_migrate", "migrate")),
+        common::env,
+    )
+    .unwrap();
+    let mut report = Vec::new();
+    assert_eq!(
+        migrate::run(&migrate_config, Mode::Apply, &mut report)
+            .await
+            .unwrap(),
+        Outcome::Current
+    );
+    let report = String::from_utf8(report).unwrap();
+    assert!(report.contains("applied 0001 baseline"), "{report}");
+    let app = sqlx::PgPool::connect(&postgres_url).await.unwrap();
+    assert!(
+        sqlx::raw_sql("CREATE TABLE bg_app_ddl (x INT)")
+            .execute(&app)
+            .await
+            .is_err(),
+        "the serving role cannot run DDL"
+    );
+    app.close().await;
 
     let mut first = Process::start(&setup).await;
     let (status, ready) = first.observability("/ready").await;
@@ -531,16 +577,16 @@ async fn the_worker_role_runs_batches_end_to_end() {
             >= 1.0
     );
 
-    let version_table = worker_version_table(&batches_table("batch_gateway_batches").unwrap());
-    let pool = sqlx::PgPool::connect(&postgres_url).await.unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {version_table}")))
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {HISTORY_TABLE} WHERE number > 1"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
     let (status, ready) = second.observability("/ready").await;
     assert_eq!(status, 503, "{ready}");
-    assert!(ready.contains(&version_table), "{ready}");
+    assert!(ready.contains("run `batch-gateway migrate`"), "{ready}");
+    admin.close().await;
     second.stop().await;
     proxy.abort();
 }

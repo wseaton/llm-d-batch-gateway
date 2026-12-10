@@ -40,10 +40,7 @@ use batch_gateway_core::{
     sealing::{SealedBytes, Sealer, SealingSettings, sealer::EnvelopeSealer},
     trace_context::TraceContext,
 };
-use batch_gateway_postgres::{
-    batches::{PostgresBatchCatalog, schema::batches_table},
-    files::PostgresFileCatalog,
-};
+use batch_gateway_postgres::{batches::PostgresBatchCatalog, files::PostgresFileCatalog};
 use bytes::Bytes;
 use common::{Postgres, TempDir, owner};
 use sqlx::AssertSqlSafe;
@@ -99,10 +96,8 @@ impl Harness {
             FileServiceConfig::default(),
         )
         .unwrap();
-        let table = batches_table(&pg.table_name("batches")).unwrap();
-        let batch_catalog = PostgresBatchCatalog::new(pg.db.clone(), table)
-            .await
-            .unwrap();
+        let table = pg.migrated("service").await.batches;
+        let batch_catalog = PostgresBatchCatalog::new(pg.db.clone(), table);
         let keys = TempDir::new();
         let sealer = sealer(&keys);
         let service = DefaultBatchService::new(

@@ -37,11 +37,11 @@ use sqlx::{Postgres, Transaction};
 
 use crate::{
     batches::{
-        schema::{claim_statement, initialize_batches_schema},
-        worker::schema::{attempts_table, initialize_worker_schema, ledger_table},
+        schema::claim_statement,
+        worker::schema::{attempts_table, ledger_table},
     },
     pool::{BEGIN_WORKER, Database},
-    schema::{SchemaError, TableName},
+    schema::TableName,
 };
 
 /// Postgres-backed batch ownership and request ledger for one batches
@@ -59,22 +59,16 @@ pub struct PostgresWorkerCatalog {
 }
 
 impl PostgresWorkerCatalog {
-    /// Initialize the schema of `batches` and its worker tables and open the
-    /// catalog over `db`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SchemaError`] when initialization fails.
-    pub async fn new(db: Database, batches: TableName) -> Result<Self, SchemaError> {
-        initialize_batches_schema(db.pool(), &batches).await?;
-        initialize_worker_schema(db.pool(), &batches).await?;
-        tracing::info!(batches = %batches, "postgres batch worker catalog initialized");
-        Ok(Self {
+    /// The catalog of the migrated table `batches` and its worker tables
+    /// over `db`.
+    #[must_use]
+    pub fn new(db: Database, batches: TableName) -> Self {
+        Self {
             ledger: ledger_table(&batches),
             attempts: attempts_table(&batches),
             db,
             batches,
-        })
+        }
     }
 
     /// The claim statement, for plan inspection. Parameters: `$1` worker,

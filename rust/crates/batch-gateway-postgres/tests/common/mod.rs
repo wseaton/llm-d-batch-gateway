@@ -24,10 +24,12 @@ use batch_gateway_core::{
     secret::Secret,
 };
 use batch_gateway_postgres::{
+    batches::schema::batches_table,
     files::{
         PostgresFileCatalog,
         schema::{files_table, usage_table},
     },
+    migrations::{self, SchemaTables},
     pool::{Database, PostgresSettings, SslMode},
 };
 use sqlx::{AssertSqlSafe, PgPool};
@@ -97,6 +99,17 @@ impl Postgres {
         format!("{prefix}_{}", self.tables.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// A fresh pair of table names starting with `prefix`, migrated.
+    pub async fn migrated(&self, prefix: &str) -> SchemaTables {
+        let n = self.tables.fetch_add(1, Ordering::Relaxed);
+        let tables = SchemaTables {
+            files: files_table(&format!("{prefix}_files_{n}")).unwrap(),
+            batches: batches_table(&format!("{prefix}_batches_{n}")).unwrap(),
+        };
+        migrations::apply(&self.db, &tables).await.unwrap();
+        tables
+    }
+
     /// A catalog on a fresh table with `limit` bytes per tenant, bound to
     /// [`test_store`].
     pub async fn catalog(&self, limit: u64) -> PostgresFileCatalog {
@@ -106,8 +119,8 @@ impl Postgres {
     /// A catalog on a fresh table with `limit` bytes per tenant, bound to
     /// `store`.
     pub async fn catalog_for(&self, limit: u64, store: &StoreIdentity) -> PostgresFileCatalog {
-        let table = files_table(&self.table_name("files")).unwrap();
-        PostgresFileCatalog::new(self.db.clone(), table, limit, store)
+        let tables = self.migrated("c").await;
+        PostgresFileCatalog::new(self.db.clone(), tables.files, limit, store)
             .await
             .unwrap()
     }

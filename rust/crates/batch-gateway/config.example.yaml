@@ -4,10 +4,13 @@
 #
 #   batch-gateway --config /etc/batch-gateway/config.yaml
 #   batch-gateway --config /etc/batch-gateway/config.yaml --check
+#   batch-gateway --config /etc/batch-gateway/config.yaml migrate [--dry-run | --verify | --status]
 #
 # --config may also come from BATCH_GATEWAY_CONFIG. --check validates the file
 # and the roles, and builds the sealer (reading its keys), without connecting
-# to anything.
+# to anything. migrate applies the schema migrations of files.table and
+# batches.table and exits; it reads only postgres and the two table names.
+# Every role refuses to start until the tables are migrated.
 #
 # Secrets can stay out of this file. Each variable below replaces one setting;
 # VARIABLE_FILE names a file holding the value instead (one trailing newline
@@ -76,7 +79,7 @@ api:
 
 observability:
   # GET /health, /ready and /metrics. Port 0 picks a free port. /ready checks
-  # that Postgres answers and every schema this process uses is initialized.
+  # that Postgres answers and the schema is at a migration this binary serves.
   listen: 0.0.0.0:9090
   # Time the readiness probe waits for Postgres.
   readiness_timeout: 2
@@ -152,7 +155,8 @@ store:
   #   client: {connect_timeout: 5, read_timeout: 30, max_retries: 10, retry_timeout: 180}
 
 files:
-  # Files table; its companion tables share the prefix.
+  # Files table; its companion tables share the prefix. Migrated together with
+  # batches.table as one pair: neither may be shared with another pair.
   table: batch_gateway_files
   # Largest file an upload may carry. A larger file part is answered with
   # 400 (param file) as soon as the limit is crossed.

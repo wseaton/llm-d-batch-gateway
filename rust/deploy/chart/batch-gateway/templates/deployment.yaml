@@ -5,6 +5,9 @@
 {{- $apiPort := include "batch-gateway.apiPort" . }}
 {{- $observabilityPort := include "batch-gateway.observabilityPort" . }}
 {{- $secretsChecksum := toJson (list .Values.secretFiles .Values.devSecrets .Values.sealing .Values.proxyToken) | sha256sum }}
+{{- $migrations := .Values.migrations }}
+{{- $migrateUrl := $migrations.postgresUrl }}
+{{- $migrateSecretFiles := omit $secretFiles (ternary "BATCH_GATEWAY_POSTGRES_URL" "" (not (empty $migrateUrl.secretName))) }}
 {{- range $name, $deployment := include "batch-gateway.deployments" . | fromJson }}
 {{- $component := include "batch-gateway.componentName" (dict "root" $ "name" $name) }}
 {{- $hasApi := has "api" $deployment.roles }}
@@ -68,6 +71,56 @@ spec:
       {{- with ($deployment.topologySpreadConstraints | default $.Values.topologySpreadConstraints) }}
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $migrations.enabled }}
+      initContainers:
+        - name: migrate
+          image: {{ include "batch-gateway.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/batch-gateway/config/config.yaml
+            - migrate
+          {{- if or $migrateSecretFiles $migrateUrl.secretName $.Values.extraEnv $deployment.extraEnv }}
+          env:
+            {{- range $variable, $ref := $migrateSecretFiles }}
+            - name: {{ $variable }}_FILE
+              value: {{ printf "%s/%s" $.Values.secretMountPath $variable }}
+            {{- end }}
+            {{- if $migrateUrl.secretName }}
+            - name: BATCH_GATEWAY_POSTGRES_URL_FILE
+              value: {{ printf "%s/%s" $migrateUrl.mountPath $migrateUrl.key }}
+            {{- end }}
+            {{- with $.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with $deployment.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with $migrations.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/batch-gateway/config
+              readOnly: true
+            {{- if $migrateSecretFiles }}
+            - name: secret-files
+              mountPath: {{ $.Values.secretMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if $migrateUrl.secretName }}
+            - name: migrate-postgres
+              mountPath: {{ $migrateUrl.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- with $.Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       {{- end }}
       containers:
         - name: batch-gateway
@@ -190,6 +243,15 @@ spec:
             items:
               - key: {{ $.Values.proxyToken.key }}
                 path: {{ $.Values.proxyToken.key }}
+        {{- end }}
+        {{- if and $migrations.enabled $migrateUrl.secretName }}
+        - name: migrate-postgres
+          secret:
+            secretName: {{ $migrateUrl.secretName }}
+            defaultMode: 0440
+            items:
+              - key: {{ $migrateUrl.key }}
+                path: {{ $migrateUrl.key }}
         {{- end }}
         {{- with $.Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

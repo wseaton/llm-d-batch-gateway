@@ -33,7 +33,9 @@ use batch_gateway_core::{
     secret::Secret,
 };
 use batch_gateway_postgres::{
+    batches::schema::{DEFAULT_BATCHES_TABLE, batches_table},
     files::{PostgresFileCatalog, schema::files_table},
+    migrations::{self, SchemaTables},
     pool::{PostgresSettings, SslMode},
 };
 use bytes::Bytes;
@@ -58,7 +60,15 @@ struct Postgres {
 }
 
 impl Postgres {
+    /// A container with the filters' tables migrated.
     async fn start() -> Self {
+        let postgres = Self::unmigrated().await;
+        postgres.migrate().await;
+        postgres
+    }
+
+    /// A container with no tables.
+    async fn unmigrated() -> Self {
         let container = GenericImage::new("postgres", "17-alpine")
             .with_exposed_port(5432.tcp())
             .with_wait_for(WaitFor::message_on_stderr(
@@ -81,6 +91,24 @@ impl Postgres {
             _container: container,
             url,
         }
+    }
+
+    /// Migrate the tables the filters are configured with, as
+    /// `batch-gateway migrate` does.
+    async fn migrate(&self) {
+        let db = PostgresSettings {
+            ssl_mode: SslMode::Disable,
+            ..PostgresSettings::new(Secret::new(self.url.clone()))
+        }
+        .connect()
+        .await
+        .unwrap();
+        let tables = SchemaTables {
+            files: files_table(FILES_TABLE).unwrap(),
+            batches: batches_table(DEFAULT_BATCHES_TABLE).unwrap(),
+        };
+        migrations::apply(&db, &tables).await.unwrap();
+        db.close().await;
     }
 }
 
@@ -1079,6 +1107,48 @@ async fn files_and_batches_are_served_inside_praxis() {
         exposition.names().contains("praxis_http_requests_total"),
         "the filters record into the praxis recorder"
     );
+}
+
+#[tokio::test]
+async fn an_unmigrated_database_answers_503_until_migrated() {
+    let postgres = Postgres::unmigrated().await;
+    let dir = TempDir::new();
+    let praxis = Praxis::start(dir.path(), &postgres.url).await;
+    let list = || async {
+        json_of(
+            praxis
+                .request(Method::GET, "/v1/files", Some("acme"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    };
+    let (status, _headers, body) = list().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["type"], "server_error");
+    assert!(
+        praxis.log_text().contains("batch-gateway migrate"),
+        "{}",
+        praxis.log_text()
+    );
+    let tables: i64 = {
+        let pool = sqlx::PgPool::connect(&postgres.url).await.unwrap();
+        let count = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    };
+    assert_eq!(tables, 0, "the filters run no DDL");
+
+    postgres.migrate().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (status, _headers, body) = list().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

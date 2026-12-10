@@ -22,6 +22,7 @@ use batch_gateway_core::{
         service::FileService as _,
     },
 };
+use batch_gateway_postgres::migrations::{self, SchemaCheckError};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use serde::Deserialize;
@@ -106,7 +107,7 @@ fn settings(yaml: &str, env: &[(&str, &str)]) -> (SharedSettings, Tenancy) {
 }
 
 /// Start the services, retrying while the fresh container still refuses
-/// connections.
+/// connections: the start is refused until the tables are migrated.
 async fn start(settings: &SharedSettings) -> ServiceSet {
     let mut started = ServiceSet::start(&settings.services).await;
     for _ in 0..60 {
@@ -116,7 +117,22 @@ async fn start(settings: &SharedSettings) -> ServiceSet {
         tokio::time::sleep(Duration::from_millis(250)).await;
         started = ServiceSet::start(&settings.services).await;
     }
-    started.unwrap()
+    let Err(error) = started else {
+        panic!("an unmigrated database must be refused");
+    };
+    assert!(
+        matches!(
+            error,
+            ServiceSetError::Schema(SchemaCheckError::NotMigrated { .. })
+        ),
+        "{error:?}"
+    );
+    let db = settings.services.postgres.connect().await.unwrap();
+    migrations::apply(&db, &settings.services.tables)
+        .await
+        .unwrap();
+    db.close().await;
+    ServiceSet::start(&settings.services).await.unwrap()
 }
 
 #[tokio::test]

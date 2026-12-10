@@ -1266,7 +1266,7 @@ tracing:
             ["Authorization"]
         );
         assert_eq!(validated.shared.services.file_service.reap_batch_size, 50);
-        assert_eq!(validated.shared.services.files_table.as_str(), "f");
+        assert_eq!(validated.shared.services.tables.files.as_str(), "f");
         assert_eq!(config.logging.format, LogFormat::Text);
         assert_eq!(config.tracing.service_name, "gw");
         assert_eq!(

@@ -52,6 +52,7 @@ use batch_gateway_postgres::{
         worker::PostgresWorkerCatalog,
     },
     files::{PostgresFileCatalog, schema::files_table},
+    migrations::{self, SchemaTables},
     pool::{Database, PostgresSettings, SslMode},
 };
 use batch_gateway_worker::{
@@ -471,14 +472,15 @@ impl Gateway {
         let store =
             ObjectStoreFileStore::local(store_dir.path(), Duration::from_secs(3_600)).unwrap();
         let spill = store.object_store();
-        let file_catalog = PostgresFileCatalog::new(
-            db.clone(),
-            files_table("files").unwrap(),
-            1 << 34,
-            store.identity(),
-        )
-        .await
-        .unwrap();
+        let tables = SchemaTables {
+            files: files_table("files").unwrap(),
+            batches: batches_table("batches").unwrap(),
+        };
+        migrations::apply(&db, &tables).await.unwrap();
+        let file_catalog =
+            PostgresFileCatalog::new(db.clone(), tables.files, 1 << 34, store.identity())
+                .await
+                .unwrap();
         let files = DefaultFileService::new(
             file_catalog,
             store,
@@ -514,16 +516,18 @@ impl Gateway {
         }
     }
 
-    /// A scenario with its own batches table and result route.
+    /// A scenario with its own batches table and result route. Its tables
+    /// are migrated as a pair whose files table it leaves unused: every
+    /// scenario keeps its files in the gateway's.
     pub async fn scenario(&self, name: &str, transport: &Transport) -> Scenario<'_> {
         let n = self.tables.fetch_add(1, Ordering::Relaxed);
-        let table = batches_table(&format!("batches_{name}_{n}")).unwrap();
-        let batches = PostgresBatchCatalog::new(self.db.clone(), table.clone())
-            .await
-            .unwrap();
-        let catalog = PostgresWorkerCatalog::new(self.db.clone(), table)
-            .await
-            .unwrap();
+        let tables = SchemaTables {
+            files: files_table(&format!("files_{name}_{n}")).unwrap(),
+            batches: batches_table(&format!("batches_{name}_{n}")).unwrap(),
+        };
+        migrations::apply(&self.db, &tables).await.unwrap();
+        let batches = PostgresBatchCatalog::new(self.db.clone(), tables.batches.clone());
+        let catalog = PostgresWorkerCatalog::new(self.db.clone(), tables.batches);
         let service = DefaultBatchService::new(
             batches.clone(),
             self.files.clone(),

@@ -7,6 +7,8 @@
 #   api     go-apiserver   | rust-gateway  (roles: [api])
 #   worker  go-processor   | rust-worker   (roles: [worker])
 #   gc      go-gc          | rust-gc       (roles: [gc])
+# rust-migrate applies the Rust schema migrations once before the Rust roles
+# start; the Go services create their schema themselves.
 
 x-api-limits: &api-limits
   cpus: 2
@@ -36,6 +38,8 @@ x-rust-role: &rust-role
     redis:
       condition: service_healthy
     s3-init:
+      condition: service_completed_successfully
+    rust-migrate:
       condition: service_completed_successfully
 
 services:
@@ -68,6 +72,14 @@ services:
   go-gc:
     <<: *gc-limits
     image: ${BENCH_GO_IMAGE:?set by bench/run.sh}
+
+  rust-migrate:
+    image: ${BENCH_RUST_IMAGE:?set by bench/run.sh}
+    pull_policy: missing
+    environment:
+      RUST_LOG: ${BENCH_RUST_LOG:-info}
+    volumes:
+      - ./bench/config/rust/api.yaml:/etc/batch-gateway/config.yaml:ro
 
   rust-gateway:
     <<: *api-limits

@@ -250,11 +250,11 @@ sealing: {enabled: false}
         );
         assert_eq!(settings.services.file_service, file_service);
         assert_eq!(
-            settings.services.files_table.to_string(),
+            settings.services.tables.files.to_string(),
             "batch_gateway_files"
         );
         assert_eq!(
-            settings.services.batches_table.to_string(),
+            settings.services.tables.batches.to_string(),
             "batch_gateway_batches"
         );
         assert_eq!(
@@ -324,8 +324,8 @@ sealing: {enabled: false}
         assert_eq!(settings.limits.request_timeout, Duration::from_secs(5));
         assert_eq!(settings.limits.max_json_body_bytes, 2048);
         assert_eq!(settings.limits.upload_body_limit, 1024);
-        assert_eq!(settings.services.files_table.to_string(), "f_table");
-        assert_eq!(settings.services.batches_table.to_string(), "b_table");
+        assert_eq!(settings.services.tables.files.to_string(), "f_table");
+        assert_eq!(settings.services.tables.batches.to_string(), "b_table");
         assert_eq!(settings.services.tenant_quota_bytes, 5000);
         assert_eq!(settings.services.file_service.max_file_bytes, 1000);
         assert_eq!(settings.services.postgres.max_connections, 3);

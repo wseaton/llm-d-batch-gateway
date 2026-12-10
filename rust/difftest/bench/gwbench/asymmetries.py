@@ -140,6 +140,14 @@ CLUSTER_ASYMMETRIES: list[dict[str, str]] = [
         ),
     },
     {
+        "topic": "Schema creation",
+        "detail": (
+            "Go creates its schema when a process starts. Rust processes run no DDL: `batch-gateway migrate` "
+            "runs first (a one-shot container locally, an initContainer in the cluster), so Rust's cold starts "
+            "measure the schema version check, not schema creation."
+        ),
+    },
+    {
         "topic": "Dispatch concurrency",
         "detail": (
             "The Go processor caps in-flight requests per endpoint at 10 and globally at 100 (shipped defaults, "

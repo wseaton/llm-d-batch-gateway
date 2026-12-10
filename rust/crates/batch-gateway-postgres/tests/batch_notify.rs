@@ -26,7 +26,6 @@ use batch_gateway_core::{
 use batch_gateway_postgres::batches::{
     PostgresBatchCatalog,
     notify::{BatchListener, CANCELLED_CHANNEL, CREATED_CHANNEL, LISTENER_APPLICATION_NAME},
-    schema::batches_table,
     worker::PostgresWorkerCatalog,
 };
 use common::{Postgres, fid, owner};
@@ -54,13 +53,9 @@ fn new_batch(n: u32, owner: &StateOwner) -> NewBatch {
 }
 
 async fn catalogs(pg: &Postgres) -> (PostgresBatchCatalog, PostgresWorkerCatalog) {
-    let table = batches_table(&pg.table_name("batches")).unwrap();
-    let catalog = PostgresBatchCatalog::new(pg.db.clone(), table.clone())
-        .await
-        .unwrap();
-    let worker = PostgresWorkerCatalog::new(pg.db.clone(), table)
-        .await
-        .unwrap();
+    let table = pg.migrated("notify").await.batches;
+    let catalog = PostgresBatchCatalog::new(pg.db.clone(), table.clone());
+    let worker = PostgresWorkerCatalog::new(pg.db.clone(), table);
     (catalog, worker)
 }
 

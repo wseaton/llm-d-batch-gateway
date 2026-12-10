@@ -593,6 +593,7 @@ async fn a_gc_only_process_starts_without_sealing_keys() {
     let text = &text[..text.find("sealing:").unwrap()];
     let config = batch_gateway::config::Config::parse(text, common::env).unwrap();
     let validated = config.validate().unwrap();
+    common::migrated(&config).await;
     let running = batch_gateway::app::start(&config, validated).await.unwrap();
     assert!(running.api_address().is_none());
     running.shutdown().await.unwrap();
@@ -805,4 +806,107 @@ fn check_validates_the_configuration_and_exits() {
             .unwrap()
             .contains("load /nonexistent/config.yaml")
     );
+}
+
+/// Run `batch-gateway migrate` with `flags` against `text` and return the
+/// exit code and standard output.
+fn migrate(text: &str, flags: &[&str]) -> (Option<i32>, String) {
+    let output = run_binary(text, &[&["migrate"][..], flags].concat());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    (output.status.code(), stdout)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrate_applies_reports_and_verifies_the_schema() {
+    let postgres = Postgres::start().await;
+    let dir = TempDir::new();
+    let text = config_text(&postgres.url, dir.path(), &Options::default());
+    let pool = sqlx::PgPool::connect(&postgres.url).await.unwrap();
+    let tables = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+
+    for flag in ["--status", "--dry-run", "--verify"] {
+        let (code, stdout) = migrate(&text, &[flag]);
+        assert_eq!(code, Some(3), "{flag}: {stdout}");
+        assert!(
+            stdout.contains("pending 0001 baseline (breaking, transaction)"),
+            "{flag}: {stdout}"
+        );
+        assert!(
+            stdout.contains("pending 0002 ledger_dispatch_order_index (compatible, autocommit)"),
+            "{flag}: {stdout}"
+        );
+        assert!(
+            stdout.contains("schema at none, binary supports 0002: 2 pending"),
+            "{flag}: {stdout}"
+        );
+    }
+    assert_eq!(tables().await, 0, "reports change nothing");
+
+    let (code, stdout) = migrate(&text, &[]);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert_eq!(
+        stdout,
+        "applied 0001 baseline (breaking, transaction)\n\
+         applied 0002 ledger_dispatch_order_index (compatible, autocommit)\n\
+         schema at 0002, binary supports 0002: current\n"
+    );
+    let (code, stdout) = migrate(&text, &[]);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert_eq!(stdout, "schema at 0002, binary supports 0002: current\n");
+
+    let (code, stdout) = migrate(&text, &["--status"]);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("applied 0001 baseline at "), "{stdout}");
+    assert!(stdout.contains("(min compatible 0001)"), "{stdout}");
+    let (code, stdout) = migrate(&text, &["--verify"]);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("every table matches its contract"),
+        "{stdout}"
+    );
+
+    sqlx::raw_sql("ALTER TABLE batch_gateway_batches DROP COLUMN takeovers")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let output = run_binary(&text, &["migrate", "--verify"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("missing columns: takeovers"), "{stderr}");
+    pool.close().await;
+}
+
+#[test]
+fn migrate_fails_without_postgres_and_rejects_conflicting_flags() {
+    let dir = TempDir::new();
+    let text = config_text(
+        "postgres://u:secret@127.0.0.1:1/x",
+        dir.path(),
+        &Options::default(),
+    )
+    .replace(
+        "ssl_mode: disable",
+        "ssl_mode: disable\n  acquire_timeout: 1",
+    );
+    let output = run_binary(&text, &["migrate"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("connect to postgres"), "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
+
+    for args in [
+        &["migrate", "--dry-run", "--verify"][..],
+        &["migrate", "--status", "--verify"],
+        &["--check", "migrate"],
+    ] {
+        let output = run_binary(&text, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+    }
 }

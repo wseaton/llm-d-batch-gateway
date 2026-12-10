@@ -69,6 +69,7 @@ class Side:
     database: str
     bucket: str
     image: str
+    migrate: str | None
 
 
 SIDES: dict[SideName, Side] = {
@@ -85,6 +86,7 @@ SIDES: dict[SideName, Side] = {
         database="go_gateway",
         bucket="go-gateway",
         image=PINNED_IMAGES["go"][1],
+        migrate=None,
     ),
     SideName.RUST: Side(
         name=SideName.RUST,
@@ -99,6 +101,7 @@ SIDES: dict[SideName, Side] = {
         database="rust_gateway",
         bucket="rust-gateway",
         image=PINNED_IMAGES["rust"][1],
+        migrate="rust-migrate",
     ),
 }
 
@@ -202,9 +205,17 @@ class Stack:
         )
 
     def reset_database(self, database: str) -> None:
-        """Drop and recreate `database`, so the next start creates the schema."""
+        """Drop and recreate `database` empty; see `migrate` for the Rust schema."""
         self.psql(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)")
         self.psql(f"CREATE DATABASE {database}")
+
+    def migrate(self, side: Side) -> None:
+        """Run the side's one-shot schema migration container again, waiting for it to exit 0.
+
+        The Go side creates its schema when it starts; the Rust roles refuse an unmigrated database.
+        """
+        if side.migrate is not None:
+            sh(["docker", "start", "--attach", self.container(side.migrate)], timeout=120)
 
     def reset_state(self) -> None:
         """Give both sides empty databases, buckets and queues, then restart every gateway container."""
@@ -213,6 +224,7 @@ class Stack:
         self.stop(*gateways, "llm-d-async")
         for side in SIDES.values():
             self.reset_database(side.database)
+            self.migrate(side)
             self.purge_bucket(side.bucket)
         sh(["docker", "exec", self.container("redis"), "redis-cli", "FLUSHALL"])
         self.start("llm-d-async", *(side.services[Role.API] for side in SIDES.values()))

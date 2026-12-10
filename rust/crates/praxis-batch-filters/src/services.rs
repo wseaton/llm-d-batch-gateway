@@ -113,8 +113,8 @@ impl Services {
             .api_over(self.sealer.clone(), files)
             .map_err(StartError::Services)?;
         tracing::info!(
-            files = %self.settings.files_table,
-            batches = %self.settings.batches_table,
+            files = %self.settings.tables.files,
+            batches = %self.settings.tables.batches,
             "batch gateway services started"
         );
         instrumentation::register();

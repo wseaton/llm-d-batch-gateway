@@ -18,8 +18,8 @@ use batch_gateway_core::{
 use batch_gateway_postgres::{
     batches::PostgresBatchCatalog,
     files::{FileCatalogInitError, PostgresFileCatalog},
+    migrations::{self, SchemaCheckError},
     pool::{Database, PoolError},
-    schema::SchemaError,
 };
 
 use crate::sections::{ServiceSettings, StoreConfig};
@@ -36,12 +36,12 @@ pub enum ServiceSetError {
     /// The cloud byte store could not be built.
     #[error("build the object store client")]
     CloudStore(#[source] CloudStoreError),
+    /// The schema is not migrated to a version this binary serves.
+    #[error(transparent)]
+    Schema(SchemaCheckError),
     /// The file catalog could not be opened.
     #[error("open the file catalog")]
     FileCatalog(#[source] FileCatalogInitError),
-    /// The batch catalog could not be opened.
-    #[error("open the batch catalog")]
-    BatchCatalog(#[source] SchemaError),
     /// The Files service settings are invalid.
     #[error("configure the files service")]
     FileService(#[source] FileServiceConfigError),
@@ -60,8 +60,8 @@ pub type PostgresBatches<S> = DefaultBatchService<PostgresBatchCatalog, Postgres
 /// The operations over [`PostgresFiles`] and [`PostgresBatches`].
 pub type PostgresApi<S> = Api<PostgresFiles<S>, PostgresBatches<S>>;
 
-/// A connected Postgres pool, the byte store, the initialized file and
-/// batch catalogs, and the Files service.
+/// A connected Postgres pool, the byte store, the file and batch catalogs
+/// over a migrated schema, and the Files service.
 pub struct ServiceSet {
     /// The metadata database.
     pub db: Database,
@@ -82,8 +82,9 @@ pub struct ServiceSet {
 }
 
 impl ServiceSet {
-    /// Connect to Postgres, open the byte store and the catalogs, applying
-    /// their schemas, and build the Files service.
+    /// Connect to Postgres, check that the schema is migrated to a version
+    /// this binary serves, open the byte store and the catalogs, and build
+    /// the Files service. Runs no DDL.
     ///
     /// # Errors
     ///
@@ -94,18 +95,19 @@ impl ServiceSet {
             .connect()
             .await
             .map_err(ServiceSetError::Postgres)?;
+        migrations::check(&db, &settings.tables)
+            .await
+            .map_err(ServiceSetError::Schema)?;
         let store = open_store(settings)?;
         let file_catalog = PostgresFileCatalog::new(
             db.clone(),
-            settings.files_table.clone(),
+            settings.tables.files.clone(),
             settings.tenant_quota_bytes,
             store.identity(),
         )
         .await
         .map_err(ServiceSetError::FileCatalog)?;
-        let batch_catalog = PostgresBatchCatalog::new(db.clone(), settings.batches_table.clone())
-            .await
-            .map_err(ServiceSetError::BatchCatalog)?;
+        let batch_catalog = PostgresBatchCatalog::new(db.clone(), settings.tables.batches.clone());
         let files = DefaultFileService::new(
             file_catalog.clone(),
             store.clone(),

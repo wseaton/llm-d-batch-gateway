@@ -24,8 +24,10 @@ METHOD = (
     "polls) and records the wall clock time of each first 200. Once the poller is running, the API "
     "container is started with `docker start`. Startup time is that first-200 time minus the container's "
     "State.StartedAt, both read from the VM clock, so it covers process start to serving and excludes "
-    "the runtime's container setup. Cold: the side's database is dropped and recreated first, so the schema "
-    "is created during startup. Warm: the schema is present. Worker and gc containers of both sides are "
+    "the runtime's container setup. Cold: the side's database is dropped and recreated first; Go creates its "
+    "schema during startup, while Rust's one-shot `batch-gateway migrate` container creates it before the API "
+    "container starts (untimed), as the chart's initContainer does, so Rust's cold start includes only the "
+    "schema version check. Warm: the schema is present. Worker and gc containers of both sides are "
     "stopped during this phase; sides alternate first position each repetition."
 ).format(image=K6_IMAGE)
 
@@ -105,6 +107,7 @@ def start_once(stack: Stack, side: Side, mode: Mode, rep: int) -> StartSample:
     stack.stop(service)
     if mode is Mode.COLD:
         stack.reset_database(side.database)
+        stack.migrate(side)
     poller = start_poller(side)
     try:
         stack.start(service)

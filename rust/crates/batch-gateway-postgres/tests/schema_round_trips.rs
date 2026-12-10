@@ -1,6 +1,6 @@
-//! Round trips of a warm start against a real Postgres: with every schema
-//! already in place, a gateway running the api and worker roles opens its
-//! file, batch and worker catalogs in a fixed number of client requests,
+//! Round trips of a warm start against a real Postgres: with the tables
+//! migrated, a gateway running the api and worker roles checks the schema
+//! version and opens its catalogs in a fixed number of client requests,
 //! counted by a TCP relay in front of the server.
 
 #![allow(
@@ -23,10 +23,9 @@ use std::{
 
 use batch_gateway_core::secret::Secret;
 use batch_gateway_postgres::{
-    batches::{PostgresBatchCatalog, schema::batches_table, worker::PostgresWorkerCatalog},
-    files::{PostgresFileCatalog, schema::files_table},
+    files::PostgresFileCatalog,
+    migrations::{self, SchemaTables},
     pool::{Database, PostgresSettings, SslMode},
-    schema::TableName,
 };
 use common::{Postgres, test_store};
 use sqlx::postgres::PgConnectOptions;
@@ -37,7 +36,7 @@ use tokio::{
 };
 
 /// Client requests of a warm start of the api and worker roles.
-const WARM_START_ROUND_TRIPS: u64 = 43;
+const WARM_START_ROUND_TRIPS: u64 = 6;
 
 /// A TCP relay to Postgres that counts client requests: bursts of bytes
 /// from the client sent after the server last answered.
@@ -119,26 +118,26 @@ async fn forward(
     let _ = to.shutdown().await;
 }
 
-/// Open the catalogs over `db` as a gateway with the api and worker roles
-/// does at startup.
-async fn open_catalogs(db: &Database, files: &TableName, batches: &TableName) {
-    PostgresFileCatalog::new(db.clone(), files.clone(), u64::MAX >> 1, &test_store())
-        .await
-        .unwrap();
-    PostgresBatchCatalog::new(db.clone(), batches.clone())
-        .await
-        .unwrap();
-    PostgresWorkerCatalog::new(db.clone(), batches.clone())
-        .await
-        .unwrap();
+/// Check the schema version and open the file catalog over `db` as a
+/// gateway with the api and worker roles does at startup; the batch and
+/// worker catalogs open without a request.
+async fn open_catalogs(db: &Database, tables: &SchemaTables) {
+    migrations::check(db, tables).await.unwrap();
+    PostgresFileCatalog::new(
+        db.clone(),
+        tables.files.clone(),
+        u64::MAX >> 1,
+        &test_store(),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warm_start_takes_a_fixed_number_of_round_trips() {
     let postgres = Postgres::start().await;
-    let files = files_table(&postgres.table_name("files")).unwrap();
-    let batches = batches_table(&postgres.table_name("batches")).unwrap();
-    open_catalogs(&postgres.db, &files, &batches).await;
+    let tables = postgres.migrated("warm").await;
+    open_catalogs(&postgres.db, &tables).await;
 
     let options: PgConnectOptions = postgres.url.parse().unwrap();
     let relay = Relay::start(format!("{}:{}", options.get_host(), options.get_port())).await;
@@ -154,6 +153,6 @@ async fn a_warm_start_takes_a_fixed_number_of_round_trips() {
     .unwrap();
     relay.take();
 
-    open_catalogs(&db, &files, &batches).await;
+    open_catalogs(&db, &tables).await;
     assert_eq!(relay.take(), WARM_START_ROUND_TRIPS);
 }

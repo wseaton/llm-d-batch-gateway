@@ -4,8 +4,9 @@
 #
 #   praxis-ai.sh build   copy a praxis-ai checkout, add this crate, build praxis-ai
 #   praxis-ai.sh test    build, then run tests/praxis_e2e.rs against the binary
-#   praxis-ai.sh serve   build, then serve on PRAXIS_E2E_PORT over a Postgres container, for difftest;
-#                        one warm-up request starts the services so /metrics is not empty
+#   praxis-ai.sh serve   build, then serve on PRAXIS_E2E_PORT over a Postgres container migrated by
+#                        `batch-gateway migrate`, for difftest; one warm-up request starts the
+#                        services so /metrics is not empty
 #   praxis-ai.sh clean   delete PRAXIS_AI_WORK
 #
 # Environment:
@@ -87,6 +88,19 @@ serve_entry() {
 EOF
 }
 
+migrate_config() {
+    local pg_port=$1
+    cat <<EOF
+roles: [gc]
+postgres:
+  url: "postgres://postgres:postgres@127.0.0.1:$pg_port/postgres"
+  ssl_mode: disable
+store:
+  filesystem:
+    root: "$work/serve-store"
+EOF
+}
+
 serve_config() {
     local port=$1 pg_port=$2 admin_host=$3
     cat <<EOF
@@ -128,6 +142,8 @@ serve() {
     until docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do
         sleep 0.5
     done
+    migrate_config "$pg_port" >"$work/migrate.yaml"
+    (cd "$rust_dir" && cargo run --quiet -p batch-gateway -- --config "$work/migrate.yaml" migrate)
     serve_config "$port" "$pg_port" "$admin_host" >"$work/serve.yaml"
     "$work/target/debug/praxis-ai" -c "$work/serve.yaml" &
     local praxis=$!

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Praxis Contributors
 
-//! Schema initialization shared by every catalog: validated table names, the
-//! initialization lock, idempotent DDL, table contract checks and the schema
-//! version stamp.
+//! Schema building blocks shared by every catalog: validated table names,
+//! table contract checks and the server version check.
 
 use std::{collections::BTreeMap, fmt};
 
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Row as _, Transaction, types::Json};
+use sqlx::{PgConnection, Row as _, types::Json};
 
 /// Postgres truncates identifiers longer than this many bytes.
 pub const POSTGRES_MAX_IDENTIFIER_LEN: usize = 63;
@@ -87,7 +86,7 @@ impl fmt::Display for TableName {
     }
 }
 
-/// Schema initialization failed.
+/// A table name is invalid, or the schema does not match its contract.
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
     /// A configured table name is not a safe identifier.
@@ -101,8 +100,8 @@ pub enum SchemaError {
     /// A statement failed.
     #[error("schema statement failed")]
     Database(#[source] sqlx::Error),
-    /// An existing table does not match the contract; explicit repair needed.
-    #[error("schema validation failed: {0}; database recreation required")]
+    /// An existing table does not match its contract; explicit repair needed.
+    #[error("schema validation failed: {0}")]
     Incompatible(String),
     /// The server is older than [`MIN_SERVER_VERSION_NUM`].
     #[error(
@@ -111,16 +110,6 @@ pub enum SchemaError {
     UnsupportedServer {
         /// The server's `server_version_num`.
         version_num: i32,
-    },
-    /// The stored schema version differs from the one this code writes.
-    #[error("schema version mismatch in `{table}`: stored {stored}, expected {expected}")]
-    VersionMismatch {
-        /// The version table.
-        table: String,
-        /// The stored version.
-        stored: i64,
-        /// The version this code writes.
-        expected: i64,
     },
 }
 
@@ -135,47 +124,15 @@ pub(crate) struct ExpectedTable {
     pub(crate) unique_indexes: &'static [&'static [&'static str]],
 }
 
-/// Open the initialization transaction, take the schema lock, so that
-/// concurrent processes initialize one at a time, and check the server
-/// version.
-pub(crate) async fn begin_initialization(
-    pool: &PgPool,
-) -> Result<Transaction<'_, Postgres>, SchemaError> {
-    let mut tx = pool.begin().await.map_err(SchemaError::Database)?;
-    let row = sqlx::raw_sql(
-        "SET LOCAL lock_timeout = '30s'; \
-         SELECT current_setting('server_version_num') FROM pg_advisory_xact_lock(\
-         hashtext('batch-gateway-schema-init'), hashtext(current_schema()))",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(SchemaError::Database)?;
-    let version_num: String = row.try_get(0).map_err(SchemaError::Database)?;
-    check_server_version(&version_num)?;
-    Ok(tx)
-}
-
 /// Reject a `server_version_num` older than [`MIN_SERVER_VERSION_NUM`] or
 /// one that does not parse.
-fn check_server_version(version_num: &str) -> Result<(), SchemaError> {
+pub(crate) fn check_server_version(version_num: &str) -> Result<(), SchemaError> {
     let parsed = version_num.trim().parse::<i32>().unwrap_or(0);
     if parsed < MIN_SERVER_VERSION_NUM {
         return Err(SchemaError::UnsupportedServer {
             version_num: parsed,
         });
     }
-    Ok(())
-}
-
-/// Run DDL statements in order, in one round trip.
-pub(crate) async fn run_ddl(
-    connection: &mut PgConnection,
-    ddl: &[String],
-) -> Result<(), SchemaError> {
-    sqlx::raw_sql(AssertSqlSafe(ddl.join(";\n")))
-        .execute(&mut *connection)
-        .await
-        .map_err(SchemaError::Database)?;
     Ok(())
 }
 
@@ -210,9 +167,12 @@ FROM unnest($1::name[]) WITH ORDINALITY AS r(name, ord) ORDER BY r.ord";
 /// Compare existing tables against their contracts in one query.
 pub(crate) async fn validate_tables(
     connection: &mut PgConnection,
-    tables: &[(&str, ExpectedTable)],
+    tables: &[(String, ExpectedTable)],
 ) -> Result<(), SchemaError> {
-    let names: Vec<&str> = tables.iter().map(|(table, _expected)| *table).collect();
+    let names: Vec<&str> = tables
+        .iter()
+        .map(|(table, _expected)| table.as_str())
+        .collect();
     let rows = sqlx::query(TABLE_SHAPES)
         .bind(&names)
         .fetch_all(&mut *connection)
@@ -288,38 +248,6 @@ fn table_deviations(
         }
     }
     errors
-}
-
-/// The version stamped in `version_table`, if any.
-pub(crate) async fn stored_schema_version(
-    connection: &mut PgConnection,
-    version_table: &str,
-) -> Result<Option<i64>, SchemaError> {
-    sqlx::raw_sql(AssertSqlSafe(format!(
-        "SELECT version FROM {version_table}"
-    )))
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(SchemaError::Database)?
-    .map(|row| row.try_get(0))
-    .transpose()
-    .map_err(SchemaError::Database)
-}
-
-/// Stamp `version` in an empty `version_table`.
-pub(crate) async fn stamp_schema_version(
-    connection: &mut PgConnection,
-    version_table: &str,
-    version: i64,
-) -> Result<(), SchemaError> {
-    sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {version_table} (version) VALUES ($1) ON CONFLICT (version) DO NOTHING"
-    )))
-    .bind(version)
-    .execute(connection)
-    .await
-    .map_err(SchemaError::Database)?;
-    Ok(())
 }
 
 #[cfg(test)]
