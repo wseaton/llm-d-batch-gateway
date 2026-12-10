@@ -27,6 +27,11 @@ URLs. Each waits for an idle pool first:
 * ttl-expire: a batch whose completion window ends while lines are queued
   ends expired with consistent counts and files.
 
+fairness, priority and the ttl scenarios size their batches from the pool's
+throughput, measured once per line length by a burst of concurrent
+interactive requests on an idle pool, so each creates its condition on faster
+or slower hardware.
+
 Writes a JSON report with wall times, per-status counts and each scenario's
 measurements; exits 1 when any scenario fails. Measurements that depend on
 timing name their tolerance in the report.
@@ -36,7 +41,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import secrets
 import statistics
 import sys
@@ -47,6 +54,7 @@ import urllib.request
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -74,6 +82,9 @@ QUEUE_WAIT = "llm_d_epp_flow_control_request_queue_duration_seconds"
 FLOW_OUTCOMES = "llm_d_epp_flow_control_requests_total"
 SATURATION = "llm_d_epp_flow_control_pool_saturation"
 RUNNING = "llm_d_epp_request_running"
+PRIORITY_BACKLOG = 20
+PRIORITY_MARGIN = 1.5
+TTL_EXPIRE_MARGIN = 2.0
 
 
 @dataclass(frozen=True)
@@ -99,17 +110,18 @@ class Settings:
     inference_url: str | None
     async_metrics_url: str | None
     idle_timeout: float
+    throughput_requests: int
+    async_concurrency: int
     trace_lines: int
     saturation_lines: int
-    fairness_lines: int
-    fairness_small_lines: int
-    fairness_backlog: int
+    fairness_large_seconds: float
+    fairness_small_seconds: float
     fairness_round_robin_min: float
     fairness_strict_max: float
-    priority_lines: int
     priority_requests: int
     priority_factor: float
-    ttl_lines: int
+    queue_ttl: float
+    ttl_retry_seconds: float
     ttl_window: str
 
     def identity_headers(self, tenant: str) -> dict[str, str]:
@@ -552,12 +564,46 @@ class Gateway:
         return [parse_line(raw) for raw in text.splitlines() if raw.strip()]
 
 
+@dataclass(frozen=True)
+class Throughput:
+    """How fast the saturated pool served a burst of identical interactive requests."""
+
+    max_tokens: int
+    requests: int
+    seconds: float
+    highest_queued: float
+
+    def lines_per_second(self) -> float:
+        """Requests served per second."""
+        return self.requests / self.seconds
+
+    def lines_for(self, seconds: float) -> int:
+        """Lines of `max_tokens` tokens that keep the pool busy for `seconds`."""
+        return math.ceil(self.lines_per_second() * seconds)
+
+    def report(self) -> dict[str, object]:
+        """The measurement as written to the report."""
+        return {**asdict(self), "lines_per_second": round(self.lines_per_second(), 3)}
+
+
 class Env:
-    """Settings, tenants and observation endpoints shared by the scenarios."""
+    """Settings, tenants, observation endpoints and pool measurements shared by the scenarios."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.gateways: list[Gateway] = []
+        self.throughputs: dict[int, Throughput] = {}
+
+    def throughput(self, outcome: Outcome, max_tokens: int) -> Throughput:
+        """The pool's throughput for lines of `max_tokens` tokens, measured on an idle pool the first time
+        a scenario asks; recorded in `outcome`."""
+        measured = self.throughputs.get(max_tokens)
+        if measured is None:
+            self.wait_idle(outcome)
+            measured = measure_throughput(self, max_tokens)
+            self.throughputs[max_tokens] = measured
+        outcome.measurements[f"throughput_{max_tokens}_tokens"] = measured.report()
+        return measured
 
     def tenant(self) -> Gateway:
         """A gateway client for a fresh tenant."""
@@ -666,11 +712,12 @@ def check_input_order(outcome: Outcome, expected: list[str], lines: list[ResultL
     outcome.check(order == sorted(order), f"{what} lines are not in input order")
 
 
-def check_completed_body(outcome: Outcome, line: ResultLine, model: str) -> None:
-    """A 200 chat completion with token usage."""
+def check_completed_body(outcome: Outcome, line: ResultLine, served: str) -> None:
+    """A 200 chat completion with token usage, answered by model `served`. vLLM names its first
+    --served-model-name in every response, including those to a request for one of its aliases."""
     outcome.check(line.status_code == 200, f"{line.custom_id}: status {line.status_code}")
     outcome.check(line.body_object == "chat.completion", f"{line.custom_id}: body object {line.body_object}")
-    outcome.check(line.body_model == model, f"{line.custom_id}: body model {line.body_model}")
+    outcome.check(line.body_model == served, f"{line.custom_id}: body model {line.body_model}, not {served}")
     outcome.check(bool(line.response_request_id), f"{line.custom_id}: empty response request_id")
     usage = line.usage
     outcome.check(usage is not None, f"{line.custom_id}: no usage in body")
@@ -686,19 +733,20 @@ def check_completed_body(outcome: Outcome, line: ResultLine, model: str) -> None
 
 
 def run_to_completion(
-    gateway: Gateway, outcome: Outcome, lines: list[str], ids: list[str], model: str
+    gateway: Gateway, outcome: Outcome, lines: list[str], ids: list[str], served: str
 ) -> list[ResultLine]:
-    """Submit `lines`, wait for the batch, record it, and check that every line completed exactly once.
-    Returns the output lines."""
+    """Submit `lines`, wait for the batch, record it, and check that every line completed exactly once,
+    answered by model `served`. Returns the output lines."""
     created = gateway.submit(lines)
     finished = gateway.finish(created.id)
-    return check_all_completed(gateway, outcome, finished, ids, model)
+    return check_all_completed(gateway, outcome, finished, ids, served)
 
 
 def check_all_completed(
-    gateway: Gateway, outcome: Outcome, finished: Batch, ids: list[str], model: str
+    gateway: Gateway, outcome: Outcome, finished: Batch, ids: list[str], served: str
 ) -> list[ResultLine]:
-    """Record a finished batch and check that every line completed exactly once. Returns the output lines."""
+    """Record a finished batch and check that every line completed exactly once, answered by model
+    `served`. Returns the output lines."""
     outcome.tenant = gateway.tenant
     record_batch(outcome, finished)
     output = gateway.lines(finished.output_file_id)
@@ -712,7 +760,7 @@ def check_all_completed(
     outcome.check(not errors, f"{len(errors)} error file lines")
     check_exactly_once(outcome, ids, output)
     for line in output:
-        check_completed_body(outcome, line, model)
+        check_completed_body(outcome, line, served)
     return output
 
 
@@ -1028,20 +1076,29 @@ class Contest:
         return self.small_wait / self.large_wait
 
 
-def contest(env: Env, outcome: Outcome, model: str, label: str) -> Contest:
+@dataclass(frozen=True)
+class ContestSize:
+    """Lines of each batch of a contest, and the large batch's lines queued before the small one is sent."""
+
+    large: int
+    small: int
+    backlog: int
+
+
+def contest(env: Env, outcome: Outcome, model: str, label: str, size: ContestSize) -> Contest:
     """Run a large and a small batch of two tenants with `model`, checking both complete."""
     settings = env.settings
     env.wait_idle(outcome)
     large_tenant = env.tenant()
     small_tenant = env.tenant()
-    large_lines, large_ids = fixed_lines(f"{label}-large", settings.fairness_lines, model, 64)
-    small_lines, small_ids = fixed_lines(f"{label}-small", settings.fairness_small_lines, model, 64)
+    large_lines, large_ids = fixed_lines(f"{label}-large", size.large, model, 64)
+    small_lines, small_ids = fixed_lines(f"{label}-small", size.small, model, 64)
     before = env.epp()
     large = large_tenant.submit(large_lines)
     deadline = time.monotonic() + 300.0
-    while env.epp().total(QUEUE_SIZE, fairness_id=large_tenant.tenant) < settings.fairness_backlog:
+    while env.epp().total(QUEUE_SIZE, fairness_id=large_tenant.tenant) < size.backlog:
         if time.monotonic() >= deadline:
-            raise TimeoutError(f"{label}: the large batch never had {settings.fairness_backlog} lines queued")
+            raise TimeoutError(f"{label}: the large batch never had {size.backlog} lines queued")
         time.sleep(0.5)
     small = small_tenant.submit(small_lines)
     small_done = small_tenant.finish(small.id)
@@ -1049,8 +1106,8 @@ def contest(env: Env, outcome: Outcome, model: str, label: str) -> Contest:
     after = env.epp()
     large_outcome = Outcome(name=f"{label}-large")
     small_outcome = Outcome(name=f"{label}-small")
-    large_output = check_all_completed(large_tenant, large_outcome, large_done, large_ids, model)
-    small_output = check_all_completed(small_tenant, small_outcome, small_done, small_ids, model)
+    large_output = check_all_completed(large_tenant, large_outcome, large_done, large_ids, settings.model)
+    small_output = check_all_completed(small_tenant, small_outcome, small_done, small_ids, settings.model)
     for part in (large_outcome, small_outcome):
         for failure in part.failures:
             outcome.check(False, f"{part.name}: {failure}")
@@ -1070,9 +1127,14 @@ def fairness(env: Env, outcome: Outcome) -> None:
     """Round-robin fairness serves a late small batch interleaved with a large one; the global-strict
     control serves it after."""
     settings = env.settings
-    round_robin = contest(env, outcome, settings.model, "round-robin")
-    strict = contest(env, outcome, STRICT_MODEL, "global-strict")
+    rate = env.throughput(outcome, 64)
+    small = rate.lines_for(settings.fairness_small_seconds)
+    large = min(rate.lines_for(settings.fairness_large_seconds), settings.async_concurrency - small)
+    size = ContestSize(large=large, small=small, backlog=large // 2)
+    round_robin = contest(env, outcome, settings.model, "round-robin", size)
+    strict = contest(env, outcome, STRICT_MODEL, "global-strict", size)
     measured = {
+        "size": asdict(size),
         "round_robin_large_after_small": round(round_robin.large_after_small(), 3),
         "global_strict_large_after_small": round(strict.large_after_small(), 3),
         "round_robin_queue_wait_seconds": {"large": round_robin.large_wait, "small": round_robin.small_wait},
@@ -1080,11 +1142,17 @@ def fairness(env: Env, outcome: Outcome) -> None:
         "round_robin_wait_ratio": round_robin.wait_ratio(),
         "global_strict_wait_ratio": strict.wait_ratio(),
         "tolerance": (
-            "large_after_small is the share of the large batch's lines that reached vLLM after the small "
-            "batch's last line; vLLM stamps `created` in whole seconds and ties count as before. Round-robin "
-            f"must reach {settings.fairness_round_robin_min}, global-strict must stay at or under "
-            f"{settings.fairness_strict_max}. The small batch arrives a few seconds after the large one is "
-            "queued (upload, claim, ingest, llm-d-async poll), so some large lines always go first."
+            f"the large batch is {settings.fairness_large_seconds:g}s and the small one "
+            f"{settings.fairness_small_seconds:g}s of the pool's measured {rate.lines_per_second():.1f} lines/s, "
+            f"together at most the llm-d-async concurrency of {settings.async_concurrency} so every line of "
+            "both waits in the endpoint picker rather than in llm-d-async's earliest-deadline queue; the small "
+            f"one is sent once {size.backlog} large lines are queued. large_after_small is the share "
+            "of the large batch's lines that reached vLLM after the small batch's last line; vLLM stamps "
+            "`created` in whole seconds and ties count as before. Round-robin must reach "
+            f"{settings.fairness_round_robin_min}, global-strict must stay at or under "
+            f"{settings.fairness_strict_max}, and the small-over-large queue wait ratio must be lower under "
+            "round-robin. The small batch arrives a few seconds after the large one is queued (upload, claim, "
+            "ingest, llm-d-async poll), so some large lines always go first."
         ),
     }
     outcome.measurements.update(measured)
@@ -1104,29 +1172,62 @@ def fairness(env: Env, outcome: Outcome) -> None:
     )
 
 
-def interactive_latencies(env: Env, count: int, on_each: Callable[[], None] | None = None) -> list[float]:
-    """Send `count` interactive chat completions to the inference gateway one at a time and return
-    their latencies in seconds."""
-    settings = env.settings
+def inference_client(settings: Settings) -> openai.OpenAI:
+    """A client of the inference gateway that names the interactive objective."""
     url = required(settings.inference_url, "--inference-url")
-    client = openai.OpenAI(
+    return openai.OpenAI(
         base_url=f"{url.rstrip('/')}/v1",
         api_key="e2e",
         default_headers={OBJECTIVE_HEADER: "interactive"},
         max_retries=0,
         timeout=600.0,
     )
+
+
+def interactive(client: openai.OpenAI, model: str, index: int, max_tokens: int) -> None:
+    """One interactive chat completion that generates exactly `max_tokens` tokens."""
+    client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": f"Count upwards from {index}."}],
+        max_tokens=max_tokens,
+        temperature=0,
+        extra_body={"ignore_eos": True},
+    )
+
+
+def measure_throughput(env: Env, max_tokens: int) -> Throughput:
+    """Send --throughput-requests interactive requests of `max_tokens` tokens at once and time them.
+    The endpoint picker must queue some of them, so the pool ran saturated; otherwise ValueError."""
+    settings = env.settings
+    count = settings.throughput_requests
+    client = inference_client(settings)
+    probes: dict[str, Callable[[Metrics], float]] = {
+        "queued": lambda metrics: metrics.total(QUEUE_SIZE, priority=INTERACTIVE_PRIORITY),
+    }
+    try:
+        with Watch(env.epp_url(), probes) as watch, ThreadPoolExecutor(max_workers=count) as pool:
+            started = time.monotonic()
+            list(pool.map(lambda index: interactive(client, settings.model, index, max_tokens), range(count)))
+            seconds = time.monotonic() - started
+    finally:
+        client.close()
+    if watch.highest["queued"] <= 0:
+        raise ValueError(f"{count} concurrent requests never queued in the endpoint picker; raise --throughput-requests")
+    return Throughput(
+        max_tokens=max_tokens, requests=count, seconds=round(seconds, 3), highest_queued=watch.highest["queued"]
+    )
+
+
+def interactive_latencies(env: Env, count: int, on_each: Callable[[], None] | None = None) -> list[float]:
+    """Send `count` interactive chat completions to the inference gateway one at a time and return
+    their latencies in seconds."""
+    settings = env.settings
+    client = inference_client(settings)
     latencies: list[float] = []
     try:
         for index in range(count):
             started = time.monotonic()
-            client.chat.completions.create(
-                model=settings.model,
-                messages=[{"role": "user", "content": f"Count upwards from {index}."}],
-                max_tokens=64,
-                temperature=0,
-                extra_body={"ignore_eos": True},
-            )
+            interactive(client, settings.model, index, 64)
             latencies.append(time.monotonic() - started)
             if on_each is not None:
                 on_each()
@@ -1144,16 +1245,20 @@ def p95(values: list[float]) -> float:
 def priority(env: Env, outcome: Outcome) -> None:
     """Interactive requests are served ahead of the queued lines of a saturating batch."""
     settings = env.settings
+    rate = env.throughput(outcome, 64)
     env.wait_idle(outcome)
     baseline = interactive_latencies(env, 4)
+    baseline_median = statistics.median(baseline)
+    window = settings.priority_requests * settings.priority_factor * baseline_median
+    batch_lines = PRIORITY_BACKLOG + rate.lines_for(PRIORITY_MARGIN * window)
     gateway = env.tenant()
     tenant = gateway.tenant
-    lines, ids = fixed_lines("priority", settings.priority_lines, settings.model, 64)
+    lines, ids = fixed_lines("priority", batch_lines, settings.model, 64)
     created = gateway.submit(lines)
     deadline = time.monotonic() + 300.0
-    while env.epp().total(QUEUE_SIZE, fairness_id=tenant, priority=BATCH_PRIORITY) < 20:
+    while env.epp().total(QUEUE_SIZE, fairness_id=tenant, priority=BATCH_PRIORITY) < PRIORITY_BACKLOG:
         if time.monotonic() >= deadline:
-            raise TimeoutError("the batch never had 20 lines queued in the endpoint picker")
+            raise TimeoutError(f"the batch never had {PRIORITY_BACKLOG} lines queued in the endpoint picker")
         time.sleep(0.5)
 
     backlog: list[float] = []
@@ -1167,13 +1272,13 @@ def priority(env: Env, outcome: Outcome) -> None:
     finished = gateway.finish(created.id)
     check_all_completed(gateway, outcome, finished, ids, settings.model)
 
-    baseline_median = statistics.median(baseline)
     interactive_p95 = p95(latencies)
     batch_wait = mean_queue_wait(before, after, fairness_id=tenant, outcome="Dispatched")
     interactive_wait = mean_queue_wait(before, after, priority=INTERACTIVE_PRIORITY, outcome="Dispatched")
     served = delta(before, after, "llm_d_epp_request_total", priority=INTERACTIVE_PRIORITY)
     outcome.measurements.update(
         {
+            "batch_lines": batch_lines,
             "idle_latencies_seconds": [round(value, 3) for value in baseline],
             "loaded_latencies_seconds": [round(value, 3) for value in latencies],
             "batch_lines_queued_after_each_request": backlog,
@@ -1183,14 +1288,18 @@ def priority(env: Env, outcome: Outcome) -> None:
             "interactive_mean_queue_wait_seconds": interactive_wait,
             "interactive_requests_at_priority_100": served,
             "tolerance": (
-                f"loaded p95 within {settings.priority_factor}x the idle median: an interactive request still "
-                "waits for one running batch line to finish, and decodes alongside seven others"
+                f"the batch is {PRIORITY_BACKLOG} lines plus {PRIORITY_MARGIN:g}x what the pool serves at its "
+                f"measured {rate.lines_per_second():.1f} lines/s in {window:.1f}s, the time "
+                f"{settings.priority_requests} requests take at {settings.priority_factor:g}x the idle median, "
+                "and must still have lines queued after every interactive request. Loaded p95 within "
+                f"{settings.priority_factor:g}x the idle median: an interactive request still waits for one "
+                "running batch line to finish, and decodes alongside the others"
             ),
         }
     )
     outcome.check(
         bool(backlog) and min(backlog) > 0,
-        "the batch backlog drained during the interactive requests; raise --priority-lines",
+        f"the batch backlog of {batch_lines} lines drained during the interactive requests",
     )
     outcome.check(served >= len(latencies), f"{served:.0f} requests scheduled at priority 100")
     outcome.check(
@@ -1206,32 +1315,43 @@ def priority(env: Env, outcome: Outcome) -> None:
 def ttl_retry(env: Env, outcome: Outcome) -> None:
     """Lines whose endpoint picker queue TTL expires are retried by llm-d-async and still complete."""
     settings = env.settings
+    rate = env.throughput(outcome, 128)
+    count = rate.lines_for(settings.ttl_retry_seconds)
     env.wait_idle(outcome)
     gateway = env.tenant()
-    lines, ids = fixed_lines("ttl", settings.ttl_lines, TTL_MODEL, 128)
+    lines, ids = fixed_lines("ttl", count, TTL_MODEL, 128)
     before = env.epp()
     async_before = env.llm_d_async()
-    run_to_completion(gateway, outcome, lines, ids, TTL_MODEL)
+    run_to_completion(gateway, outcome, lines, ids, settings.model)
     after = env.epp()
     expired = delta(before, after, FLOW_OUTCOMES, outcome="EvictedTTL", priority=TTL_PRIORITY)
     outcome.measurements.update(
         {
+            "lines": count,
             "ttl_expired_in_queue": expired,
             "dispatched": delta(before, after, FLOW_OUTCOMES, outcome="Dispatched", priority=TTL_PRIORITY),
             "llm_d_async_counters": counter_deltas(async_before, env.llm_d_async(), "llm_d_async"),
+            "tolerance": (
+                f"the batch is {settings.ttl_retry_seconds:g}s of the pool's measured "
+                f"{rate.lines_per_second():.1f} lines/s against a {settings.queue_ttl:g}s queue TTL; passes "
+                "when the endpoint picker evicted at least one line for TTL and every line still completed"
+            ),
         }
     )
-    outcome.check(expired > 0, "no queued line outlived the 5s TTL; raise --ttl-lines")
+    outcome.check(expired > 0, f"none of {count} lines outlived the {settings.queue_ttl:g}s queue TTL")
 
 
 def ttl_expire(env: Env, outcome: Outcome) -> None:
     """A batch whose completion window ends while its lines wait out queue TTLs ends expired, with
     every line in exactly one file."""
     settings = env.settings
+    rate = env.throughput(outcome, 128)
+    window = window_seconds(settings.ttl_window)
+    count = rate.lines_for(TTL_EXPIRE_MARGIN * window)
     env.wait_idle(outcome)
     gateway = env.tenant()
     outcome.tenant = gateway.tenant
-    lines, ids = fixed_lines("expire", settings.ttl_lines, TTL_MODEL, 128)
+    lines, ids = fixed_lines("expire", count, TTL_MODEL, 128)
     created = gateway.submit(lines, window=settings.ttl_window)
     finished = gateway.finish(created.id)
     record_batch(outcome, finished)
@@ -1242,10 +1362,15 @@ def ttl_expire(env: Env, outcome: Outcome) -> None:
     unfinished = [line for line in output if line.status_code != 200]
     outcome.measurements.update(
         {
+            "lines": count,
             "completed": len(completed),
             "unfinished_responses": dict(Counter(str(line.status_code) for line in unfinished)),
             "expired_errors": len([line for line in errors if line.error_code == "batch_expired"]),
-            "tolerance": "how many lines finish inside the window depends on vLLM throughput and retry timing",
+            "tolerance": (
+                f"the batch is {TTL_EXPIRE_MARGIN:g}x what the pool serves at its measured "
+                f"{rate.lines_per_second():.1f} lines/s in the {window}s window; passes only when lines were "
+                "still unfinished at expiry. How many finish depends on vLLM throughput and retry timing"
+            ),
         }
     )
     outcome.check(finished.status == "expired", f"status {finished.status}")
@@ -1256,7 +1381,7 @@ def ttl_expire(env: Env, outcome: Outcome) -> None:
         == {"total": len(ids), "completed": len(completed), "failed": len(ids) - len(completed)},
         f"request_counts {outcome.request_counts} with {len(completed)} completed lines",
     )
-    outcome.check(len(completed) < len(ids), "every line finished inside the window; lower --ttl-window")
+    outcome.check(len(completed) < len(ids), f"all {count} lines finished inside the {window}s window")
     outcome.check(
         all(line.error_code == "batch_expired" for line in errors),
         f"error codes {outcome.error_codes}",
@@ -1266,7 +1391,15 @@ def ttl_expire(env: Env, outcome: Outcome) -> None:
         f"unfinished response statuses {outcome.measurements['unfinished_responses']}",
     )
     for line in completed:
-        check_completed_body(outcome, line, TTL_MODEL)
+        check_completed_body(outcome, line, settings.model)
+
+
+def window_seconds(window: str) -> int:
+    """Seconds of a completion window such as `30s` or `1h30m`, or ValueError."""
+    if re.fullmatch(r"(?:\d+[hms])+", window) is None:
+        raise ValueError(f"completion window {window!r} is not a sequence of <n>h, <n>m and <n>s")
+    units = {"h": 3600, "m": 60, "s": 1}
+    return sum(int(count) * units[unit] for count, unit in re.findall(r"(\d+)([hms])", window))
 
 
 RUNNERS: dict[str, Callable[[Env, Outcome], None]] = {
@@ -1331,20 +1464,34 @@ def parse_args(argv: list[str]) -> Settings:
     parser.add_argument("--inference-url", help="inference gateway base URL, without /v1")
     parser.add_argument("--async-metrics-url", help="llm-d-async /metrics URL")
     parser.add_argument("--idle-timeout", type=float, default=900.0, help="seconds to wait for an idle pool")
+    parser.add_argument(
+        "--throughput-requests",
+        type=int,
+        default=64,
+        help="concurrent interactive requests of the probe that measures the pool's throughput, well above its slots",
+    )
+    parser.add_argument(
+        "--async-concurrency", type=int, default=256, help="llm-d-async --concurrency of the deployed manifests"
+    )
     parser.add_argument("--trace-lines", type=int, default=4)
     parser.add_argument("--saturation-lines", type=int, default=200)
-    parser.add_argument("--fairness-lines", type=int, default=200, help="lines of the large batch")
-    parser.add_argument("--fairness-small-lines", type=int, default=30, help="lines of the small batch")
     parser.add_argument(
-        "--fairness-backlog", type=int, default=100, help="large-batch lines queued before the small batch"
+        "--fairness-large-seconds", type=float, default=30.0, help="seconds of measured pool throughput in the large batch"
+    )
+    parser.add_argument(
+        "--fairness-small-seconds", type=float, default=3.0, help="seconds of measured pool throughput in the small batch"
     )
     parser.add_argument("--fairness-round-robin-min", type=float, default=0.5)
     parser.add_argument("--fairness-strict-max", type=float, default=0.25)
-    parser.add_argument("--priority-lines", type=int, default=160)
     parser.add_argument("--priority-requests", type=int, default=12)
     parser.add_argument("--priority-factor", type=float, default=3.0)
-    parser.add_argument("--ttl-lines", type=int, default=96)
-    parser.add_argument("--ttl-window", default="60s", help="completion window of the ttl-expire batch")
+    parser.add_argument(
+        "--queue-ttl", type=float, default=5.0, help="queue TTL of the batch-ttl objective's band, in seconds"
+    )
+    parser.add_argument(
+        "--ttl-retry-seconds", type=float, default=15.0, help="seconds of measured pool throughput in the ttl-retry batch"
+    )
+    parser.add_argument("--ttl-window", default="30s", help="completion window of the ttl-expire batch")
     args = parser.parse_args(argv)
     variant = str(args.variant)
     default = GATEWAY_SCENARIOS + BASE_SCENARIOS if variant == "gateway" else BASE_SCENARIOS
@@ -1368,17 +1515,18 @@ def parse_args(argv: list[str]) -> Settings:
         inference_url=optional_str(args.inference_url),
         async_metrics_url=optional_str(args.async_metrics_url),
         idle_timeout=float(args.idle_timeout),
+        throughput_requests=int(args.throughput_requests),
+        async_concurrency=int(args.async_concurrency),
         trace_lines=int(args.trace_lines),
         saturation_lines=int(args.saturation_lines),
-        fairness_lines=int(args.fairness_lines),
-        fairness_small_lines=int(args.fairness_small_lines),
-        fairness_backlog=int(args.fairness_backlog),
+        fairness_large_seconds=float(args.fairness_large_seconds),
+        fairness_small_seconds=float(args.fairness_small_seconds),
         fairness_round_robin_min=float(args.fairness_round_robin_min),
         fairness_strict_max=float(args.fairness_strict_max),
-        priority_lines=int(args.priority_lines),
         priority_requests=int(args.priority_requests),
         priority_factor=float(args.priority_factor),
-        ttl_lines=int(args.ttl_lines),
+        queue_ttl=float(args.queue_ttl),
+        ttl_retry_seconds=float(args.ttl_retry_seconds),
         ttl_window=str(args.ttl_window),
     )
 

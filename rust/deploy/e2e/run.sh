@@ -7,7 +7,7 @@
 #   run.sh deploy   --context C --namespace N --transport redis|sql --image REF [--variant direct|gateway] [--pull-secret-from NS/NAME]
 #   run.sh render   --namespace N --transport redis|sql [--variant direct|gateway] [--image REF]
 #   run.sh status   --context C --namespace N
-#   run.sh test     --context C --namespace N [--variant direct|gateway] [--local-port P] [--report PATH] [--lines N] [--skip-sdk]
+#   run.sh test     --context C --namespace N [--variant direct|gateway] [--local-port P] [--report PATH] [--lines N] [--scenario NAME]... [--skip-sdk]
 #   run.sh teardown --context C --namespace N
 #   run.sh delete-namespace --context C --namespace N
 #
@@ -15,6 +15,7 @@
 # The gateway variant sends it through an Istio Gateway and the llm-d-router
 # endpoint picker with flow control (release e2e-router), with Jaeger and span
 # export on every hop; deploying one variant removes the other's pieces.
+# test runs every scenario of the variant unless --scenario names some.
 # render prints every manifest deploy would apply, without a cluster. build
 # pushes the image and prints its digest-pinned ref on the last stdout line.
 # teardown deletes vLLM first so the GPU is released, then everything else the
@@ -57,6 +58,7 @@ pull_secret_from=""
 local_port="18000"
 report="$rust_root/target/e2e/report.json"
 lines="300"
+scenarios=()
 skip_sdk="false"
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -71,6 +73,7 @@ while [[ $# -gt 0 ]]; do
         --local-port) local_port="${2:-}"; shift 2 ;;
         --report) report="${2:-}"; shift 2 ;;
         --lines) lines="${2:-}"; shift 2 ;;
+        --scenario) scenarios+=(--scenario "${2:-}"); shift 2 ;;
         --skip-sdk) skip_sdk="true"; shift ;;
         *) usage ;;
     esac
@@ -277,6 +280,10 @@ forward_pids=()
 # until GET $4 on it answers.
 forward() {
     local target="$1" remote="$2" local_port="$3" probe="$4"
+    if curl -s -o /dev/null "http://127.0.0.1:$local_port/"; then
+        echo "127.0.0.1:$local_port already answers; pick another --local-port" >&2
+        exit 1
+    fi
     printf '+ kubectl --context %s --namespace %s port-forward %s %s:%s\n' \
         "$context" "$namespace" "$target" "$local_port" "$remote" >&2
     kubectl --context "$context" --namespace "$namespace" \
@@ -328,7 +335,11 @@ cmd_test() {
 
     say "port-forward service $release-api to $base_url"
     forward "service/$release-api" 8000 "$local_port" /health
+    if [[ "$report" != /* ]]; then
+        report="$PWD/$report"
+    fi
     local acceptance_args=(--base-url "$base_url" --report "$report" --lines "$lines" --variant "$variant")
+    acceptance_args+=(${scenarios[@]+"${scenarios[@]}"})
     if [[ "$variant" == "gateway" ]]; then
         check_gateway_path
         say "port-forward jaeger, the endpoint picker metrics, the inference gateway and llm-d-async metrics"
