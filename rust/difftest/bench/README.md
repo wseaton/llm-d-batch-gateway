@@ -207,6 +207,17 @@ the metrics mapping (`rust/docs/metrics.md`) and the real-hardware acceptance re
 `--real-model K8S_RESULTS_JSON` reports the real-model measurement of an earlier cluster run when the
 `--cluster` run skipped that phase; the section names the run and Rust image it came from, and
 `{{cluster.real_model...}}` references resolve to it.
+`--before K8S_RESULTS_JSON` adds a Rust before and after chart for `upload_small` and `batch_create`
+against an earlier cluster run. A run stopped in the api phase works too: its summary is rebuilt
+from the finished per-run records in `raw/api/`.
+
+The page leads with headline tiles (Go and Rust, plus the ratio) and two charts, then the
+conclusions, then one chart per topic. API charts switch between concurrency levels; p99 is one
+small chart per operation on its own scale. Each series has its own fill (solid Go, striped Rust,
+dotted Rust with `compat: go`) and a direct value label, and hovering a bar shows the range and n.
+Every full table, the methodology, environment and per-run data sit in collapsed sections under
+their chart. End-to-end runs show as a pass/fail grid: the first image given to `--e2e` is
+expanded, each older image collapses to one line.
 
 ### Conclusions
 
@@ -229,7 +240,7 @@ file does not exist. It takes the Markdown subset the report renders: `##` headi
 The root is `local` (the positional results.json of a local run) or `cluster` (the k8s run). The
 rest is the JSON path in results.json; `name[key=value,...]` picks the one row of a list whose
 fields match. A summary object resolves to its median. The format follows the nearest key with a
-unit, as the tables do: `_bytes` in MiB, `_ms` and latency quantiles in ms, `_s` in seconds,
+unit, as the tables do: keys ending in `_bytes` or `memory` or containing `_bytes_` in MiB, `_ms` and latency quantiles in ms, `_s` in seconds,
 `_rps` and `_per_s` as rates, `_percent` as percent, `_cores` with two decimals;
 `| mib|ms|s|rate|percent|int|cores|raw` overrides
 it. Any reference that does not resolve to exactly one number fails the build, listing every bad

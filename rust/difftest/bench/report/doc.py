@@ -99,7 +99,16 @@ class Raw:
     markdown: str = ""
 
 
-type Block = Heading | Para | Bullets | Table | Raw
+@dataclass(frozen=True)
+class Details:
+    """Blocks collapsed under a one-line summary; open by default only when `open`."""
+
+    summary: str
+    blocks: list[Block]
+    open: bool = False
+
+
+type Block = Heading | Para | Bullets | Table | Raw | Details
 
 
 @dataclass
@@ -122,7 +131,13 @@ def md_cell(text: str) -> str:
 def to_markdown(doc: Document) -> str:
     """The document as GitHub-flavored Markdown; charts are left out, their tables stay."""
     out = [f"# {doc.title}", ""]
-    for block in doc.blocks:
+    markdown_blocks(doc.blocks, out)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def markdown_blocks(blocks: list[Block], out: list[str]) -> None:
+    """Append `blocks` as Markdown; a Details block becomes its summary in bold followed by its blocks."""
+    for block in blocks:
         match block:
             case Heading(level=level, text=text):
                 out += ["#" * (level + 1) + " " + text, ""]
@@ -140,13 +155,20 @@ def to_markdown(doc: Document) -> str:
             case Raw(markdown=markdown):
                 if markdown:
                     out += [markdown, ""]
-    return "\n".join(out).rstrip() + "\n"
+            case Details(summary=summary, blocks=inner):
+                out += [f"**{summary}**", ""]
+                markdown_blocks(inner, out)
 
 
 def to_html_blocks(doc: Document) -> str:
     """The document body as HTML."""
+    return html_blocks(doc.blocks)
+
+
+def html_blocks(blocks: list[Block]) -> str:
+    """`blocks` as HTML."""
     out = []
-    for block in doc.blocks:
+    for block in blocks:
         match block:
             case Heading(level=level, text=text, anchor=anchor):
                 tag = f"h{min(6, level + 1)}"
@@ -165,4 +187,7 @@ def to_html_blocks(doc: Document) -> str:
                 out.append(f'<div class="scroll"><table{cls}>{cap}<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>')
             case Raw(html=html):
                 out.append(html)
+            case Details(summary=summary, blocks=inner, open=is_open):
+                attribute = " open" if is_open else ""
+                out.append(f"<details{attribute}><summary>{escape(summary)}</summary>{html_blocks(inner)}</details>")
     return "\n".join(out)

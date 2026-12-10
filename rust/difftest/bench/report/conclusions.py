@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from report.doc import Document, Heading, J, Raw
+from report.markdown import inline
 from report.markdown import to_html as markdown_to_html
 from report.sections import mib, ms, rate, seconds
 
@@ -32,7 +33,7 @@ class ConclusionsError(Exception):
 def unit_format(keys: list[str]) -> Callable[[float], str]:
     """The table format for a value reached through `keys`, from the nearest key with a unit."""
     for key in reversed(keys):
-        if key.endswith("_bytes"):
+        if key.endswith("_bytes") or "_bytes_" in key or key.endswith("memory"):
             return FORMATS["mib"]
         if key.endswith("_ms") or key == "latency_ms" or key in ("p50", "p90", "p99"):
             return FORMATS["ms"]
@@ -113,10 +114,29 @@ def substitute(text: str, roots: dict[str, J]) -> str:
 
 
 def conclusions_section(doc: Document, path: Path, local: J, cluster: J) -> None:
-    """The Conclusions section, absent when the file is."""
+    """The Conclusions section, absent when the file is: one card per `##` section of the file."""
     if not path.exists():
         return
     text = substitute(path.read_text(), {"local": local, "cluster": cluster})
     markdown = "\n".join(f"#{line}" if line.startswith("#") else line for line in text.splitlines())
     doc.add(Heading(1, "Conclusions", "conclusions"))
-    doc.add(Raw(markdown_to_html(text, heading_offset=1), markdown))
+    doc.add(Raw(cards(text), markdown))
+
+
+def cards(text: str) -> str:
+    """Text before the first `##` heading as a lead, then each `##` section as a card."""
+    lead: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            sections.append((line[3:].strip(), []))
+        elif sections:
+            sections[-1][1].append(line)
+        else:
+            lead.append(line)
+    html = markdown_to_html("\n".join(lead), heading_offset=1) if any(line.strip() for line in lead) else ""
+    body = "".join(
+        f'<section class="card"><h3>{inline(title)}</h3>{markdown_to_html(chr(10).join(lines), heading_offset=2)}</section>'
+        for title, lines in sections
+    )
+    return html + f'<div class="cards">{body}</div>'

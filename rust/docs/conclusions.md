@@ -1,31 +1,27 @@
 ## What the evidence supports
 
-Cluster size, startup, API and batch numbers come from the final Rust image, commit `4a8b0ffa`. The real-model measurement comes from an earlier cluster run on commit `751c33e2` and was not repeated.
-
-- **Smaller to ship.** Pulling every role is {{cluster.size.registry.rust.pull_bytes_all_roles}} for Rust against {{cluster.size.registry.go.pull_bytes_all_roles}} for Go ({{ratio(cluster.size.registry.go.pull_bytes_all_roles, cluster.size.registry.rust.pull_bytes_all_roles)}}). Rust is one image for three roles; Go is three images.
-- **Ready sooner.** Cold start to the first ready response is {{cluster.startup.results.rust.cold.ready_ms}} for Rust and {{cluster.startup.results.go.cold.ready_ms}} for Go. The two are not measuring the same work: Rust applies its schema in a separate migrate step before the process starts, Go creates its schema inside this window. See [cluster startup](#cluster-startup).
-- **Less memory.** An idle API pod holds {{cluster.api.idle_memory.rust.roles.api}} in Rust and {{cluster.api.idle_memory.go.roles.api}} in Go.
-- **Faster batches when the gateway is the limit.** Against the replay model server, a 1,000 line batch runs at {{cluster.batch.summary[side=rust,lines=1000].lines_per_s}} lines per second in Rust and {{cluster.batch.summary[side=go,lines=1000].lines_per_s}} in Go; at 10,000 lines, {{cluster.batch.summary[side=rust,lines=10000].lines_per_s}} against {{cluster.batch.summary[side=go,lines=10000].lines_per_s}}. Rust claims a new batch on a Postgres notification; Go polls.
-- **No difference when inference is the limit.** On Qwen2.5-32B, 200 lines took {{cluster.real_model.summary[side=rust,lines=200].wall_s}} in Rust and {{cluster.real_model.summary[side=go,lines=200].wall_s}} in Go. The gateway is not where the time goes.
-- **API throughput is mixed.** At concurrency 128 Rust is ahead on file download ({{cluster.api.summary[side=rust,op=file_content,concurrency=128].throughput_rps}} against {{cluster.api.summary[side=go,op=file_content,concurrency=128].throughput_rps}} requests per second) and on batch list ({{cluster.api.summary[side=rust,op=batch_list,concurrency=128].throughput_rps}} against {{cluster.api.summary[side=go,op=batch_list,concurrency=128].throughput_rps}}). Go is ahead on file retrieve ({{cluster.api.summary[side=go,op=file_retrieve,concurrency=128].throughput_rps}} against {{cluster.api.summary[side=rust,op=file_retrieve,concurrency=128].throughput_rps}}), batch create ({{cluster.api.summary[side=go,op=batch_create,concurrency=128].throughput_rps}} against {{cluster.api.summary[side=rust,op=batch_create,concurrency=128].throughput_rps}}) and small uploads ({{cluster.api.summary[side=go,op=upload_small,concurrency=128].throughput_rps}} against {{cluster.api.summary[side=rust,op=upload_small,concurrency=128].throughput_rps}}).
-- **Two defects found by the first cluster run are fixed and re-measured.** File download had a flat 42 ms p99 at every concurrency because accepted connections did not set TCP no-delay; at concurrency 32 the p99 is now {{cluster.api.summary[side=rust,op=file_content,concurrency=32].latency_ms.p99}}. Small uploads were limited to about 550 requests per second by a per-tenant quota lock; they now reach {{cluster.api.summary[side=rust,op=upload_small,concurrency=32].throughput_rps}} at concurrency 32.
-- **Behaviour matches where it is compared.** The differential suite runs the same scenarios against both gateways and compares HTTP transcripts, output files and metrics: 13 scenarios pass with no failures and no stale exceptions. Every accepted difference has a written reason.
-- **It runs on real hardware, on both paths and both transports.** With the final image and a 32B model on two GPUs, the acceptance test passed with llm-d-async calling the model server directly, and through an Istio gateway and the endpoint picker with flow control on, each on the Redis and the SQL transport. The gateway runs show one trace id from the client request through the API, the worker, llm-d-async and the endpoint picker to the model server; saturation that queues instead of failing; per-tenant fairness against a strict-order control run; interactive requests served ahead of queued batch lines; and queue TTL evictions that are retried to completion.
+- **Smaller and quicker to start.** {{cluster.size.registry.rust.pull_bytes_all_roles}} to pull against {{cluster.size.registry.go.pull_bytes_all_roles}}; ready in {{cluster.startup.results.rust.cold.ready_ms}} against {{cluster.startup.results.go.cold.ready_ms}}.
+- **Faster batches when the gateway is the limit.** {{cluster.batch.summary[side=rust,lines=1000].lines_per_s}} lines per second against {{cluster.batch.summary[side=go,lines=1000].lines_per_s}} at 1,000 lines. Rust wakes on a Postgres notification; Go polls.
+- **Equal when inference is the limit.** 200 lines on a 32B model: {{cluster.real_model.summary[side=rust,lines=200].wall_s}} against {{cluster.real_model.summary[side=go,lines=200].wall_s}}.
+- **Faster API under load.** At concurrency 128, batch create runs at {{cluster.api.summary[side=rust,op=batch_create,concurrency=128].throughput_rps}} requests per second against {{cluster.api.summary[side=go,op=batch_create,concurrency=128].throughput_rps}}, and small uploads at {{cluster.api.summary[side=rust,op=upload_small,concurrency=128].throughput_rps}} against {{cluster.api.summary[side=go,op=upload_small,concurrency=128].throughput_rps}} with the tenant quota still a hard limit. Every measured operation is ahead of Go at concurrency 32 and 128.
+- **Same behaviour where compared.** 13 differential scenarios pass with no stale exceptions.
+- **Runs on real hardware.** Direct and through the endpoint picker with flow control, on Redis and SQL, with one trace from client to model server.
 
 ## What was not measured or verified
 
-- **Small uploads still plateau** near 1,400 requests per second for one tenant while Go keeps scaling. The quota reservation is still serialized per tenant.
-- **Batch create and file retrieve are slower than Go at high concurrency**, and batch create is slower than it was on the earlier image. The cause has not been profiled; the create path now stores trace context and sends a notification.
-- **The benchmark shares its nodes.** Other tenants requested CPU and GPUs on the gateway node during the run. Their requests are recorded per phase; their actual use is not.
-- **The local numbers are a quick run** on a laptop virtual machine: one repetition and short windows. Use them for size only.
-- **The gateway path ran on one cluster and one model.** Its pass thresholds come from that pool.
-- **Not verified:** S3 and GCS under the embedded filters, real GCS, Redis Sentinel and Cluster, a worker alongside the embedded filters. See the known gaps document.
+- **Small uploads at low concurrency** are behind Go: {{cluster.api.summary[side=rust,op=upload_small,concurrency=8].throughput_rps}} against {{cluster.api.summary[side=go,op=upload_small,concurrency=8].throughput_rps}} requests per second at concurrency 8.
+- **What each extra feature costs** was not separated. With all of them off (`compat: go`), batch create reaches {{cluster.api.summary[side=rust_go,op=batch_create,concurrency=128].throughput_rps}}.
+- **Batch timings vary widely** between repetitions on the shared cluster.
+- **The cluster is shared.** Other tenants ran on the same nodes.
+- **Real-model numbers** come from an earlier image and were not repeated.
+- **One cluster, one model** for the endpoint picker scenarios.
+- **Not verified:** real GCS, S3 under praxis, Redis Sentinel and Cluster.
 
 ## Costs and constraints
 
-- **One coordination store.** Postgres holds leases, the per-line ledger and quotas. There is no Redis for gateway state, and no synchronous dispatch path: every line goes through llm-d-async.
-- **Migrations are an explicit step.** `batch-gateway migrate` applies them; serving processes run no DDL and refuse to start against a database that is behind. The chart runs it as an init container. There are no down migrations: a release must keep working against the next release's schema.
-- **Deliberate differences from Go** are listed in the known gaps document: a default per-tenant quota, different error-file codes, per-line reporting of invalid input, and near-instant claims through Postgres notifications, which change what a cancel sent right after create returns.
-- **Fairness across tenants depends on llm-d-async concurrency.** The endpoint picker can only order what it holds; a backlog beyond llm-d-async's concurrency waits in its deadline-ordered queue.
-- **Embedded in praxis, uploads are buffered in memory**, and a filter without a path condition makes praxis buffer every request on the chain.
-- **Upstream work is proposed, not merged:** result notifications and unconditional trace propagation in llm-d-async, and per-metric histogram buckets in praxis.
+- **Postgres is the only coordination store**, and dispatch is async only.
+- **Migrations are an explicit step**, with no down migrations.
+- **`compat: go`** turns off the features Go lacks: quota, notifications, trace headers, fairness header.
+- **Three things are always on** for crash safety: delayed file deletion, the per-line ledger, two-phase upload.
+- **Under praxis, uploads are buffered in memory.**
+- **Upstream changes are proposed, not merged.**

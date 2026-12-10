@@ -99,7 +99,7 @@ case "$phase" in
         status=0
         results="$(bench_python gwbench "${args[@]}")" || status=$?
         if [[ -n "$results" && -s "$results" ]]; then
-            bench_python report "$results"
+            bench_python report "$results" || echo "bench: report not written; measurements are in $results, render with run.sh report" >&2
         fi
         exit "$status"
         ;;

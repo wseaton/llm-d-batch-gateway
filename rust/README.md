@@ -81,22 +81,25 @@ Same cluster, same Postgres, same object store, a replaying model server.
 
 ```mermaid
 xychart-beta
-    title "Batch throughput, lines per second (higher is better)"
-    x-axis ["Go 1k lines", "Rust 1k lines", "Go 10k lines", "Rust 10k lines"]
-    y-axis "lines/s" 0 --> 2200
-    bar [431, 1235, 1166, 1978]
+    title "Requests per second at concurrency 128 (higher is better)"
+    x-axis ["create Go", "create Rust", "upload Go", "upload Rust", "list Go", "list Rust"]
+    y-axis "req/s" 0 --> 25000
+    bar [12748, 21328, 3950, 5701, 10712, 22970]
 ```
 
 | | Go | Rust |
 |---|---|---|
-| Image pull, all roles | 64.7 MiB | 24.6 MiB |
-| Cold start to ready | 150 ms | 23 ms |
-| Batch, 1,000 lines | 431 lines/s | 1,235 lines/s |
-| Batch, 10,000 lines | 1,166 lines/s | 1,978 lines/s |
+| Image pull, all roles | 64.7 MiB | 24.7 MiB |
+| Cold start to ready | 149 ms | 20 ms |
+| Idle API pod | 7.9 MiB | 4.4 MiB |
+| Batch, 1,000 lines | 472 lines/s | 825 lines/s |
+| Batch, 10,000 lines | 1,022 lines/s | 1,978 lines/s |
+| Batch create, c=128 | 12,748 req/s | 21,328 req/s |
+| Small upload, c=128 | 3,950 req/s | 5,701 req/s |
 | Real model, 200 lines | 13.0 s | 13.0 s |
 
-When inference is the limit the two are equal. Some API operations are slower than Go under
-load; see [conclusions](docs/conclusions.md) for the full list and what was not measured.
+When inference is the limit the two are equal. See [conclusions](docs/conclusions.md) for what
+was not measured.
 
 `compat: go` turns off the features Go does not have, for a like-for-like comparison
 ([options](docs/operations.md#go-compatibility)).

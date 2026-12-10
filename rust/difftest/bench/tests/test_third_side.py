@@ -14,7 +14,7 @@ from gwbench.common import BENCH_DIR, DIFFTEST_DIR, CommandError, summarize
 from gwbench.env import CONFIG_PAIRS
 from gwbench.stack import IMAGE_SIDES, PORTS, SIDES, Role, SideName, rotated
 from report.conclusions import substitute
-from report.doc import Document, J, Table
+from report.doc import Block, Details, Document, J, Table
 from report.sections import asymmetries_table, at_a_glance
 
 
@@ -183,8 +183,18 @@ def results(sides: tuple[str, ...]) -> J:
 
 
 def tables(doc: Document) -> list[Table]:
-    """The tables of `doc`."""
-    return [block for block in doc.blocks if isinstance(block, Table)]
+    """The tables of `doc`, including those collapsed under a Details block."""
+    found: list[Table] = []
+
+    def walk(blocks: list[Block]) -> None:
+        for block in blocks:
+            if isinstance(block, Table):
+                found.append(block)
+            elif isinstance(block, Details):
+                walk(block.blocks)
+
+    walk(doc.blocks)
+    return found
 
 
 class Report(unittest.TestCase):
@@ -193,7 +203,7 @@ class Report(unittest.TestCase):
     def test_two_sides(self) -> None:
         doc = Document("t")
         at_a_glance(doc, results(("go", "rust")))
-        asymmetries_table(doc, results(("go", "rust")))
+        doc.add(asymmetries_table(results(("go", "rust"))))
         glance, asym = tables(doc)
         self.assertEqual(glance.headers, ["Measure", "Go", "Rust", "Rust / Go"])
         self.assertEqual(glance.rows[0], ["File list, req/s at concurrency 16", "1,000", "2,000", "2.00x"])
@@ -202,7 +212,7 @@ class Report(unittest.TestCase):
     def test_three_sides(self) -> None:
         doc = Document("t")
         at_a_glance(doc, results(("go", "rust", "rust_go")))
-        asymmetries_table(doc, results(("go", "rust", "rust_go")))
+        doc.add(asymmetries_table(results(("go", "rust", "rust_go"))))
         glance, asym = tables(doc)
         self.assertEqual(glance.headers, ["Measure", "Go", "Rust", "Rust / Go", "Rust (compat: go)", "Rust (compat: go) / Go"])
         self.assertEqual(glance.rows[0], ["File list, req/s at concurrency 16", "1,000", "2,000", "2.00x", "3,000", "3.00x"])

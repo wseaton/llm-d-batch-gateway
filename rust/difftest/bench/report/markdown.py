@@ -8,21 +8,21 @@ from html import escape
 INLINE_CODE = re.compile(r"`([^`]+)`")
 BOLD = re.compile(r"\*\*([^*]+)\*\*")
 LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+CODE_SLOT = re.compile(r"\x00(\d+)\x00")
 
 
 def inline(text: str) -> str:
-    """Escape `text` and render code spans, bold and links."""
-    pieces = INLINE_CODE.split(text)
-    out = []
-    for index, piece in enumerate(pieces):
-        if index % 2:
-            out.append(f"<code>{escape(piece)}</code>")
-            continue
-        html = escape(piece)
-        html = BOLD.sub(r"<strong>\1</strong>", html)
-        html = LINK.sub(r'<a href="\2">\1</a>', html)
-        out.append(html)
-    return "".join(out)
+    """Escape `text` and render code spans, bold and links; bold and links may wrap code spans."""
+    codes: list[str] = []
+
+    def slot(match: re.Match[str]) -> str:
+        codes.append(f"<code>{escape(match.group(1))}</code>")
+        return f"\x00{len(codes) - 1}\x00"
+
+    html = escape(INLINE_CODE.sub(slot, text.replace("\x00", "")))
+    html = BOLD.sub(r"<strong>\1</strong>", html)
+    html = LINK.sub(r'<a href="\2">\1</a>', html)
+    return CODE_SLOT.sub(lambda match: codes[int(match.group(1))], html)
 
 
 def table(rows: list[str]) -> str:

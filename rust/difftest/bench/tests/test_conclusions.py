@@ -10,9 +10,14 @@ from report.doc import J
 
 LOCAL = J(
     {
-        "size": {"go": {"image_compressed_bytes": 57_250_000}, "rust": {"image_compressed_bytes": 23_170_000}},
+        "size": {
+            "go": {"image_compressed_bytes": 57_250_000},
+            "rust": {"image_compressed_bytes": 23_170_000},
+            "registry": {"rust": {"pull_bytes_all_roles": 25_801_700}},
+        },
         "startup": {"results": {"rust": {"warm": {"ready_ms": summarize([32.0, 33.0, 34.0])}}}},
         "api": {
+            "idle_memory": {"rust": {"roles": {"api": summarize([4_583_420.0])}}},
             "summary": [
                 {"op": "file_list", "concurrency": 16, "side": "go", "throughput_rps": summarize([12877.0])},
                 {
@@ -42,6 +47,8 @@ class Substitute(unittest.TestCase):
             "{{ ratio(local.size.go.image_compressed_bytes, local.size.rust.image_compressed_bytes) }}": "0.40x",
             "{{local.api.summary[op=file_list,concurrency=16,side=go].throughput_rps | int}}": "12,877",
             "{{local.api.summary[op=file_list,concurrency=16,side=rust].resources.cpu_cores}}": "1.09",
+            "{{local.size.registry.rust.pull_bytes_all_roles}}": "24.6 MiB",
+            "{{local.api.idle_memory.rust.roles.api}}": "4.4 MiB",
         }
         for reference, expected in cases.items():
             with self.subTest(reference=reference):

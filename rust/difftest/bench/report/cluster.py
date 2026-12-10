@@ -2,24 +2,30 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from pathlib import Path
+
+from gwbench.common import Json, summarize
 from report import svg
-from report.doc import J, Document, Heading, Para, Raw, Table
+from report.doc import Block, Document, Heading, J, Para, Raw, Table
 from report.sections import (
     LABELS,
     MEASURED,
     SIDES,
     VARIANT,
-    VARIANT_COLUMNS,
     api_section,
     asymmetries_table,
     batch_section,
-    has_variant,
+    before_after,
+    collapsed,
+    idle_memory,
     mib,
+    mib_label,
     ratio,
-    scaled,
+    series_note,
+    single,
     spread,
     startup_section,
-    stat,
     styles_for,
 )
 
@@ -70,20 +76,14 @@ def tenant_note(results: J) -> str:
 
 
 def header(doc: Document, results: J) -> None:
-    """Heading, caveat, environment, plan, limits and asymmetries."""
+    """Heading and one line on the run; conditions, environment and methodology collapsed."""
     environment = results["environment"]
     run = results["run"]
     doc.add(Heading(1, f"Cluster: {environment['context'].text()} (linux/amd64)", "cluster"))
-    doc.add(Para(
-        "Everything in this part ran on a Kubernetes cluster and is reported on its own: no chart or table here mixes "
-        f"cluster and local numbers. Run {run['id'].text()} ({run['mode'].text()} mode), phases: "
-        f"{', '.join(p.text() for p in run['phases'].arr())}.",
-        "meta",
-    ))
-    doc.add(Para(environment["caveat"].text() + tenant_note(results), "warn"))
+    doc.add(Para(f"Run {run['id'].text()} on shared server hardware, phases {', '.join(p.text() for p in run['phases'].arr())}. {series_note(results)}".strip(), "meta"))
     if results["aborted"].present:
         doc.add(Para(f"The run stopped early: {results['aborted'].text()}", "warn"))
-    doc.add(Heading(2, "Cluster environment", f"{PREFIX}environment"))
+    doc.add(collapsed("Run conditions: shared nodes and other tenants", Para(environment["caveat"].text() + tenant_note(results))))
     placement = environment["placement"]
     rows = [
         ["Kubernetes", environment["kubernetes_version"].text()],
@@ -97,108 +97,85 @@ def header(doc: Document, results: J) -> None:
     if environment["images"][VARIANT].present:
         rows.append([LABELS[VARIANT], environment["images"][VARIANT].text()])
     rows.append(["Bench source commit", environment["source"]["git_commit"].text()[:12]])
-    doc.add(Table(["", ""], rows, numeric=False))
     node_rows = [
         [name, node["instance_type"].text(), node["gpu_class"].text("none"), node["cpu_model"].text(), node["cpu_capacity"].text(), node["memory_capacity"].text(), node["kernel"].text(), node["container_runtime"].text()]
         for name, node in environment["nodes"].members()
     ]
-    doc.add(Table(["Node", "Instance type", "GPU class", "CPU", "CPUs", "Memory", "Kernel", "Runtime"], node_rows, caption="Nodes used", numeric=False))
-    doc.add(Heading(2, "Cluster methodology", f"{PREFIX}methodology"))
-    plan = run["plan"]
-    doc.add(Table(["Plan setting", "Value"], [[key, value.text()] for key, value in plan.members()], numeric=False))
+    doc.add(collapsed("Cluster environment and nodes", Table(["", ""], rows, numeric=False), Table(["Node", "Instance type", "GPU class", "CPU", "CPUs", "Memory", "Kernel", "Runtime"], node_rows, caption="Nodes used", numeric=False)))
     limit_rows = []
     for side in (s for s in MEASURED if results["limits"][s].present):
         for role, spec in results["limits"][side].members():
             resources = spec["resources"]
             limit_rows.append([LABELS[side], role, spec["replicas"].text(), f"{resources['requests']['cpu'].text()} / {resources['requests']['memory'].text()}", f"{resources['limits']['cpu'].text()} / {resources['limits']['memory'].text()}"])
-    doc.add(Table(["Side", "Role", "Replicas", "Requests (CPU / memory)", "Limits (CPU / memory)"], limit_rows, caption="Read from the live workloads", numeric=False))
-    doc.add(Para(environment["resource_method"].text()))
-    doc.add(Heading(3, "Known asymmetries on the cluster", f"{PREFIX}asymmetries"))
-    asymmetries_table(doc, results)
+    doc.add(
+        collapsed(
+            "Cluster methodology and known asymmetries",
+            Table(["Plan setting", "Value"], [[key, value.text()] for key, value in run["plan"].members()], numeric=False),
+            Table(["Side", "Role", "Replicas", "Requests (CPU / memory)", "Limits (CPU / memory)"], limit_rows, caption="Read from the live workloads", numeric=False),
+            Para(environment["resource_method"].text()),
+            asymmetries_table(results),
+        )
+    )
 
 
 def size(doc: Document, results: J) -> None:
-    """Registry sizes."""
+    """Registry sizes: one chart, the per-image table collapsed."""
     registry = results["size"]["registry"]
     if not registry.present:
         return
-    doc.add(Heading(2, "Image size (registry, linux/amd64)", f"{PREFIX}size"))
-    doc.add(Para(results["size"]["method"].text()))
+    doc.add(Heading(2, "Image size", f"{PREFIX}size"))
     rows = []
+    values: dict[tuple[str, str], svg.Stat] = {}
     for side in SIDES:
         for name, image in registry[side]["images"].members():
             rows.append([LABELS[side], name, mib(image["compressed_bytes"].num()), str(len(image["layers"].arr())), image["amd64_manifest"].text()[:19]])
-    doc.add(Table(["Side", "Image", "Compressed", "Layers", "amd64 manifest"], rows, numeric=False))
+            compressed = image["compressed_bytes"].num()
+            if compressed is not None:
+                values[(f"{LABELS[side]}: {name}", LABELS[side])] = single(compressed / 1024**2)
+        total = registry[side]["pull_bytes_all_roles"].num()
+        if total is not None:
+            values[("Every role, distinct layers", LABELS[side])] = single(total / 1024**2)
+    categories = ["Every role, distinct layers", *dict.fromkeys(k[0] for k in values if k[0] != "Every role, distinct layers")]
+    doc.add(Raw(svg.grouped_bars("Compressed bytes to pull, linux/amd64 (MiB, lower is better)", categories, styles_for(values), values, "MiB", mib_label)))
     go, rust = registry["go"]["pull_bytes_all_roles"].num(), registry["rust"]["pull_bytes_all_roles"].num()
-    values = {}
-    for side, value in (("go", go), ("rust", rust)):
-        if value is not None:
-            values[("All roles, distinct layers", LABELS[side])] = svg.Stat(value / 1024**2, value / 1024**2, value / 1024**2)
-    doc.add(Raw(svg.grouped_bars("Compressed bytes to pull every role (MiB)", ["All roles, distinct layers"], styles_for(values), values, "MiB", lambda v: f"{v:.1f}")))
-    doc.add(Table(["Measure", "Go", "Rust", "Rust / Go"], [["Compressed, all roles", mib(go), mib(rust), ratio(go, rust)]]))
+    doc.add(
+        collapsed(
+            "Image size table and method",
+            Table(["Measure", "Go", "Rust", "Rust / Go"], [["Compressed, every role", mib(go), mib(rust), ratio(go, rust)]]),
+            Table(["Side", "Image", "Compressed", "Layers", "amd64 manifest"], rows, numeric=False),
+            Para(results["size"]["method"].text()),
+        )
+    )
 
 
-def memory(doc: Document, results: J) -> None:
-    """Idle working set per pod."""
-    sources = [(label, results[key]["idle_memory"]) for label, key in (("API only (api phase)", "api"), ("All roles (batch phase)", "batch"))]
-    if not any(source.present for _, source in sources):
-        return
-    doc.add(Heading(2, "Idle memory", f"{PREFIX}memory"))
-    variant = has_variant(results)
-    rows = []
-    values: dict[tuple[str, str], svg.Stat] = {}
-    for label, source in sources:
-        if not source.present:
-            continue
-        for role in ("api", "worker", "gc"):
-            go, rust, rust_go = source["go"]["roles"][role], source["rust"]["roles"][role], source[VARIANT]["roles"][role]
-            if not go.present:
-                continue
-            cells = [label, role, go["pods"].text(), spread(go, mib), spread(rust, mib), ratio(go["median"].num(), rust["median"].num())]
-            if variant:
-                cells += [spread(rust_go, mib), ratio(go["median"].num(), rust_go["median"].num())]
-            rows.append(cells)
-            for side, summary in (("go", go), ("rust", rust), (VARIANT, rust_go)):
-                chart = stat(scaled(summary))
-                if chart is not None:
-                    values[(f"{role}, {label.split(' (')[0].lower()}", LABELS[side])] = chart
-    doc.add(Raw(svg.grouped_bars("Idle working set per pod (MiB, cAdvisor)", list(dict.fromkeys(k[0] for k in values)), styles_for(values), values, "MiB", lambda v: f"{v:.1f}")))
-    variant_columns = [f"{VARIANT_COLUMNS[0]} per pod", VARIANT_COLUMNS[1]] if variant else []
-    doc.add(Table(["When", "Role", "Pods per side", "Go per pod", "Rust per pod", "Rust / Go", *variant_columns], rows, caption="Working set after the settle time; median over pods and samples (min to max, n)"))
-
-
-def rollouts(doc: Document, results: J) -> None:
+def rollouts(results: J) -> list[Block]:
     """Kubelet view of startup from rollout restarts."""
     startup = results["startup"]
-    if not startup.present:
-        return
-    doc.add(Para(startup["method"].text()))
     rows = []
     for key, label in (("started_to_ready_s", "Container start to Ready"), ("created_to_ready_s", "Pod created to Ready")):
         go, rust = startup["results"]["go"]["rollout"][key], startup["results"]["rust"]["rollout"][key]
         rows.append([label, spread(go, seconds1), spread(rust, seconds1)])
-    doc.add(Table(["Kubelet view (1 s resolution, probe periods included)", "Go", "Rust"], rows, caption="From `kubectl rollout restart` of each API Deployment"))
+    return [Table(["Kubelet view (1 s resolution, probe periods included)", "Go", "Rust"], rows, caption="From `kubectl rollout restart` of each API Deployment")]
 
 
-def build_cluster(doc: Document, results: J) -> None:
-    """Every cluster section."""
+def build_cluster(doc: Document, results: J, before: J | None = None, before_label: str = "") -> None:
+    """Every cluster section: charts first, tables under each."""
     header(doc, results)
+    batch_section(doc, results, prefix=PREFIX)
+    api_section(doc, results, prefix=PREFIX)
+    if before is not None:
+        before_after(doc, before, results, before_label)
+    idle_memory(doc, results, f"{PREFIX}memory", per_pod=True)
+    startup_section(doc, results, prefix=PREFIX, extra=rollouts(results) if results["startup"].present else [])
     size(doc, results)
-    memory(doc, results)
-    startup_section(doc, results, prefix=PREFIX, level=2)
-    rollouts(doc, results)
-    api_section(doc, results, prefix=PREFIX, level=2)
-    batch_section(doc, results, prefix=PREFIX, level=2, note="Backend: vllm-vcr replay with zero latency, so this measures gateway, queue and dispatch overhead.")
     batch_section(
         doc,
         results,
         prefix=PREFIX,
-        level=2,
         key="real_model",
-        title="Real model (separate measurement)",
-        note="Backend: vLLM serving the real model on GPUs. Inference dominates wall time here; read this as a check that neither gateway is in the way, not as a gateway comparison."
-        + vllm_placement(results)
-        + real_model_origin(results),
+        title="Real model",
+        note="vLLM serving the real model on GPUs: inference dominates, so this checks that neither gateway is in the way.",
+        detail=(vllm_placement(results) + real_model_origin(results)).strip(),
     )
 
 
@@ -240,3 +217,40 @@ def vllm_placement(results: J) -> str:
     if "loadgen" in shared:
         return where + ", the load generator node (the only node with free GPUs), so vLLM's CPU threads shared it with k6; k6 drives one batch at a time here and does little work."
     return where + ", a node with no gateway or load generator pod."
+
+
+def recorded_api_summary(directory: Path) -> list[Json]:
+    """API summary rows (throughput and p99 per op, concurrency and side) from the per-run records in `directory`.
+
+    A run stopped in the api phase writes no summary to results.json; its finished runs are still recorded.
+    """
+    groups: dict[tuple[str, int, str], list[tuple[float, float]]] = defaultdict(list)
+    for path in sorted(directory.glob("*.result.json")):
+        result = J.load(path)["result"]
+        key = result["key"]
+        if result["error"].present or result["throughput_rps"].num() is None:
+            continue
+        groups[(key["op"].text(), int(key["concurrency"].num0()), key["side"].text())].append((result["throughput_rps"].num0(), result["latency_ms"]["p99"].num0()))
+    rows: list[Json] = []
+    for (op, concurrency, side), runs in sorted(groups.items()):
+        rows.append(
+            {
+                "op": op,
+                "concurrency": concurrency,
+                "side": side,
+                "reps": len(runs),
+                "throughput_rps": summarize([rps for rps, _ in runs]),
+                "latency_ms": {"p99": summarize([p99 for _, p99 in runs])},
+            }
+        )
+    return rows
+
+
+def before_run(path: Path) -> tuple[J, str]:
+    """An earlier cluster run for the before and after chart, with its API summary rebuilt from records when absent."""
+    results = J.load(path)
+    if not results["api"]["summary"].arr() and isinstance(results.value, dict):
+        results = J({**results.value, "api": {"summary": recorded_api_summary(path.parent / "raw" / "api")}})
+    image = results["environment"]["images"]["rust"].text()
+    digest = image.split("@sha256:", 1)[1][:8] if "@sha256:" in image else image
+    return results, f"run {results['run']['id'].text()}, image {digest}"
