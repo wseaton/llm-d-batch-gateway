@@ -187,6 +187,20 @@ impl Postgres {
         self.assert_ledger_matches_rows(catalog).await;
     }
 
+    /// Terminate every client session of the database but the one running
+    /// the statement.
+    pub async fn terminate_other_sessions(&self) {
+        let killed: Vec<bool> = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+               AND backend_type = 'client backend'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert!(!killed.is_empty() && killed.iter().all(|ok| *ok));
+    }
+
     /// Wait until a session of this database waits on an advisory lock.
     pub async fn wait_for_advisory_waiter(&self) {
         let waited = tokio::time::timeout(Duration::from_secs(5), async {

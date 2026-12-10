@@ -488,6 +488,22 @@ async fn lapsed_leases_are_taken_over_and_the_old_owner_is_fenced() {
 }
 
 #[tokio::test]
+async fn a_release_right_after_the_server_drops_its_sessions_is_retried() {
+    let h = Harness::new().await;
+    h.create(1, "24h").await;
+    let lease = h.claim(&worker(), 1).await.remove(0).lease;
+    h.pg.terminate_other_sessions().await;
+    h.worker.release(&lease).await.unwrap();
+    assert_eq!(h.row(&bid(1)).await.1, None);
+    assert_eq!(h.row(&bid(1)).await.2, 2, "release bumps the epoch");
+    assert_eq!(
+        h.claim(&worker(), 1).await.remove(0).takeovers,
+        0,
+        "a released batch is no takeover"
+    );
+}
+
+#[tokio::test]
 async fn transitions_are_fenced_on_status() {
     let h = Harness::new().await;
     h.create(1, "24h").await;

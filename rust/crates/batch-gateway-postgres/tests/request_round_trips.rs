@@ -1,8 +1,8 @@
 //! Client requests of the upload and batch create operations against a real
 //! Postgres, counted by a [`Relay`] in front of the server: each operation
-//! takes a fixed number apart from the pings of each pooled connection it
-//! takes, and the reservations of one tenant that arrive while its group is
-//! in flight share one transaction.
+//! takes a fixed number, the reservations of one tenant that arrive while
+//! its group is in flight share one transaction, and a pooled connection is
+//! pinged before use only after it idled.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,6 +26,7 @@ use batch_gateway_core::{
 use batch_gateway_postgres::{
     batches::PostgresBatchCatalog,
     files::{PostgresFileCatalog, QUOTA_LOCK_SQL},
+    pool::PING_IDLE_AFTER,
 };
 use common::{Postgres, completion, fid, new_file, owner, relay::Relay, system_file, test_store};
 use tokio::task::JoinSet;
@@ -64,7 +65,7 @@ fn new_batch(n: u32, owner: &StateOwner) -> NewBatch {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pooled_connection_is_pinged_as_it_is_taken_and_returned() {
+async fn a_pooled_connection_is_pinged_before_use_only_after_idling() {
     let pg = Postgres::start().await;
     let relay = Relay::start(&pg.url).await;
     let db = relay.connect().await;
@@ -75,7 +76,19 @@ async fn a_pooled_connection_is_pinged_as_it_is_taken_and_returned() {
         sqlx::query("SELECT 1").execute(db.pool()).await.unwrap();
     }
     assert_eq!(relay.take(), 3);
-    assert_eq!(relay.take_pings(&db).await, 6);
+    assert_eq!(
+        relay.take_pings(&db).await,
+        3,
+        "one ping as each use returns its connection"
+    );
+    tokio::time::sleep(PING_IDLE_AFTER + Duration::from_millis(100)).await;
+    sqlx::query("SELECT 1").execute(db.pool()).await.unwrap();
+    assert_eq!(relay.take(), 1);
+    assert_eq!(
+        relay.take_pings(&db).await,
+        2,
+        "one before using the idle connection, one as it returns"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

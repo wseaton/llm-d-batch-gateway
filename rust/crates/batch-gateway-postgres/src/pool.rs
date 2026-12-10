@@ -1,11 +1,19 @@
 //! Connection pool setup and redaction of connection secrets from errors.
 
-use std::{fmt, path::PathBuf, time::Duration};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use batch_gateway_core::{files::catalog::CatalogBackendError, secret::Secret};
 use serde::Deserialize;
 use sqlx::{
-    PgPool, Postgres, Transaction,
+    Connection as _, PgPool, Postgres, Transaction,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
@@ -55,6 +63,11 @@ const fn default_acquire_timeout() -> Duration {
 pub(crate) const BEGIN_REQUEST: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
      SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '30s'";
 
+/// How long a pooled connection may sit idle before it is pinged on
+/// acquire. A connection used more recently goes straight to its caller,
+/// unless it has been idle since before the pool last lost a connection.
+pub const PING_IDLE_AFTER: Duration = Duration::from_secs(1);
+
 /// Sets the request-path timeouts as session defaults when a pooled
 /// connection opens, so a request statement run outside a transaction is
 /// bounded like one in [`BEGIN_REQUEST`].
@@ -101,7 +114,11 @@ impl PostgresSettings {
 
     /// Open a connection pool and check that the database answers. Every
     /// pooled connection starts with the request-path lock and statement
-    /// timeouts as session defaults; transactions set their own.
+    /// timeouts as session defaults; transactions set their own. A
+    /// connection is pinged before use when it has been idle for
+    /// [`PING_IDLE_AFTER`] or since before a catalog last saw a connection
+    /// fail, so after a server restart one statement fails, retryably,
+    /// before every idle connection is checked.
     ///
     /// # Errors
     ///
@@ -116,9 +133,24 @@ impl PostgresSettings {
         if let Some(root) = &self.ssl_root_cert {
             options = options.ssl_root_cert(root.as_path());
         }
+        let losses = Arc::new(Losses::new());
         let pool = PgPoolOptions::new()
             .max_connections(self.max_connections)
             .acquire_timeout(self.acquire_timeout)
+            .test_before_acquire(false)
+            .before_acquire({
+                let losses = Arc::clone(&losses);
+                move |connection, metadata| {
+                    let check = metadata.idle_for >= PING_IDLE_AFTER
+                        || losses.idle_since_last(metadata.idle_for);
+                    Box::pin(async move {
+                        if check {
+                            connection.ping().await?;
+                        }
+                        Ok(true)
+                    })
+                }
+            })
             .after_connect(|connection, _metadata| {
                 Box::pin(async move {
                     sqlx::raw_sql(SESSION_DEFAULTS)
@@ -135,6 +167,7 @@ impl PostgresSettings {
         Ok(Database {
             pool,
             redactor: Redactor::new(&self.url),
+            losses,
         })
     }
 }
@@ -147,6 +180,8 @@ pub struct Database {
     pool: PgPool,
     /// Scrubs the connection URL and password from messages.
     redactor: Redactor,
+    /// When a connection of the pool last failed.
+    losses: Arc<Losses>,
 }
 
 impl Database {
@@ -163,7 +198,12 @@ impl Database {
 
     /// A classified catalog error for `error`, with connection secrets
     /// removed from its message.
+    /// A connection failure is recorded, so connections idle since then are
+    /// pinged before their next use.
     pub(crate) fn backend_error(&self, error: &sqlx::Error) -> CatalogBackendError {
+        if is_connection_loss(error) {
+            self.losses.record();
+        }
         CatalogBackendError::new(classify(error), self.redactor.redact(&error.to_string()))
     }
 
@@ -177,6 +217,59 @@ impl Database {
             .begin_with(begin)
             .await
             .map_err(|error| self.backend_error(&error))
+    }
+}
+
+/// Whether `error` means the connection it ran on is gone: an IO, TLS or
+/// protocol failure, a connection exception (SQLSTATE class 08) or a
+/// server shutdown (57P01, 57P02).
+fn is_connection_loss(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+        sqlx::Error::Database(db) => db
+            .code()
+            .is_some_and(|code| code.starts_with("08") || matches!(&*code, "57P01" | "57P02")),
+        _ => false,
+    }
+}
+
+/// The time a pool last lost a connection, as nanoseconds after `origin`
+/// plus one; zero until the first loss.
+#[derive(Debug)]
+struct Losses {
+    /// The reference instant.
+    origin: Instant,
+    /// The last loss.
+    last: AtomicU64,
+}
+
+impl Losses {
+    /// No loss yet.
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+
+    /// Nanoseconds from `origin` to now, plus one.
+    fn now(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    /// Record a loss now.
+    fn record(&self) {
+        self.last.fetch_max(self.now(), Ordering::Relaxed);
+    }
+
+    /// Whether a connection idle for `idle_for` went idle at or before the
+    /// last loss.
+    fn idle_since_last(&self, idle_for: Duration) -> bool {
+        let last = self.last.load(Ordering::Relaxed);
+        let idle_for = u64::try_from(idle_for.as_nanos()).unwrap_or(u64::MAX);
+        last != 0 && self.now().saturating_sub(idle_for) <= last
     }
 }
 
@@ -299,7 +392,7 @@ fn scrub_userinfo(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use batch_gateway_core::secret::Secret;
 
@@ -307,8 +400,8 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
 
     use crate::pool::{
-        Database, PoolError, PostgresSettings, Redactor, SslMode, percent_decode,
-        redact_connection_error, url_password,
+        Database, Losses, PoolError, PostgresSettings, Redactor, SslMode, is_connection_loss,
+        percent_decode, redact_connection_error, url_password,
     };
 
     #[test]
@@ -359,6 +452,7 @@ mod tests {
         let db = Database {
             pool: PgPoolOptions::new().connect_lazy(url.expose()).unwrap(),
             redactor: Redactor::new(&url),
+            losses: Arc::new(Losses::new()),
         };
         let error =
             sqlx::Error::Configuration(format!("bad {} (password hunter2)", url.expose()).into());
@@ -375,6 +469,38 @@ mod tests {
             BackendFailure::Unavailable
         );
         assert!(!format!("{db:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn connection_losses_are_told_from_other_failures() {
+        let io = sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(is_connection_loss(&io));
+        assert!(is_connection_loss(&sqlx::Error::Protocol("eof".into())));
+        assert!(!is_connection_loss(&sqlx::Error::PoolTimedOut));
+        assert!(!is_connection_loss(&sqlx::Error::RowNotFound));
+    }
+
+    #[tokio::test]
+    async fn a_connection_loss_marks_connections_idle_since_before_it() {
+        let losses = Losses::new();
+        assert!(!losses.idle_since_last(Duration::from_secs(3_600)));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        losses.record();
+        assert!(losses.idle_since_last(Duration::from_millis(10)));
+        assert!(!losses.idle_since_last(Duration::ZERO));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(losses.idle_since_last(Duration::from_millis(30)));
+        assert!(!losses.idle_since_last(Duration::from_millis(5)));
+        let url = Secret::new("postgres://h/db");
+        let db = Database {
+            pool: PgPoolOptions::new().connect_lazy(url.expose()).unwrap(),
+            redactor: Redactor::new(&url),
+            losses: Arc::new(Losses::new()),
+        };
+        db.backend_error(&sqlx::Error::RowNotFound);
+        assert!(!db.losses.idle_since_last(Duration::from_secs(3_600)));
+        db.backend_error(&sqlx::Error::Protocol("eof".into()));
+        assert!(db.losses.idle_since_last(Duration::from_millis(1)));
     }
 
     #[test]

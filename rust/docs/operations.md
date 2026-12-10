@@ -359,6 +359,20 @@ Transport requirements:
   the session defaults may not reach the server connection that runs a statement. Retryable failures (serialization, lock timeouts, cancelled statements,
   failover) get up to three attempts on the API path; the worker retries with backoff
   within `step_retry_budget_ms`.
+- Pooled connections: one used within the last second goes to its caller without a check,
+  as in pgxpool; one idle longer is pinged first and replaced if dead. Every connection is
+  pinged as it returns to the pool, which also completes the rollback of an abandoned
+  transaction.
+- After a Postgres restart or failover, or a restart of a pooler in front of it, a statement
+  that lands on a connection used in the last second fails with a retryable error and that
+  connection is closed. The failure marks every connection idle since then for a check before
+  its next use, so a process sees about one such failure per pool, not one per connection.
+  What it costs depends on the caller: an API request retries on another connection; a worker
+  step, a lease renewal or a claim runs again at its next interval; a lease release on
+  shutdown retries; a gc sweep or a readiness probe fails once and runs again on its next
+  pass; result checkpoints are left unacknowledged and redelivered. Startup and `migrate` run
+  on a connection they have just opened and exit on a failure, for their supervisor to
+  restart.
 - `ssl_mode` defaults to `verify-full`: give `ssl_root_cert` for a private CA, or lower the mode.
 
 ### Storage quota ledger

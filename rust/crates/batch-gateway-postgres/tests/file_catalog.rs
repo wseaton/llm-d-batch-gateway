@@ -20,7 +20,7 @@ use batch_gateway_core::{
             FileCompletion,
         },
         contracts::FilePurpose,
-        model::{FileId, FileListQuery, FilePage},
+        model::{FileId, FileInfo, FileListQuery, FilePage},
         store::{FileStore as _, StoreIdentity, object_store_adapter::ObjectStoreFileStore},
     },
     pagination::SortOrder,
@@ -30,7 +30,7 @@ use batch_gateway_postgres::{
         FileCatalogInitError, PostgresFileCatalog, QUOTA_LOCK_SQL,
         schema::{files_table, store_binding_table, usage_table},
     },
-    pool::{PostgresSettings, SslMode},
+    pool::{Database, PING_IDLE_AFTER, PostgresSettings, SslMode},
     schema::TableName,
 };
 use common::{Postgres, TempDir, completion, fid, new_file, owner, ready, system_file, test_store};
@@ -1309,12 +1309,12 @@ async fn closed_pool_fails_fast_as_unavailable() {
     assert_eq!(failure(&error), BackendFailure::Unavailable);
 }
 
-#[tokio::test]
-async fn a_dead_pooled_connection_is_replaced_before_use() {
-    let pg = Postgres::start().await;
+/// A catalog over a pool of four connections, all open and idle, with one
+/// ready file of alice.
+async fn warm_pool(pg: &Postgres) -> (Database, PostgresFileCatalog, FileInfo) {
     let db = PostgresSettings {
         ssl_mode: SslMode::Disable,
-        max_connections: 2,
+        max_connections: 4,
         ..PostgresSettings::new(Secret::new(pg.url.clone()))
     }
     .connect()
@@ -1324,32 +1324,77 @@ async fn a_dead_pooled_connection_is_replaced_before_use() {
     let c = PostgresFileCatalog::new(db.clone(), table, LIMIT, &test_store())
         .await
         .unwrap();
+    let info = ready(&c, &owner("t1", "alice"), &fid(1), 10, FilePurpose::Batch).await;
+    use_every_connection(&db).await;
+    (db, c, info)
+}
+
+/// Take all four connections of `db` at once and wait until they are back
+/// in the pool, so each was used just now.
+async fn use_every_connection(db: &Database) {
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(db.pool().acquire().await.unwrap());
+    }
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.pool().num_idle() < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_dead_connection_idle_past_the_ping_threshold_is_replaced_before_use() {
+    let pg = Postgres::start().await;
+    let (db, c, info) = warm_pool(&pg).await;
     let a = owner("t1", "alice");
-    let info = ready(&c, &a, &fid(1), 10, FilePurpose::Batch).await;
-    let kill = || async {
-        let killed: Vec<bool> = sqlx::query_scalar(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE datname = current_database() AND pid <> pg_backend_pid() \
-               AND backend_type = 'client backend'",
-        )
-        .fetch_all(&pg.pool)
-        .await
-        .unwrap();
-        assert!(!killed.is_empty() && killed.iter().all(|ok| *ok));
-    };
-    for round in 0..5 {
-        kill().await;
+    for round in 0..2 {
+        pg.terminate_other_sessions().await;
+        tokio::time::sleep(PING_IDLE_AFTER + Duration::from_millis(100)).await;
         assert!(
             c.claim_cleanup(LONG, 10).await.unwrap().is_empty(),
             "round {round}: an unretried sweep gets a live connection"
         );
-        kill().await;
+        pg.terminate_other_sessions().await;
+        tokio::time::sleep(PING_IDLE_AFTER + Duration::from_millis(100)).await;
+        assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 0);
+        pg.terminate_other_sessions().await;
+        tokio::time::sleep(PING_IDLE_AFTER + Duration::from_millis(100)).await;
+        assert_eq!(c.fail_abandoned_uploads(10).await.unwrap(), 0);
         assert_eq!(
             c.get_ready(&a, &fid(1)).await.unwrap().unwrap().info,
             info,
             "round {round}"
         );
-        kill().await;
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_recently_used_dead_connection_fails_once_and_retried_operations_recover() {
+    let pg = Postgres::start().await;
+    let (db, c, info) = warm_pool(&pg).await;
+    let a = owner("t1", "alice");
+    for round in 0..3 {
+        use_every_connection(&db).await;
+        pg.terminate_other_sessions().await;
+        let error = c.claim_cleanup(LONG, 10).await.unwrap_err();
+        assert_eq!(failure(&error), BackendFailure::Retryable, "round {round}");
+        assert!(
+            c.claim_cleanup(LONG, 10).await.unwrap().is_empty(),
+            "round {round}: after one failure every connection idle since is checked"
+        );
+        assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 0);
+        pg.terminate_other_sessions().await;
+        assert_eq!(
+            c.get_ready(&a, &fid(1)).await.unwrap().unwrap().info,
+            info,
+            "round {round}: a retried read recovers"
+        );
+        pg.terminate_other_sessions().await;
         assert_eq!(
             c.list_ready(&a, &query(SortOrder::Asc, 10))
                 .await
@@ -1358,9 +1403,16 @@ async fn a_dead_pooled_connection_is_replaced_before_use() {
             std::slice::from_ref(&info),
             "round {round}"
         );
-        kill().await;
-        assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 0);
+        pg.terminate_other_sessions().await;
+        assert_eq!(
+            c.create_pending(&new_file(&fid(10 + round), &a, 1))
+                .await
+                .unwrap(),
+            1,
+            "round {round}: a retried reservation recovers"
+        );
     }
+    pg.assert_within_quota(&c, LIMIT).await;
     db.close().await;
 }
 

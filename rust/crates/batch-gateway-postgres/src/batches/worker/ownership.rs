@@ -24,7 +24,7 @@ use crate::{
         worker::{PostgresWorkerCatalog, storable},
     },
     files::{to_i64, to_u64},
-    retry::invalid,
+    retry::{invalid, with_retry},
 };
 
 /// Assignments that end ownership and drop the sealed headers.
@@ -202,13 +202,26 @@ pub(crate) async fn renew(
     })
 }
 
-/// Give up ownership, bumping the epoch.
+/// Give up ownership, bumping the epoch; retried while it fails
+/// retryably. A retry after a release that committed without an answer
+/// finds the epoch moved and returns [`OwnershipError::Lost`].
 pub(crate) async fn release(
     c: &PostgresWorkerCatalog,
     lease: &BatchLease,
 ) -> Result<(), OwnershipError> {
-    let backend = |e: sqlx::Error| OwnershipError::Backend(c.backend_error(&e));
-    let mut tx = c.begin().await.map_err(OwnershipError::Backend)?;
+    match with_retry(|| release_once(c, lease)).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(OwnershipError::Lost),
+        Err(error) => Err(OwnershipError::Backend(error)),
+    }
+}
+
+/// One attempt to release the lease; whether it was still held.
+async fn release_once(
+    c: &PostgresWorkerCatalog,
+    lease: &BatchLease,
+) -> Result<bool, CatalogBackendError> {
+    let mut tx = c.begin().await?;
     let released = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {} SET worker_id = NULL, lease_expires_at = NULL, epoch = epoch + 1 \
          WHERE id = $1 AND worker_id = $2 AND epoch = $3",
@@ -216,17 +229,13 @@ pub(crate) async fn release(
     )))
     .bind(lease.batch.as_str())
     .bind(lease.worker.as_str())
-    .bind(epoch(lease).map_err(OwnershipError::Backend)?)
+    .bind(epoch(lease)?)
     .execute(&mut *tx)
     .await
-    .map_err(backend)?
+    .map_err(|e| c.backend_error(&e))?
     .rows_affected();
-    tx.commit().await.map_err(backend)?;
-    if released == 1 {
-        Ok(())
-    } else {
-        Err(OwnershipError::Lost)
-    }
+    tx.commit().await.map_err(|e| c.backend_error(&e))?;
+    Ok(released == 1)
 }
 
 /// The `errors` array of a failed batch.
