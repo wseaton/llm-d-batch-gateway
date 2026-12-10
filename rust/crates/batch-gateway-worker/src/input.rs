@@ -279,8 +279,8 @@ struct RawLine<'a> {
 #[derive(Deserialize)]
 struct BodyFields<'a> {
     /// `model`, any JSON value.
-    #[serde(default)]
-    model: Option<serde_json::Value>,
+    #[serde(borrow, default)]
+    model: Option<&'a RawValue>,
     /// `stream`, any JSON value.
     #[serde(borrow, default)]
     stream: Option<&'a RawValue>,
@@ -293,8 +293,8 @@ struct BodyFields<'a> {
 #[derive(Deserialize)]
 struct Message<'a> {
     /// `role`.
-    #[serde(default)]
-    role: Option<String>,
+    #[serde(borrow, default)]
+    role: Option<std::borrow::Cow<'a, str>>,
     /// `content`, any JSON value.
     #[serde(borrow, default)]
     content: Option<&'a RawValue>,
@@ -302,13 +302,13 @@ struct Message<'a> {
 
 /// One part of an array message content.
 #[derive(Deserialize)]
-struct ContentPart {
+struct ContentPart<'a> {
     /// `type`.
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
+    #[serde(borrow, default, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
     /// `text`.
-    #[serde(default)]
-    text: Option<String>,
+    #[serde(borrow, default)]
+    text: Option<std::borrow::Cow<'a, str>>,
 }
 
 /// A valid request line.
@@ -324,42 +324,72 @@ pub(crate) struct ValidLine {
 
 /// The text of a message `content`: a string, or the concatenated `text`
 /// of the `text` parts of an array. Anything else has no text.
-fn message_text(content: Option<&RawValue>) -> String {
+fn message_text(content: Option<&RawValue>) -> std::borrow::Cow<'_, str> {
     let Some(content) = content else {
-        return String::new();
+        return std::borrow::Cow::Borrowed("");
     };
-    if let Ok(text) = serde_json::from_str::<String>(content.get()) {
+    if let Ok(text) = serde_json::from_str::<std::borrow::Cow<'_, str>>(content.get()) {
         return text;
     }
-    serde_json::from_str::<Vec<ContentPart>>(content.get())
+    serde_json::from_str::<Vec<ContentPart<'_>>>(content.get())
         .map(|parts| {
-            parts
-                .into_iter()
-                .filter(|part| part.kind.as_deref() == Some("text"))
-                .filter_map(|part| part.text)
-                .collect()
+            let mut joined = String::new();
+            for part in parts {
+                if part.kind.as_deref() == Some("text")
+                    && let Some(text) = part.text
+                {
+                    joined.push_str(&text);
+                }
+            }
+            std::borrow::Cow::Owned(joined)
         })
-        .unwrap_or_default()
+        .unwrap_or(std::borrow::Cow::Borrowed(""))
 }
 
 /// The hash of the first `system` message with non-empty text, or
 /// [`PrefixHash::NONE`].
 fn prefix_hash(messages: Option<&RawValue>) -> PrefixHash {
+    struct FirstSystemHash(PrefixHash);
+
+    impl<'de> serde::Deserialize<'de> for FirstSystemHash {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct SeqVisitor;
+            impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+                type Value = FirstSystemHash;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a sequence of messages")
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<FirstSystemHash, A::Error> {
+                    let mut found = None;
+                    while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                        if found.is_none()
+                            && let Ok(message) = serde_json::from_str::<Message<'_>>(raw.get())
+                            && message.role.as_deref() == Some("system")
+                        {
+                            let text = message_text(message.content);
+                            if !text.is_empty() {
+                                found = Some(PrefixHash::of(&text));
+                            }
+                        }
+                    }
+                    Ok(FirstSystemHash(found.unwrap_or(PrefixHash::NONE)))
+                }
+            }
+            d.deserialize_seq(SeqVisitor)
+        }
+    }
+
     messages
-        .and_then(|messages| serde_json::from_str::<Vec<Message<'_>>>(messages.get()).ok())
-        .and_then(|messages| {
-            messages
-                .into_iter()
-                .filter(|message| message.role.as_deref() == Some("system"))
-                .map(|message| message_text(message.content))
-                .find(|text| !text.is_empty())
-        })
-        .map_or(PrefixHash::NONE, |text| PrefixHash::of(&text))
+        .and_then(|messages| serde_json::from_str::<FirstSystemHash>(messages.get()).ok())
+        .map_or(PrefixHash::NONE, |found| found.0)
 }
 
-/// A JSON string value, if `raw` is one.
-fn string(raw: Option<&RawValue>) -> Option<String> {
-    raw.and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+/// A JSON string value, if `raw` is one, borrowing when unescaped.
+fn str_value(raw: Option<&RawValue>) -> Option<std::borrow::Cow<'_, str>> {
+    raw.and_then(|raw| serde_json::from_str::<std::borrow::Cow<'_, str>>(raw.get()).ok())
 }
 
 /// Check a request line against the batch endpoint.
@@ -375,21 +405,22 @@ pub(crate) fn validate(bytes: &[u8], endpoint: &Endpoint) -> Result<ValidLine, L
     }
     let line: RawLine<'_> =
         serde_json::from_slice(bytes).map_err(|error| not_object(format!(": {error}")))?;
-    let custom_id = string(line.custom_id)
+    let custom_id = str_value(line.custom_id)
         .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+        .map(std::borrow::Cow::into_owned)
         .ok_or_else(|| {
             LineError::new(
                 LineErrorCode::InvalidCustomId,
                 "custom_id must be a non-empty string without control characters",
             )
         })?;
-    if string(line.method).as_deref() != Some("POST") {
+    if str_value(line.method).as_deref() != Some("POST") {
         return Err(LineError::new(
             LineErrorCode::InvalidMethod,
             "method must be POST",
         ));
     }
-    if string(line.url).as_deref() != Some(endpoint.as_str()) {
+    if str_value(line.url).as_deref() != Some(endpoint.as_str()) {
         return Err(LineError::new(
             LineErrorCode::InvalidUrl,
             format!("url must be the batch endpoint {}", endpoint.as_str()),
@@ -411,10 +442,9 @@ pub(crate) fn validate(bytes: &[u8], endpoint: &Endpoint) -> Result<ValidLine, L
         ));
     }
     let (model, messages) = fields.map_or((None, None), |fields| (fields.model, fields.messages));
-    let model = model.and_then(|model| match model {
-        serde_json::Value::String(model) if !model.is_empty() => Some(model),
-        _ => None,
-    });
+    let model = str_value(model)
+        .filter(|model| !model.is_empty())
+        .map(std::borrow::Cow::into_owned);
     if model
         .as_deref()
         .is_some_and(|model| model.chars().any(char::is_control))

@@ -46,7 +46,7 @@ use batch_gateway_core::{
     files::service::FileServiceError,
 };
 use llm_d_async_producer::{
-    producer::{Producer as _, ProducerError, SubmitOutcome},
+    producer::{ProducerError, SubmitOutcome},
     wire::{Request, RequestId, RequestToken, UnixSeconds},
 };
 use serde_json::value::RawValue;
@@ -125,8 +125,6 @@ struct Ready {
     ordinal: u64,
     /// Ledger request identifier.
     request_id: BatchRequestId,
-    /// The model the line names.
-    model: Option<String>,
     /// Its token.
     token: DispatchToken,
     /// Router queue.
@@ -365,7 +363,7 @@ async fn chunk(
     let Some(mut last) = lines.last().map(DispatchLine::cursor) else {
         return Ok(Next::Stop);
     };
-    let Some(base_headers) = run.headers()?.map(|headers| {
+    let Some(mut base_headers) = run.headers()?.map(|headers| {
         headers
             .iter()
             .map(|(name, value)| (name.to_owned(), value.expose().to_owned()))
@@ -423,8 +421,14 @@ async fn chunk(
     if let Some(trace) = trace::outgoing(&tracing::Span::current(), run.trace_context.as_ref()) {
         trace.insert_into(&mut fields);
     }
+    context
+        .router
+        .apply_tenant_header(run.owner.tenant_id(), &mut base_headers);
+    if settings.trace_context_headers {
+        base_headers.extend(fields.clone());
+    }
     let mut assignments = Vec::new();
-    let mut ready = Vec::new();
+    let mut ready = Vec::with_capacity(selected.len());
     for Selected {
         line,
         route,
@@ -462,19 +466,14 @@ async fn chunk(
             }
         };
         let mut headers = base_headers.clone();
-        context
-            .router
-            .apply_headers(route, run.owner.tenant_id(), &mut headers);
-        if settings.trace_context_headers {
-            headers.extend(fields.clone());
-        }
+        context.router.apply_route_header(route, &mut headers);
+        let id = RequestId::new(line.request_id.as_str()).map_err(StepError::RequestId)?;
         ready.push(Ready {
             ordinal: line.ordinal,
-            request_id: line.request_id.clone(),
-            model: line.model.clone(),
+            request_id: line.request_id,
             queue: route.queue,
             request: Request {
-                id: RequestId::new(line.request_id.as_str()).map_err(StepError::RequestId)?,
+                id,
                 token: wire_token(&token)?,
                 created,
                 deadline: UnixSeconds(run.info.timestamps.expires_at),
@@ -523,8 +522,6 @@ struct ChunkLine {
     token: DispatchToken,
     /// Ledger request identifier.
     request_id: BatchRequestId,
-    /// The model the line names.
-    model: Option<String>,
 }
 
 /// Requests of one queue and the lines they belong to.
@@ -552,7 +549,6 @@ async fn submit(
             ordinal: line.ordinal,
             token: line.token,
             request_id: line.request_id,
-            model: line.model,
         });
     }
     let cache = context.settings.body_cache_bytes;
@@ -591,12 +587,15 @@ async fn submit(
                 ordinal,
                 token,
                 request_id,
-                model,
             } = line;
             match outcomes.next() {
                 Some(SubmitOutcome::Enqueued) => {
-                    run.executions
-                        .submitted(run.id(), request_id, model, submitted_at);
+                    run.executions.submitted(
+                        run.id(),
+                        request_id,
+                        request.model.take(),
+                        submitted_at,
+                    );
                     enqueued.push(Enqueued { ordinal, token });
                     continue;
                 }

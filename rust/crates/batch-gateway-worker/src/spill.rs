@@ -245,13 +245,15 @@ impl SpillStore {
             .list(Some(&dir))
             .map_ok(|meta| meta.location)
             .boxed();
-        let deleted: Vec<Path> = self
+        let deleted = self
             .store
             .delete_stream(locations)
-            .try_filter_map(|path| async move { Ok(Some(path)) })
-            .try_collect()
+            .try_fold(
+                0_u64,
+                |count, _path| async move { Ok(count.saturating_add(1)) },
+            )
             .await?;
-        Ok(u64::try_from(deleted.len()).unwrap_or(u64::MAX))
+        Ok(deleted)
     }
 }
 

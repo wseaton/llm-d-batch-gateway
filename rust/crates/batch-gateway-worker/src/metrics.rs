@@ -175,19 +175,119 @@ impl TokenUsage {
     /// count is negative.
     #[must_use]
     pub fn of(body: &[u8]) -> Option<Self> {
+        #[derive(Default)]
+        struct RawUsage {
+            prompt: Option<f64>,
+            generation: Option<f64>,
+        }
+
+        struct UsageVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UsageVisitor {
+            type Value = Option<RawUsage>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a usage object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut raw = RawUsage::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "prompt_tokens" => {
+                            raw.prompt = map.next_value::<OptNumber>()?.0;
+                        }
+                        "completion_tokens" => {
+                            raw.generation = map.next_value::<OptNumber>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Some(raw))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+        }
+
+        struct OptNumber(Option<f64>);
+
+        impl<'de> serde::Deserialize<'de> for OptNumber {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct NumVisitor;
+                impl<'de> serde::de::Visitor<'de> for NumVisitor {
+                    type Value = OptNumber;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<OptNumber, E> {
+                        Ok(OptNumber(Some(v)))
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<OptNumber, E> {
+                        Ok(OptNumber(Some(v as f64)))
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<OptNumber, E> {
+                        Ok(OptNumber(Some(v as f64)))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<OptNumber, E> {
+                        Ok(OptNumber(None))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<OptNumber, E> {
+                        Ok(OptNumber(None))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<OptNumber, E> {
+                        Ok(OptNumber(None))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<OptNumber, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(OptNumber(None))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<OptNumber, A::Error> {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(OptNumber(None))
+                    }
+                }
+                d.deserialize_any(NumVisitor)
+            }
+        }
+
+        struct UsageField(Option<RawUsage>);
+
+        impl<'de> serde::Deserialize<'de> for UsageField {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                d.deserialize_any(UsageVisitor).map(Self)
+            }
+        }
+
         #[derive(serde::Deserialize)]
         struct Envelope {
-            usage: Option<serde_json::Map<String, serde_json::Value>>,
+            usage: Option<UsageField>,
         }
-        let usage = serde_json::from_slice::<Envelope>(body).ok()?.usage?;
-        let count = |key: &str| usage.get(key).and_then(serde_json::Value::as_f64);
-        let (prompt, generation) = (count("prompt_tokens"), count("completion_tokens"));
-        if prompt.is_none() && generation.is_none() {
+
+        let raw = serde_json::from_slice::<Envelope>(body).ok()?.usage?.0?;
+        if raw.prompt.is_none() && raw.generation.is_none() {
             return None;
         }
         let usage = Self {
-            prompt: prompt.unwrap_or_default(),
-            generation: generation.unwrap_or_default(),
+            prompt: raw.prompt.unwrap_or_default(),
+            generation: raw.generation.unwrap_or_default(),
         };
         (usage.prompt >= 0.0 && usage.generation >= 0.0).then_some(usage)
     }

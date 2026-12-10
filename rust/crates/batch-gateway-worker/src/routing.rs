@@ -82,20 +82,31 @@ impl Router {
             .or(self.default.as_ref())
     }
 
+    /// Apply the per-tenant gateway header to `headers`, if configured.
+    pub(crate) fn apply_tenant_header(&self, tenant: &str, headers: &mut BTreeMap<String, String>) {
+        if self.fairness_from_tenant {
+            headers.insert(FAIRNESS_HEADER.to_owned(), tenant.to_owned());
+        }
+    }
+
+    /// Apply the per-route gateway header to `headers`, if configured.
+    pub(crate) fn apply_route_header(&self, route: &Route, headers: &mut BTreeMap<String, String>) {
+        if let Some(objective) = &route.objective {
+            headers.insert(OBJECTIVE_HEADER.to_owned(), objective.clone());
+        }
+    }
+
     /// Gateway headers of a request on `route` for `tenant`, set over any
     /// pass-through header of the same name.
+    #[cfg(test)]
     pub(crate) fn apply_headers(
         &self,
         route: &Route,
         tenant: &str,
         headers: &mut BTreeMap<String, String>,
     ) {
-        if let Some(objective) = &route.objective {
-            headers.insert(OBJECTIVE_HEADER.to_owned(), objective.clone());
-        }
-        if self.fairness_from_tenant {
-            headers.insert(FAIRNESS_HEADER.to_owned(), tenant.to_owned());
-        }
+        self.apply_route_header(route, headers);
+        self.apply_tenant_header(tenant, headers);
     }
 }
 

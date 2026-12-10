@@ -27,6 +27,22 @@ pub(crate) fn write_line(
     line: &FinishedLine,
     spilled: Option<&[u8]>,
 ) -> Result<(), OutputLineError> {
+    use std::io::Write as _;
+    let extra = match &line.outcome {
+        LineOutcome::Response {
+            request_id, body, ..
+        } => {
+            let body_len = match body {
+                ResponseBody::Inline(bytes) => bytes.len(),
+                ResponseBody::Spilled(_) => spilled.map_or(0, <[u8]>::len),
+            };
+            96 + line.request_id.as_str().len() + line.custom_id.len() + request_id.len() + body_len
+        }
+        LineOutcome::Error { code, message } => {
+            96 + line.request_id.as_str().len() + line.custom_id.len() + code.len() + message.len()
+        }
+    };
+    out.reserve(extra);
     out.extend_from_slice(b"{\"id\":");
     serde_json::to_writer(&mut *out, line.request_id.as_str())?;
     out.extend_from_slice(b",\"custom_id\":");
@@ -42,7 +58,7 @@ pub(crate) fn write_line(
                 ResponseBody::Spilled(_) => spilled.ok_or(OutputLineError::MissingBody)?,
             };
             out.extend_from_slice(b",\"response\":{\"status_code\":");
-            out.extend_from_slice(status_code.to_string().as_bytes());
+            let _ = write!(out, "{status_code}");
             out.extend_from_slice(b",\"request_id\":");
             serde_json::to_writer(&mut *out, request_id)?;
             out.extend_from_slice(b",\"body\":");

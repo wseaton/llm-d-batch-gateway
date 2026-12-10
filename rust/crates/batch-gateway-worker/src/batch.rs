@@ -19,13 +19,7 @@
 //!  finalizing, cancelling ──stop lines, files if they can be written──▶ failed
 //! ```
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use batch_gateway_core::{
     batches::{
@@ -45,7 +39,7 @@ use batch_gateway_core::{
     trace_context::TraceContext,
 };
 use llm_d_async_producer::{
-    producer::{Producer as _, ProducerError},
+    producer::ProducerError,
     wire::{InvalidRequest, InvalidRequestToken, RequestId},
 };
 use tokio::{sync::watch, time::Instant};
@@ -185,7 +179,7 @@ pub(crate) struct BatchRun<'a> {
     terminated: bool,
     /// A terminal status write is in flight: losing the lease now is the
     /// write's own release, so the lease keeper waits for it.
-    finishing: &'a AtomicBool,
+    finishing: watch::Sender<bool>,
     /// Dispatch state kept between passes.
     pub(crate) dispatch: DispatchState,
     /// Processing failed for good: the errors the batch fails with.
@@ -240,7 +234,7 @@ pub(crate) async fn run(
         clock: owned.clock,
     });
     let lease = owned.lease.clone();
-    let finishing = AtomicBool::new(false);
+    let (finishing_tx, finishing_rx) = watch::channel(false);
     let mut batch = BatchRun {
         context: &context,
         executions: &executions,
@@ -252,7 +246,7 @@ pub(crate) async fn run(
         observed,
         created_files: Vec::new(),
         terminated: false,
-        finishing: &finishing,
+        finishing: finishing_tx,
         dispatch: DispatchState::default(),
         aborting: (owned.takeovers > codes::MAX_TAKEOVERS).then(|| {
             vec![BatchErrorEntry {
@@ -276,7 +270,7 @@ pub(crate) async fn run(
             }
         } => Ended::Stopped,
         ended = batch.drive() => ended,
-        () = keep_lease(&context, &lease, renewed, cancels, &finishing) => Ended::Lost,
+        () = keep_lease(&context, &lease, renewed, cancels, finishing_rx) => Ended::Lost,
     };
     let metrics = &context.metrics;
     let ran = batch.info.timestamps.in_progress_at.is_some();
@@ -323,12 +317,10 @@ async fn keep_lease(
     lease: &BatchLease,
     renewed: watch::Sender<LeaseStatus>,
     cancels: CancelWaiter,
-    finishing: &AtomicBool,
+    mut finishing: watch::Receiver<bool>,
 ) {
     lose_lease(context, lease, renewed, cancels).await;
-    while finishing.load(Ordering::Acquire) {
-        tokio::time::sleep(context.settings.renew_interval).await;
-    }
+    let _ = finishing.wait_for(|is_finishing| !*is_finishing).await;
 }
 
 /// Renew `lease` until ownership is lost, publishing every renewal, every
@@ -545,14 +537,14 @@ impl BatchRun<'_> {
                 | BatchStatus::Expired
                 | BatchStatus::Cancelled
         );
-        self.finishing.store(terminal, Ordering::Release);
+        self.finishing.send_replace(terminal);
         let written = self
             .context
             .ownership
             .transition(&self.lease, &transition)
             .await;
         if written.is_err() {
-            self.finishing.store(false, Ordering::Release);
+            self.finishing.send_replace(false);
         }
         self.info = written?;
         if let Some(label) = self.terminal_label() {

@@ -1,15 +1,14 @@
 //! The llm-d-async producers of a worker: one per request queue, all
 //! receiving from the same result route.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::time::Duration;
 
-use async_trait::async_trait;
 use llm_d_async_producer::{
     clock::{OpensslTokens, SystemClock},
-    producer::{Depth, Lease, Producer, ProducerError, Received, SubmitOutcome},
+    producer::Producer,
     redis_sortedset::{self, RedisConfig, RedisProducer},
     sql::{self, SqlConfig, SqlProducer},
-    wire::{QueueName, Request, RequestId},
+    wire::QueueName,
 };
 use tokio::sync::watch;
 
@@ -29,74 +28,15 @@ pub enum TransportError {
     Sql(#[from] sql::OpenError),
 }
 
-/// The producer of one request queue, on the configured transport.
-#[derive(Debug)]
-pub(crate) enum TransportProducer {
-    /// The Redis sorted-set transport.
-    Redis(Box<RedisProducer>),
-    /// The Postgres transport.
-    Sql(SqlProducer),
-}
-
-#[async_trait]
-impl Producer for TransportProducer {
-    async fn submit_many(&self, requests: &[Request]) -> Result<Vec<SubmitOutcome>, ProducerError> {
-        match self {
-            Self::Redis(producer) => producer.submit_many(requests).await,
-            Self::Sql(producer) => producer.submit_many(requests).await,
-        }
-    }
-
-    async fn cancel(&self, ids: &[RequestId]) -> Result<(), ProducerError> {
-        match self {
-            Self::Redis(producer) => producer.cancel(ids).await,
-            Self::Sql(producer) => producer.cancel(ids).await,
-        }
-    }
-
-    async fn receive(&self, limit: NonZeroUsize, max_wait: Duration) -> Received {
-        match self {
-            Self::Redis(producer) => producer.receive(limit, max_wait).await,
-            Self::Sql(producer) => producer.receive(limit, max_wait).await,
-        }
-    }
-
-    async fn renew(&self, lease: &Lease) -> Result<(), ProducerError> {
-        match self {
-            Self::Redis(producer) => producer.renew(lease).await,
-            Self::Sql(producer) => producer.renew(lease).await,
-        }
-    }
-
-    async fn ack(&self, lease: &Lease) -> Result<(), ProducerError> {
-        match self {
-            Self::Redis(producer) => producer.ack(lease).await,
-            Self::Sql(producer) => producer.ack(lease).await,
-        }
-    }
-
-    async fn depth(&self) -> Result<Depth, ProducerError> {
-        match self {
-            Self::Redis(producer) => producer.depth().await,
-            Self::Sql(producer) => producer.depth().await,
-        }
-    }
-
-    async fn close(&self) -> Result<(), ProducerError> {
-        match self {
-            Self::Redis(producer) => producer.close().await,
-            Self::Sql(producer) => producer.close().await,
-        }
-    }
-}
-
 /// The producers of a worker.
 pub(crate) struct Transports {
     /// Producer of the first request queue, also used to receive, cancel
     /// and acknowledge.
-    results: TransportProducer,
+    results: Box<dyn Producer>,
     /// Producers of the other request queues, in router queue order.
-    others: Vec<TransportProducer>,
+    others: Vec<Box<dyn Producer>>,
+    /// Result-notification listener liveness, when supported by the transport.
+    result_listener: Option<watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for Transports {
@@ -118,9 +58,10 @@ impl Transports {
         config: &TransportConfig,
         queues: &[String],
     ) -> Result<Self, TransportError> {
-        let mut producers = Vec::with_capacity(queues.len());
+        let mut producers: Vec<Box<dyn Producer>> = Vec::with_capacity(queues.len());
+        let mut result_listener = None;
         for name in queues {
-            let producer = match config {
+            let producer: Box<dyn Producer> = match config {
                 TransportConfig::Redis(redis) => {
                     let mut settings =
                         RedisConfig::new(redis.url.expose(), queue(&redis.result_queue)?);
@@ -128,9 +69,7 @@ impl Transports {
                     settings.lease_ttl = Duration::from_millis(redis.result_lease_ms);
                     settings.reclaim_interval = Duration::from_millis(redis.reclaim_interval_ms);
                     settings.response_timeout = Duration::from_millis(redis.response_timeout_ms);
-                    TransportProducer::Redis(Box::new(
-                        RedisProducer::open(settings, SystemClock, OpensslTokens).await?,
-                    ))
+                    Box::new(RedisProducer::open(settings, SystemClock, OpensslTokens).await?)
                 }
                 TransportConfig::Sql(postgres) => {
                     let mut settings =
@@ -141,9 +80,11 @@ impl Transports {
                     settings.max_connections = postgres.max_connections;
                     settings.result_notifications =
                         postgres.result_notifications && producers.is_empty();
-                    TransportProducer::Sql(
-                        SqlProducer::open(settings, SystemClock, OpensslTokens).await?,
-                    )
+                    let sql = SqlProducer::open(settings, SystemClock, OpensslTokens).await?;
+                    if producers.is_empty() {
+                        result_listener = sql.result_listener_connected();
+                    }
+                    Box::new(sql)
                 }
             };
             producers.push(producer);
@@ -153,29 +94,27 @@ impl Transports {
         Ok(Self {
             results,
             others: producers.collect(),
+            result_listener,
         })
     }
 
     /// The producer of queue `index`.
-    pub(crate) fn queue(&self, index: usize) -> Option<&TransportProducer> {
+    pub(crate) fn queue(&self, index: usize) -> Option<&dyn Producer> {
         match index.checked_sub(1) {
-            None => Some(&self.results),
-            Some(other) => self.others.get(other),
+            None => Some(self.results.as_ref()),
+            Some(other) => self.others.get(other).map(Box::as_ref),
         }
     }
 
     /// The producer that receives, cancels and acknowledges.
-    pub(crate) const fn results(&self) -> &TransportProducer {
-        &self.results
+    pub(crate) fn results(&self) -> &dyn Producer {
+        self.results.as_ref()
     }
 
     /// Whether the result listener has a live session; `None` without
     /// result notifications.
     pub(crate) fn result_listener_connected(&self) -> Option<watch::Receiver<bool>> {
-        match &self.results {
-            TransportProducer::Redis(_) => None,
-            TransportProducer::Sql(producer) => producer.result_listener_connected(),
-        }
+        self.result_listener.clone()
     }
 
     /// Close every producer.

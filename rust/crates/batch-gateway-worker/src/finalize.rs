@@ -99,7 +99,6 @@ async fn create(
     lost: &AtomicU64,
 ) -> Result<FileId, StepError> {
     let context = run.context;
-    context.ownership.begin_finalize_attempt(&run.lease).await?;
     let filename = match kind {
         FinishedKind::Responses => output_filename(run.id()),
         FinishedKind::Errors => error_filename(run.id()),
