@@ -2,7 +2,7 @@
 //! and orders SQL rows, and the generator of request and claim-owner tokens.
 
 use std::fmt::Debug;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::wire::RequestToken;
 
@@ -44,6 +44,13 @@ impl TokenSource for OpensslTokens {
         openssl::rand::rand_bytes(&mut bytes).map_err(std::io::Error::other)?;
         Ok(RequestToken::from_bytes(bytes))
     }
+}
+
+/// Convert `duration` to milliseconds, clamped to at least 1 ms.
+pub(crate) fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis())
+        .unwrap_or(i64::MAX)
+        .max(1)
 }
 
 #[cfg(test)]

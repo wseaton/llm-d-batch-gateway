@@ -280,13 +280,31 @@ pub(crate) struct Attempt {
 
 /// Repeats `attempt` until it leases something or fails, sleeping `interval` between empty
 /// attempts, and gives up with an empty [`Received`] once `max_wait` has passed.
-pub(crate) async fn poll<F, Fut>(max_wait: Duration, interval: Duration, mut attempt: F) -> Received
+pub(crate) async fn poll<F, Fut>(max_wait: Duration, interval: Duration, attempt: F) -> Received
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Attempt>,
+{
+    poll_with_waker(max_wait, interval, None, attempt).await
+}
+
+/// Like [`poll`], ending each pause early when `waker` changes. `waker` is marked seen before
+/// each attempt so a notification arriving during an attempt wakes the pause after it.
+pub(crate) async fn poll_with_waker<F, Fut>(
+    max_wait: Duration,
+    interval: Duration,
+    mut waker: Option<tokio::sync::watch::Receiver<u64>>,
+    mut attempt: F,
+) -> Received
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Attempt>,
 {
     let give_up = tokio::time::Instant::now() + max_wait;
     loop {
+        if let Some(woken) = &mut waker {
+            let _ = woken.borrow_and_update();
+        }
         let Attempt {
             received,
             retry_now,
@@ -299,7 +317,23 @@ where
             return Received::default();
         }
         if !retry_now {
-            tokio::time::sleep(interval.min(give_up - now)).await;
+            let pause = interval.min(give_up - now);
+            if let Some(woken) = &mut waker {
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    changed = woken.changed() => {
+                        if changed.is_err() {
+                            waker = None;
+                            let remaining = give_up.saturating_duration_since(tokio::time::Instant::now());
+                            if !remaining.is_zero() {
+                                tokio::time::sleep(interval.min(remaining)).await;
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::time::sleep(pause).await;
+            }
         }
     }
 }

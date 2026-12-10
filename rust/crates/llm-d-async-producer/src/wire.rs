@@ -14,9 +14,15 @@ use serde_json::value::RawValue;
 use crate::base64;
 
 /// Identifier of a request, chosen by the caller and echoed in its result. Never empty.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "String")]
 pub struct RequestId(String);
+
+impl Serialize for RequestId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
 
 impl RequestId {
     /// Wraps `id`, rejecting the empty string.
@@ -66,10 +72,31 @@ impl fmt::Display for RequestId {
 #[serde(transparent)]
 pub struct RequestToken(String);
 
+/// Lowercase hex ASCII byte for a 4-bit nibble (`0..16`).
+#[inline]
+const fn hex_nibble(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + (nibble - 10)
+    }
+}
+
+/// Append `bytes` as lowercase hex characters to `out`.
+pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
+    out.reserve(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(char::from(hex_nibble(byte >> 4)));
+        out.push(char::from(hex_nibble(byte & 0x0f)));
+    }
+}
+
 impl RequestToken {
     /// Encodes 16 random bytes as the 32 lowercase hex characters the worker expects.
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        let mut out = String::with_capacity(bytes.len() * 2);
+        push_hex(&mut out, &bytes);
+        Self(out)
     }
 
     /// The token as it travels on the wire.
@@ -485,8 +512,115 @@ impl ResultMessage {
     /// Fails when the record is not a JSON object with a non-empty string `id`, or a known field
     /// has the wrong type.
     pub fn from_json(raw: &[u8]) -> Result<Self, serde_json::Error> {
-        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(raw)?;
-        serde_json::from_value(serde_json::Value::Object(fields))
+        use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+        use std::borrow::Cow;
+
+        #[derive(Default)]
+        struct RawFields<'a> {
+            id: Option<&'a RawValue>,
+            request_token: Option<&'a RawValue>,
+            status_code: Option<&'a RawValue>,
+            payload: Option<&'a RawValue>,
+            payload_encoding: Option<&'a RawValue>,
+            content_type: Option<&'a RawValue>,
+            headers: Option<&'a RawValue>,
+            error_code: Option<&'a RawValue>,
+            error_message: Option<&'a RawValue>,
+        }
+
+        struct RawFieldsVisitor;
+
+        impl<'de> Visitor<'de> for RawFieldsVisitor {
+            type Value = RawFields<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = RawFields::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => fields.id = Some(map.next_value()?),
+                        "request_token" => fields.request_token = Some(map.next_value()?),
+                        "status_code" => fields.status_code = Some(map.next_value()?),
+                        "payload" => fields.payload = Some(map.next_value()?),
+                        "payload_encoding" => fields.payload_encoding = Some(map.next_value()?),
+                        "content_type" => fields.content_type = Some(map.next_value()?),
+                        "headers" => fields.headers = Some(map.next_value()?),
+                        "error_code" => fields.error_code = Some(map.next_value()?),
+                        "error_message" => fields.error_message = Some(map.next_value()?),
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(fields)
+            }
+        }
+
+        struct RawFieldsSeed;
+
+        impl<'de> serde::de::DeserializeSeed<'de> for RawFieldsSeed {
+            type Value = RawFields<'de>;
+
+            fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                d.deserialize_map(RawFieldsVisitor)
+            }
+        }
+
+        let mut de = serde_json::Deserializer::from_slice(raw);
+        let fields = serde::de::DeserializeSeed::deserialize(RawFieldsSeed, &mut de)?;
+        de.end()?;
+
+        let id = match fields.id {
+            Some(raw) => serde_json::from_str::<RequestId>(raw.get())?,
+            None => return Err(serde_json::Error::missing_field("id")),
+        };
+        let request_token = match fields.request_token {
+            Some(raw) => token_or_none(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => None,
+        };
+        let status_code = match fields.status_code {
+            Some(raw) => status_or_none(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => None,
+        };
+        let payload = match fields.payload {
+            Some(raw) => null_as_default(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => String::new(),
+        };
+        let payload_encoding = match fields.payload_encoding {
+            Some(raw) => string_or_none(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => None,
+        };
+        let content_type = match fields.content_type {
+            Some(raw) => string_or_none(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => None,
+        };
+        let headers = match fields.headers {
+            Some(raw) => null_as_default(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => BTreeMap::new(),
+        };
+        let error_code = match fields.error_code {
+            Some(raw) => string_or_none(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => None,
+        };
+        let error_message = match fields.error_message {
+            Some(raw) => string_or_none(&mut serde_json::Deserializer::from_str(raw.get()))?,
+            None => None,
+        };
+
+        Ok(Self {
+            id,
+            request_token,
+            status_code,
+            payload,
+            payload_encoding,
+            content_type,
+            headers,
+            error_code,
+            error_message,
+        })
     }
 
     /// The decoded response body.

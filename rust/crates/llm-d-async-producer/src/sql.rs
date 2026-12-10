@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use crate::clock::{Clock, OpensslTokens, SystemClock, TokenSource};
 use crate::producer::{
     Attempt, ConfigError, Delivery, Depth, Lease, LeaseKind, Producer, ProducerError, Received,
-    SubmitOutcome, UnparsableReason, UnparsableResult, poll, validate_all,
+    SubmitOutcome, UnparsableReason, UnparsableResult, validate_all,
 };
 use crate::sql::notify::ResultListener;
 use crate::wire::{
@@ -200,9 +200,7 @@ impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
             request_queue: config.request_queue,
             result_queue: config.result_queue,
             poll_interval: config.poll_interval,
-            lease_ttl_millis: i64::try_from(config.lease_ttl.as_millis())
-                .unwrap_or(i64::MAX)
-                .max(1),
+            lease_ttl_millis: crate::clock::millis(config.lease_ttl),
             clock,
             owners,
             listener,
@@ -216,7 +214,7 @@ impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
         self.listener.as_ref().map(ResultListener::connected)
     }
 
-    fn rows(&self, requests: &[Request]) -> Result<Rows, ProducerError> {
+    fn rows<'a>(&self, requests: &'a [Request]) -> Result<Rows<'a>, ProducerError> {
         let now = self.clock.now();
         validate_all(requests, now)?;
         let created_base = unix_micros(now);
@@ -236,7 +234,7 @@ impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
     /// Inserts `rows` in one transaction, reporting one outcome per row. A deterministic server
     /// refusal of a multi-row call inserts each row on its own, so one bad row does not fail
     /// the others.
-    async fn insert(&self, rows: &Rows) -> Vec<SubmitOutcome> {
+    async fn insert(&self, rows: &Rows<'_>) -> Vec<SubmitOutcome> {
         let outcome = self.insert_all(rows.chunks(ENQUEUE_CHUNK)).await;
         let count = rows.len();
         if count > 1 && matches!(outcome, SubmitOutcome::Rejected(_)) {
@@ -254,7 +252,7 @@ impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
         let written = async {
             let mut tx = self.pool.begin().await?;
             for chunk in chunks {
-                insert_chunk(&mut tx, chunk).await?;
+                insert_chunk(&mut tx, self.request_queue.as_str(), chunk).await?;
             }
             Ok::<_, sqlx::Error>(tx)
         };
@@ -336,15 +334,11 @@ impl<C: Clock, T: TokenSource> Producer for SqlProducer<C, T> {
     }
 
     async fn receive(&self, limit: NonZeroUsize, max_wait: Duration) -> Received {
-        match &self.listener {
-            Some(listener) => {
-                poll_woken(max_wait, self.poll_interval, listener, || {
-                    self.receive_once(limit)
-                })
-                .await
-            }
-            None => poll(max_wait, self.poll_interval, || self.receive_once(limit)).await,
-        }
+        let waker = self.listener.as_ref().map(ResultListener::waker);
+        crate::producer::poll_with_waker(max_wait, self.poll_interval, waker, || {
+            self.receive_once(limit)
+        })
+        .await
     }
 
     async fn renew(&self, lease: &Lease) -> Result<(), ProducerError> {
@@ -402,45 +396,6 @@ impl<C: Clock, T: TokenSource> Producer for SqlProducer<C, T> {
         }
         self.pool.close().await;
         Ok(())
-    }
-}
-
-/// [`poll`], ending each pause early when `listener` wakes. The wake-up receiver is taken
-/// before every attempt, so a notification during the attempt ends the pause after it.
-async fn poll_woken<F, Fut>(
-    max_wait: Duration,
-    interval: Duration,
-    listener: &ResultListener,
-    mut attempt: F,
-) -> Received
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Attempt>,
-{
-    let give_up = tokio::time::Instant::now() + max_wait;
-    loop {
-        let mut woken = listener.waker();
-        let Attempt {
-            received,
-            retry_now,
-        } = attempt().await;
-        if !received.deliveries.is_empty() || received.error.is_some() {
-            return received;
-        }
-        let now = tokio::time::Instant::now();
-        if now >= give_up {
-            return Received::default();
-        }
-        if !retry_now {
-            tokio::select! {
-                () = tokio::time::sleep(interval.min(give_up - now)) => {}
-                changed = woken.changed() => {
-                    if changed.is_err() {
-                        tokio::time::sleep(interval.min(give_up - now)).await;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -523,34 +478,31 @@ fn unix_micros(time: SystemTime) -> i64 {
 
 /// Column arrays of `async_requests` rows, bound to one `unnest` insert per chunk.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Rows {
-    ids: Vec<String>,
-    tokens: Vec<String>,
-    queues: Vec<String>,
+struct Rows<'a> {
+    ids: Vec<&'a str>,
+    tokens: Vec<&'a str>,
     partitions: Vec<i32>,
     deadlines: Vec<i64>,
     envelopes: Vec<String>,
-    payloads: Vec<Vec<u8>>,
+    payloads: Vec<&'a [u8]>,
     created: Vec<i64>,
 }
 
 struct RowsChunk<'a> {
-    ids: &'a [String],
-    tokens: &'a [String],
-    queues: &'a [String],
+    ids: &'a [&'a str],
+    tokens: &'a [&'a str],
     partitions: &'a [i32],
     deadlines: &'a [i64],
     envelopes: &'a [String],
-    payloads: &'a [Vec<u8>],
+    payloads: &'a [&'a [u8]],
     created: &'a [i64],
 }
 
-impl Rows {
+impl<'a> Rows<'a> {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             ids: Vec::with_capacity(capacity),
             tokens: Vec::with_capacity(capacity),
-            queues: Vec::with_capacity(capacity),
             partitions: Vec::with_capacity(capacity),
             deadlines: Vec::with_capacity(capacity),
             envelopes: Vec::with_capacity(capacity),
@@ -561,7 +513,7 @@ impl Rows {
 
     fn push(
         &mut self,
-        request: &Request,
+        request: &'a Request,
         request_queue: &QueueName,
         result_queue: &QueueName,
         created_at: i64,
@@ -577,9 +529,8 @@ impl Rows {
             PayloadPlacement::Apart,
         )
         .to_json()?;
-        self.ids.push(request.id.as_str().to_owned());
-        self.tokens.push(request.token.as_str().to_owned());
-        self.queues.push(request_queue.as_str().to_owned());
+        self.ids.push(request.id.as_str());
+        self.tokens.push(request.token.as_str());
         self.partitions.push(partition_of(&request.id));
         self.deadlines.push(request.deadline.0);
         self.envelopes.push(envelope);
@@ -587,7 +538,7 @@ impl Rows {
             request
                 .payload
                 .as_deref()
-                .map_or_else(Vec::new, |payload| payload.get().as_bytes().to_vec()),
+                .map_or(&[], |payload| payload.get().as_bytes()),
         );
         self.created.push(created_at);
         Ok(())
@@ -605,21 +556,16 @@ impl Rows {
         self.ids
             .chunks(size)
             .zip(self.tokens.chunks(size))
-            .zip(self.queues.chunks(size))
             .zip(self.partitions.chunks(size))
             .zip(self.deadlines.chunks(size))
             .zip(self.envelopes.chunks(size))
             .zip(self.payloads.chunks(size))
             .zip(self.created.chunks(size))
             .map(
-                |(
-                    ((((((ids, tokens), queues), partitions), deadlines), envelopes), payloads),
-                    created,
-                )| {
+                |((((((ids, tokens), partitions), deadlines), envelopes), payloads), created)| {
                     RowsChunk {
                         ids,
                         tokens,
-                        queues,
                         partitions,
                         deadlines,
                         envelopes,
@@ -633,23 +579,27 @@ impl Rows {
 
 async fn insert_chunk(
     tx: &mut Transaction<'_, Postgres>,
+    queue: &str,
     chunk: RowsChunk<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO async_requests \
             (id, request_token, queue, partition_id, deadline, envelope, payload, created_at) \
-         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::int[], $5::bigint[], \
-            $6::text[], $7::bytea[], $8::bigint[]) \
+         SELECT u.id, u.request_token, $8::text, u.partition_id, u.deadline, \
+                u.envelope, u.payload, u.created_at \
+         FROM unnest($1::text[], $2::text[], $3::int[], $4::bigint[], \
+            $5::text[], $6::bytea[], $7::bigint[]) \
+            AS u(id, request_token, partition_id, deadline, envelope, payload, created_at) \
          ON CONFLICT (id, request_token) DO NOTHING",
     )
     .bind(chunk.ids)
     .bind(chunk.tokens)
-    .bind(chunk.queues)
     .bind(chunk.partitions)
     .bind(chunk.deadlines)
     .bind(chunk.envelopes)
     .bind(chunk.payloads)
     .bind(chunk.created)
+    .bind(queue)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -739,9 +689,8 @@ mod tests {
         assert_eq!(
             rows,
             Rows {
-                ids: vec!["req-1".into(), "a".into()],
-                tokens: vec![tok.into(), tok.into()],
-                queues: vec!["requests".into(), "requests".into()],
+                ids: vec!["req-1", "a"],
+                tokens: vec![tok, tok],
                 partitions: vec![17, 44],
                 deadlines: vec![20, 30],
                 envelopes: vec![
@@ -752,7 +701,7 @@ mod tests {
                         r#"{{"internal":{{"request_token":"{tok}","request_queue_name":"requests","result_queue_name":"results"}},"request_kind":"plain","data":{{"id":"a","created":10,"deadline":30,"payload":null}}}}"#
                     ),
                 ],
-                payloads: vec![br#"{ "prompt" : "p" }"#.to_vec(), Vec::new()],
+                payloads: vec![br#"{ "prompt" : "p" }"#.as_slice(), &[]],
                 created: vec![1_000, 1_001],
             }
         );
@@ -762,23 +711,29 @@ mod tests {
     fn chunks_rows_in_order() {
         let token = RequestToken::from_bytes([0; 16]);
         let queue = QueueName::new("q").unwrap();
+        let requests: Vec<Request> = (0..5)
+            .map(|i| {
+                Request::new(
+                    RequestId::new(format!("r{i}")).unwrap(),
+                    token.clone(),
+                    UnixSeconds(1),
+                    UnixSeconds(2),
+                    None,
+                )
+            })
+            .collect();
         let mut rows = Rows::with_capacity(5);
-        for i in 0..5 {
-            let request = Request::new(
-                RequestId::new(format!("r{i}")).unwrap(),
-                token.clone(),
-                UnixSeconds(1),
-                UnixSeconds(2),
-                None,
-            );
-            rows.push(&request, &queue, &queue, i).unwrap();
+        for (i, request) in requests.iter().enumerate() {
+            rows.push(
+                request,
+                &queue,
+                &queue,
+                i64::try_from(i).unwrap_or_default(),
+            )
+            .unwrap();
         }
-        let chunks: Vec<Vec<String>> = rows.chunks(2).map(|c| c.ids.to_vec()).collect();
-        assert_eq!(
-            chunks,
-            [vec!["r0", "r1"], vec!["r2", "r3"], vec!["r4"]]
-                .map(|c| c.into_iter().map(String::from).collect::<Vec<_>>())
-        );
+        let chunks: Vec<Vec<&str>> = rows.chunks(2).map(|c| c.ids.to_vec()).collect();
+        assert_eq!(chunks, [vec!["r0", "r1"], vec!["r2", "r3"], vec!["r4"]]);
         assert!(rows.chunks(2).all(|c| c.created.len() == c.ids.len()
             && c.payloads.len() == c.ids.len()
             && c.envelopes.len() == c.ids.len()));

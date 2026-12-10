@@ -173,7 +173,21 @@ impl<C: Clock, T: TokenSource> RedisProducer<C, T> {
             .set_response_timeout(Some(config.response_timeout))
             .set_connection_timeout(Some(config.response_timeout));
         let mut conn = ConnectionManager::new_with_config(client, manager_config).await?;
-        redis::cmd("PING").query_async::<()>(&mut conn).await?;
+        let scripts = Scripts {
+            submit: Script::new(SUBMIT_REQUEST_LUA),
+            receive: Script::new(RECEIVE_RESULT_LUA),
+            renew: Script::new(RENEW_RESULT_LUA),
+            ack: Script::new(ACK_RESULT_LUA),
+        };
+        let mut init = redis::pipe();
+        init.ignore_errors()
+            .cmd("PING")
+            .load_script(&scripts.submit)
+            .load_script(&scripts.receive);
+        let init_replies: Vec<Value> = init.query_async(&mut conn).await?;
+        if let Some(Value::ServerError(error)) = init_replies.first() {
+            return Err(OpenError::Redis(error.clone().into()));
+        }
         Ok(Self {
             conn,
             result_keys: ResultKeys::new(&config.result_queue),
@@ -181,18 +195,17 @@ impl<C: Clock, T: TokenSource> RedisProducer<C, T> {
             lease_ttl_millis: millis(config.lease_ttl),
             reclaim_interval: config.reclaim_interval,
             payload_keys: config.payload_keys,
-            scripts: Scripts {
-                submit: Script::new(SUBMIT_REQUEST_LUA),
-                receive: Script::new(RECEIVE_RESULT_LUA),
-                renew: Script::new(RENEW_RESULT_LUA),
-                ack: Script::new(ACK_RESULT_LUA),
-            },
+            scripts,
             clock,
             owners,
         })
     }
 
-    fn plan(&self, request: &Request, now: SystemTime) -> Result<SubmitPlan, ProducerError> {
+    fn plan<'a>(
+        &'a self,
+        request: &'a Request,
+        now: SystemTime,
+    ) -> Result<SubmitPlan<'a>, ProducerError> {
         plan_submit(
             request,
             &SubmitRoute {
@@ -204,17 +217,16 @@ impl<C: Clock, T: TokenSource> RedisProducer<C, T> {
         )
     }
 
-    async fn submit_chunk(&self, plans: &[SubmitPlan]) -> Result<Vec<SubmitOutcome>, RedisError> {
+    async fn submit_chunk(
+        &self,
+        plans: &[SubmitPlan<'_>],
+    ) -> Result<Vec<SubmitOutcome>, RedisError> {
         let invocations: Vec<ScriptInvocation<'_>> = plans
             .iter()
             .map(|plan| plan.invocation(&self.scripts.submit))
             .collect();
-        let mut pipe = redis::pipe();
-        pipe.ignore_errors().load_script(&self.scripts.submit);
-        for invocation in &invocations {
-            pipe.invoke_script(invocation);
-        }
-        let replies: Vec<Value> = pipe.query_async(&mut self.conn.clone()).await?;
+        let mut conn = self.conn.clone();
+        let replies = evalsha_or_load(&mut conn, &self.scripts.submit, &invocations).await?;
         Ok(submit_outcomes(replies, plans.len()))
     }
 
@@ -233,12 +245,16 @@ impl<C: Clock, T: TokenSource> RedisProducer<C, T> {
 
     async fn lease_batch(&self, limit: NonZeroUsize) -> Result<Attempt, ProducerError> {
         let mut conn = self.conn.clone();
-        let (pending, expired): (usize, usize) = redis::pipe()
-            .llen(&self.result_keys.pending)
-            .zcount(&self.result_keys.idx, "-inf", unix_millis(self.clock.now()))
-            .query_async(&mut conn)
-            .await?;
-        let calls = pending.saturating_add(expired).clamp(1, limit.get());
+        let calls = if limit.get() == 1 {
+            1
+        } else {
+            let (pending, expired): (usize, usize) = redis::pipe()
+                .llen(&self.result_keys.pending)
+                .zcount(&self.result_keys.idx, "-inf", unix_millis(self.clock.now()))
+                .query_async(&mut conn)
+                .await?;
+            pending.saturating_add(expired).clamp(1, limit.get())
+        };
         let owners = (0..calls)
             .map(|_| self.owners.token().map_err(ProducerError::Token))
             .collect::<Result<Vec<_>, _>>()?;
@@ -260,12 +276,7 @@ impl<C: Clock, T: TokenSource> RedisProducer<C, T> {
                 invocation
             })
             .collect();
-        let mut pipe = redis::pipe();
-        pipe.ignore_errors().load_script(&self.scripts.receive);
-        for invocation in &invocations {
-            pipe.invoke_script(invocation);
-        }
-        let replies: Vec<Value> = pipe.query_async(&mut conn).await?;
+        let replies = evalsha_or_load(&mut conn, &self.scripts.receive, &invocations).await?;
         Ok(assemble_receive(replies, owners))
     }
 }
@@ -306,11 +317,9 @@ impl<C: Clock, T: TokenSource> Producer for RedisProducer<C, T> {
     async fn cancel(&self, ids: &[RequestId]) -> Result<(), ProducerError> {
         let mut conn = self.conn.clone();
         for chunk in ids.chunks(PIPELINE_MAX_REQUESTS) {
-            let mut lookup = redis::pipe();
-            for id in chunk {
-                lookup.get(active_token_key(id));
-            }
-            let active: Vec<Option<String>> = lookup.query_async(&mut conn).await?;
+            let keys: Vec<String> = chunk.iter().map(active_token_key).collect();
+            let active: Vec<Option<String>> =
+                redis::cmd("MGET").arg(&keys).query_async(&mut conn).await?;
             let mut mark = redis::pipe();
             let mut marked = false;
             for (id, token) in chunk.iter().zip(active) {
@@ -405,11 +414,7 @@ fn redis_lease(lease: &Lease) -> Result<(&[u8], &str), ProducerError> {
     }
 }
 
-fn millis(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis())
-        .unwrap_or(i64::MAX)
-        .max(1)
-}
+use crate::clock::millis;
 
 fn unix_millis(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |since| {
@@ -465,36 +470,122 @@ struct SubmitRoute<'a> {
     payload_keys: bool,
 }
 
-/// Keys and arguments of one run of the submit script.
+/// Keys and arguments of one run of the submit script, borrowing slices from
+/// the originating [`Request`] and route to avoid redundant copies.
 #[derive(Debug, PartialEq, Eq)]
-struct SubmitPlan {
-    keys: Vec<String>,
-    args: Vec<Vec<u8>>,
+struct SubmitPlan<'a> {
+    seq_key: String,
+    active_key: String,
+    request_queue: &'a str,
+    guard_key: String,
+    payload_key: Option<String>,
+    token: &'a str,
+    active_ttl_millis: i64,
+    seq_expire_at: i64,
+    envelope: String,
+    before_end: usize,
+    after_start: usize,
+    deadline: i64,
+    payload: Option<&'a [u8]>,
+    payload_ttl_millis: Option<i64>,
 }
 
-impl SubmitPlan {
-    fn invocation<'a>(&self, script: &'a Script) -> ScriptInvocation<'a> {
+impl<'a> SubmitPlan<'a> {
+    fn before(&self) -> &str {
+        self.envelope.get(..self.before_end).unwrap_or_default()
+    }
+
+    fn after(&self) -> &str {
+        self.envelope.get(self.after_start..).unwrap_or_default()
+    }
+
+    fn invocation<'s>(&self, script: &'s Script) -> ScriptInvocation<'s> {
         let mut invocation = script.prepare_invoke();
-        for key in &self.keys {
-            invocation.key(key);
+        invocation
+            .key(&self.seq_key)
+            .key(&self.active_key)
+            .key(self.request_queue)
+            .key(&self.guard_key);
+        if let Some(payload_key) = &self.payload_key {
+            invocation.key(payload_key);
         }
-        for arg in &self.args {
-            invocation.arg(arg.as_slice());
+        invocation
+            .arg(self.token)
+            .arg(self.active_ttl_millis)
+            .arg(self.seq_expire_at)
+            .arg(self.before().as_bytes())
+            .arg(self.after().as_bytes())
+            .arg(self.deadline)
+            .arg(ENQUEUE_GUARD_TTL_MILLIS);
+        if let (Some(payload), Some(payload_ttl)) = (self.payload, self.payload_ttl_millis) {
+            invocation.arg(payload).arg(payload_ttl);
         }
         invocation
     }
 
     fn size(&self) -> usize {
-        self.keys.iter().map(String::len).sum::<usize>()
-            + self.args.iter().map(Vec::len).sum::<usize>()
+        let keys_len = self.seq_key.len()
+            + self.active_key.len()
+            + self.request_queue.len()
+            + self.guard_key.len()
+            + self.payload_key.as_ref().map_or(0, String::len);
+        let args_len = self.token.len()
+            + decimal_len(self.active_ttl_millis)
+            + decimal_len(self.seq_expire_at)
+            + self.before().len()
+            + self.after().len()
+            + decimal_len(self.deadline)
+            + decimal_len(ENQUEUE_GUARD_TTL_MILLIS)
+            + self.payload.map_or(0, <[u8]>::len)
+            + self.payload_ttl_millis.map_or(0, decimal_len);
+        keys_len + args_len
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> Vec<String> {
+        let mut keys = vec![
+            self.seq_key.clone(),
+            self.active_key.clone(),
+            self.request_queue.to_owned(),
+            self.guard_key.clone(),
+        ];
+        if let Some(payload_key) = &self.payload_key {
+            keys.push(payload_key.clone());
+        }
+        keys
+    }
+
+    #[cfg(test)]
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            self.token.to_owned(),
+            self.active_ttl_millis.to_string(),
+            self.seq_expire_at.to_string(),
+            self.before().to_owned(),
+            self.after().to_owned(),
+            self.deadline.to_string(),
+            ENQUEUE_GUARD_TTL_MILLIS.to_string(),
+        ];
+        if let (Some(payload), Some(payload_ttl)) = (self.payload, self.payload_ttl_millis) {
+            args.push(String::from_utf8_lossy(payload).into_owned());
+            args.push(payload_ttl.to_string());
+        }
+        args
     }
 }
 
-fn plan_submit(
-    request: &Request,
-    route: &SubmitRoute<'_>,
+/// Number of ASCII decimal bytes `value.to_string()` would occupy.
+fn decimal_len(value: i64) -> usize {
+    let extra = usize::from(value < 0);
+    let digits = value.unsigned_abs().checked_ilog10().map_or(1, |n| n + 1);
+    extra + usize::try_from(digits).unwrap_or(20)
+}
+
+fn plan_submit<'a>(
+    request: &'a Request,
+    route: &SubmitRoute<'a>,
     active_ttl_millis: i64,
-) -> Result<SubmitPlan, ProducerError> {
+) -> Result<SubmitPlan<'a>, ProducerError> {
     let token = &request.token;
     let payload_ref = route.payload_keys.then(|| payload_key(&request.id, token));
     let placement = match payload_ref {
@@ -514,42 +605,38 @@ fn plan_submit(
     .to_json()?;
     let (before, after) =
         split_at_enqueue_seq(&envelope).ok_or(ProducerError::MissingSequencePlaceholder)?;
+    let before_end = before.len();
+    let after_start = envelope.len().saturating_sub(after.len());
     let deadline = request.deadline.0;
     let active_ttl_millis = active_ttl_millis.max(1);
-    let mut keys = vec![
-        enqueue_seq_key(route.request_queue, deadline),
-        active_token_key(&request.id),
-        route.request_queue.as_str().to_owned(),
-        enqueue_guard_key(route.request_queue, token),
-    ];
-    let mut args = vec![
-        token.as_str().as_bytes().to_vec(),
-        active_ttl_millis.to_string().into_bytes(),
-        deadline
-            .saturating_add(ENQUEUE_SEQ_GRACE_SECS)
-            .to_string()
-            .into_bytes(),
-        before.as_bytes().to_vec(),
-        after.as_bytes().to_vec(),
-        deadline.to_string().into_bytes(),
-        ENQUEUE_GUARD_TTL_MILLIS.to_string().into_bytes(),
-    ];
-    if let Some(payload_ref) = payload_ref {
-        keys.push(payload_ref);
-        args.push(
-            request
-                .payload
-                .as_deref()
-                .map_or_else(Vec::new, |payload| payload.get().as_bytes().to_vec()),
-        );
-        args.push(
-            active_ttl_millis
-                .saturating_add(PAYLOAD_TTL_GRACE_MILLIS)
-                .to_string()
-                .into_bytes(),
-        );
-    }
-    Ok(SubmitPlan { keys, args })
+    let (payload, payload_ttl_millis) = if payload_ref.is_some() {
+        let bytes = request
+            .payload
+            .as_deref()
+            .map_or(&[][..], |payload| payload.get().as_bytes());
+        (
+            Some(bytes),
+            Some(active_ttl_millis.saturating_add(PAYLOAD_TTL_GRACE_MILLIS)),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(SubmitPlan {
+        seq_key: enqueue_seq_key(route.request_queue, deadline),
+        active_key: active_token_key(&request.id),
+        request_queue: route.request_queue.as_str(),
+        guard_key: enqueue_guard_key(route.request_queue, token),
+        payload_key: payload_ref,
+        token: token.as_str(),
+        active_ttl_millis,
+        seq_expire_at: deadline.saturating_add(ENQUEUE_SEQ_GRACE_SECS),
+        envelope,
+        before_end,
+        after_start,
+        deadline,
+        payload,
+        payload_ttl_millis,
+    })
 }
 
 /// Splits an envelope around its `enqueue_seq` placeholder: the first part ends with the field
@@ -625,38 +712,69 @@ fn submit_outcome(reply: Value) -> SubmitOutcome {
     }
 }
 
-/// Maps a submit pipeline's replies, the script load first, to one outcome per request. A
-/// failed load needs no handling of its own: each invocation then either ran a script cached
-/// earlier or answered `NOSCRIPT`, and its own reply says which.
+/// Whether `reply` is a Redis `NOSCRIPT` error.
+fn is_noscript(reply: &Value) -> bool {
+    matches!(reply, Value::ServerError(error) if error.code() == "NOSCRIPT")
+}
+
+/// Runs `invocations` via pipelined `EVALSHA`. If any reply is `NOSCRIPT`,
+/// loads `script` once and retries only the `NOSCRIPT` invocations, splicing
+/// their replies back in place.
+async fn evalsha_or_load(
+    conn: &mut ConnectionManager,
+    script: &Script,
+    invocations: &[ScriptInvocation<'_>],
+) -> Result<Vec<Value>, RedisError> {
+    let mut pipe = redis::pipe();
+    pipe.ignore_errors();
+    for invocation in invocations {
+        pipe.invoke_script(invocation);
+    }
+    let mut replies: Vec<Value> = pipe.query_async(conn).await?;
+    let missing: Vec<usize> = replies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, reply)| is_noscript(reply).then_some(i))
+        .collect();
+    if missing.is_empty() {
+        return Ok(replies);
+    }
+    let mut retry = redis::pipe();
+    retry.ignore_errors().load_script(script);
+    for &index in &missing {
+        if let Some(invocation) = invocations.get(index) {
+            retry.invoke_script(invocation);
+        }
+    }
+    let retry_replies: Vec<Value> = retry.query_async(conn).await?;
+    for (index, reply) in missing.into_iter().zip(retry_replies.into_iter().skip(1)) {
+        if let Some(slot) = replies.get_mut(index) {
+            *slot = reply;
+        }
+    }
+    Ok(replies)
+}
+
+/// Maps a submit pipeline's `EVALSHA` replies to one outcome per request.
 fn submit_outcomes(replies: Vec<Value>, requests: usize) -> Vec<SubmitOutcome> {
-    let mut replies = replies.into_iter();
-    let _load = replies.next();
     if replies.len() != requests {
         let error = Arc::new(ProducerError::UnexpectedReply("submit_request"));
         return (0..requests)
             .map(|_| SubmitOutcome::Unknown(error.clone()))
             .collect();
     }
-    replies.map(submit_outcome).collect()
+    replies.into_iter().map(submit_outcome).collect()
 }
 
-/// Turns a receive pipeline's replies, the script load first, into deliveries leased by
+/// Turns a receive pipeline's `EVALSHA` replies into deliveries leased by
 /// `owners`, keeping every delivery and the first error.
 fn assemble_receive(replies: Vec<Value>, owners: Vec<RequestToken>) -> Attempt {
     let mut received = Received::default();
     let mut retry_now = false;
-    let mut replies = replies.into_iter();
-    if let Some(Value::ServerError(error)) = replies.next() {
-        received.error = Some(ProducerError::Redis(error.into()));
-        return Attempt {
-            received,
-            retry_now,
-        };
-    }
     if replies.len() != owners.len() {
         received.error = Some(ProducerError::UnexpectedReply("receive_result"));
     }
-    for (reply, owner) in replies.zip(owners) {
+    for (reply, owner) in replies.into_iter().zip(owners) {
         let parsed = match reply {
             Value::ServerError(error) => Err(ProducerError::Redis(error.into())),
             reply => parse_receive_reply(reply),
@@ -763,10 +881,10 @@ mod tests {
 
     use crate::producer::{Lease, LeaseKind, ProducerError, SubmitOutcome, UnparsableReason};
     use crate::redis_sortedset::{
-        PIPELINE_MAX_BYTES, PIPELINE_MAX_REQUESTS, ReceiveReply, ResultKeys, SubmitPlan,
-        SubmitRoute, UNWRITTEN_CODES, assemble_receive, identity_of, parse_receive_reply,
-        parse_result, pipeline_chunks, plan_submit, redis_lease, split_at_enqueue_seq,
-        submit_outcome, submit_outcomes,
+        PIPELINE_MAX_BYTES, PIPELINE_MAX_REQUESTS, ReceiveReply, ResultKeys, SubmitRoute,
+        UNWRITTEN_CODES, assemble_receive, identity_of, parse_receive_reply, parse_result,
+        pipeline_chunks, plan_submit, redis_lease, split_at_enqueue_seq, submit_outcome,
+        submit_outcomes,
     };
     use crate::wire::{QueueName, Request, RequestId, RequestToken, UnixSeconds};
     use redis::Value;
@@ -779,12 +897,6 @@ mod tests {
             UnixSeconds(1_700_003_600),
             payload.map(|p| RawValue::from_string(p.to_owned()).unwrap()),
         )
-    }
-
-    fn strings(args: &[Vec<u8>]) -> Vec<String> {
-        args.iter()
-            .map(|a| String::from_utf8(a.clone()).unwrap())
-            .collect()
     }
 
     fn bulk(s: &str) -> Value {
@@ -800,8 +912,9 @@ mod tests {
         let token = RequestToken::from_bytes([0x11; 16]);
         let requests = QueueName::new("requests").unwrap();
         let results = QueueName::new("results").unwrap();
+        let req = request(&token, Some(r#"{"model":"m"}"#));
         let plan = plan_submit(
-            &request(&token, Some(r#"{"model":"m"}"#)),
+            &req,
             &SubmitRoute {
                 request_queue: &requests,
                 result_queue: &results,
@@ -811,8 +924,10 @@ mod tests {
         )
         .unwrap();
         let tok = token.as_str();
+        let keys = plan.keys();
+        let args = plan.args();
         assert_eq!(
-            plan.keys,
+            keys,
             [
                 "request-seq:requests:1700003600".to_owned(),
                 "request-active:req-1".to_owned(),
@@ -821,7 +936,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            strings(&plan.args),
+            args,
             [
                 tok.to_owned(),
                 "3599250".to_owned(),
@@ -836,8 +951,8 @@ mod tests {
         );
         assert_eq!(
             plan.size(),
-            plan.keys.iter().map(String::len).sum::<usize>()
-                + plan.args.iter().map(Vec::len).sum::<usize>()
+            keys.iter().map(String::len).sum::<usize>()
+                + args.iter().map(String::len).sum::<usize>()
         );
     }
 
@@ -851,14 +966,15 @@ mod tests {
             payload_keys: true,
         };
         let tok = token.as_str();
-        let with_payload =
-            plan_submit(&request(&token, Some(r#"{"prompt":"p"}"#)), &route, 0).unwrap();
-        assert_eq!(with_payload.keys.len(), 5);
+        let req_with = request(&token, Some(r#"{"prompt":"p"}"#));
+        let with_payload = plan_submit(&req_with, &route, 0).unwrap();
+        let keys = with_payload.keys();
+        assert_eq!(keys.len(), 5);
         assert_eq!(
-            with_payload.keys.last().unwrap(),
+            keys.last().unwrap(),
             &format!("request-payload:req-1:{tok}")
         );
-        let args = strings(&with_payload.args);
+        let args = with_payload.args();
         assert_eq!(args[1], "1", "an active TTL rounds up to one millisecond");
         assert!(args[3].ends_with(r#""enqueue_seq":"#));
         assert!(args[4].starts_with(&format!(
@@ -869,8 +985,9 @@ mod tests {
         assert_eq!(args[7], r#"{"prompt":"p"}"#);
         assert_eq!(args[8], "600001");
 
-        let without_payload = plan_submit(&request(&token, None), &route, 5_000).unwrap();
-        let args = strings(&without_payload.args);
+        let req_without = request(&token, None);
+        let without_payload = plan_submit(&req_without, &route, 5_000).unwrap();
+        let args = without_payload.args();
         assert_eq!(args[7], "");
         assert_eq!(args[8], "605000");
     }
@@ -879,11 +996,12 @@ mod tests {
     fn splices_the_sequence_into_the_envelope() {
         let token = RequestToken::from_bytes([0; 16]);
         let queue = QueueName::new("q").unwrap();
-        let SubmitPlan { args, .. } = plan_submit(
-            &request(
-                &token,
-                Some(r#"{"enqueue_seq":-1,"prompt":"\"enqueue_seq\":-1"}"#),
-            ),
+        let req = request(
+            &token,
+            Some(r#"{"enqueue_seq":-1,"prompt":"\"enqueue_seq\":-1"}"#),
+        );
+        let plan = plan_submit(
+            &req,
             &SubmitRoute {
                 request_queue: &queue,
                 result_queue: &queue,
@@ -892,7 +1010,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let args = strings(&args);
+        let args = plan.args();
         for seq in [1u64, 42, 2_097_151, 2_097_152] {
             let spliced = format!("{}{seq}{}", args[3], args[4]);
             let value: serde_json::Value = serde_json::from_str(&spliced).unwrap();
@@ -933,7 +1051,6 @@ mod tests {
     fn maps_submit_replies_to_outcomes() {
         let outcomes = submit_outcomes(
             vec![
-                bulk("sha"),
                 Value::Int(1),
                 Value::Int(0),
                 server_error("ERR user_script:4: value is not an integer"),
@@ -955,19 +1072,16 @@ mod tests {
             SubmitOutcome::Unknown(ref e) if matches!(**e, ProducerError::UnexpectedReply(_))
         ));
 
-        let short = submit_outcomes(vec![bulk("sha"), Value::Int(1)], 2);
+        let short = submit_outcomes(vec![Value::Int(1)], 2);
         assert!(short.iter().all(|o| matches!(o, SubmitOutcome::Unknown(_))));
         assert_eq!(short.len(), 2);
 
-        let unloaded = submit_outcomes(
-            vec![server_error("ERR load failed"), server_error("NOSCRIPT x")],
-            1,
-        );
+        let unloaded = submit_outcomes(vec![server_error("NOSCRIPT x")], 1);
         assert!(
             matches!(unloaded[..], [SubmitOutcome::Unknown(_)]),
             "NOSCRIPT means the script never ran"
         );
-        let cached = submit_outcomes(vec![server_error("LOADING x"), Value::Int(3)], 1);
+        let cached = submit_outcomes(vec![Value::Int(3)], 1);
         assert!(matches!(cached[..], [SubmitOutcome::Enqueued]));
     }
 
@@ -1006,7 +1120,6 @@ mod tests {
         };
         let attempt = assemble_receive(
             vec![
-                bulk("sha"),
                 claimed("a"),
                 server_error("ERR Script killed by user with SCRIPT KILL..."),
                 claimed("b"),
@@ -1036,7 +1149,7 @@ mod tests {
         assert!(!attempt.retry_now);
 
         let again = assemble_receive(
-            vec![bulk("sha"), Value::Array(vec![Value::Int(0)])],
+            vec![Value::Array(vec![Value::Int(0)])],
             owners[..1].to_vec(),
         );
         assert!(again.retry_now);

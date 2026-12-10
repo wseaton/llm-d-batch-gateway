@@ -51,13 +51,12 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 #[must_use]
 pub fn result_channel(route: &str) -> String {
     let digest = openssl::sha::sha256(route.as_bytes());
-    digest
-        .iter()
-        .take(DIGEST_BYTES)
-        .fold(String::from(CHANNEL_PREFIX), |mut channel, byte| {
-            channel.push_str(&format!("{byte:02x}"));
-            channel
-        })
+    let mut channel = String::with_capacity(CHANNEL_PREFIX.len() + DIGEST_BYTES * 2);
+    channel.push_str(CHANNEL_PREFIX);
+    if let Some(prefix) = digest.get(..DIGEST_BYTES) {
+        crate::wire::push_hex(&mut channel, prefix);
+    }
+    channel
 }
 
 /// A `LISTEN` session on one result route's channel, kept by a background task until
