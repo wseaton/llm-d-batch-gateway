@@ -32,6 +32,7 @@ use batch_gateway_core::{
         contracts::FilePurpose,
         service::{FileService as _, FileServiceError, NewFileContent},
     },
+    trace_context::TraceContext,
 };
 use batch_gateway_worker::{
     gc::{OrphanSweep, WorkerGc},
@@ -39,8 +40,8 @@ use batch_gateway_worker::{
 };
 use bytes::Bytes;
 use common::{
-    Gateway, MODEL, OBJECTIVE, Recorder, Scenario, TENANT, Transport, chat, chat_for, line,
-    one_line,
+    Gateway, MODEL, OBJECTIVE, Recorder, Scenario, TENANT, TRACEPARENT, TRACESTATE, Transport,
+    chat, chat_for, line, one_line,
 };
 use futures::StreamExt as _;
 use object_store::{ObjectStoreExt as _, path::Path};
@@ -182,8 +183,12 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
     headers.insert("X-Batch-Pass", "through-e2e").unwrap();
     headers.insert("X-Not-Allowed", "dropped-e2e").unwrap();
     headers.insert("Transfer-Encoding", "chunked").unwrap();
+    headers.insert("Traceparent", "00-forged").unwrap();
     let text = format!("\n{}", input(&bodies)).replace('\n', "\r\n");
-    let created = scenario.create(&text, "24h", headers).await;
+    let trace = TraceContext::from_stored(TRACEPARENT, Some(TRACESTATE)).unwrap();
+    let created = scenario
+        .create_traced(&text, "24h", headers, Some(trace))
+        .await;
     let batch = scenario.terminal(&created.id, WAIT).await;
     assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");
     assert_eq!(
@@ -223,15 +228,21 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
             exchange.request_head
         );
         assert_eq!(
-            exchange.header("x-gateway-inference-objective").as_deref(),
+            exchange.header("x-llm-d-inference-objective").as_deref(),
             Some(OBJECTIVE)
         );
         assert_eq!(
-            exchange
-                .header("x-gateway-inference-fairness-id")
-                .as_deref(),
+            exchange.header("x-llm-d-inference-fairness-id").as_deref(),
             Some(TENANT)
         );
+        assert_eq!(
+            exchange.header("traceparent").as_deref(),
+            Some(TRACEPARENT),
+            "the stored trace context reaches the server through an llm-d-async without \
+             tracing, replacing any forged value: {}",
+            exchange.request_head
+        );
+        assert_eq!(exchange.header("tracestate").as_deref(), Some(TRACESTATE));
     }
     let (epoch, owner, headers_cleared) = scenario.ownership(&batch.id).await;
     assert_eq!(
@@ -252,7 +263,7 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
     assert_eq!(worker.count("requests_enqueued"), 6);
     assert_eq!(worker.count("results_recorded"), 6);
     assert_eq!(worker.count("output_files_created"), 1);
-    assert_eq!(worker.count("pass_through_headers_dropped"), 2);
+    assert_eq!(worker.count("pass_through_headers_dropped"), 3);
     worker.stop().await;
 }
 

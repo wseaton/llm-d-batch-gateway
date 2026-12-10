@@ -105,6 +105,7 @@ impl Harness {
                 metadata: None,
                 output_expires_after: None,
                 sealed_headers: SealedBytes::from_stored(format!("sealed-{n}").into_bytes()),
+                trace_context: None,
             })
             .await
             .unwrap();

@@ -28,7 +28,7 @@ What each section needs decided. Everything not named here has a usable default.
 | `batches` | `extra_endpoints`, the completion window range, `pass_through_headers`. |
 | `gc` | `interval`, `orphaned_output_grace` (see [Garbage collection](#garbage-collection)). |
 | `worker` | `routing` (a queue for every model served), `transport` (kind, URL, `result_queue`), `max_concurrent_batches`, `ingest.max_lines`, `results.spill_threshold_bytes`. |
-| `logging`, `tracing` | `format` (`json` or `text`), `level` (`RUST_LOG` replaces it), `otlp_endpoint`. |
+| `logging`, `tracing` | `format` (`json` or `text`), `level` (`RUST_LOG` replaces it); `otlp_endpoint`, `service_name`, `sampler` (see [Tracing](#tracing)). |
 | `sealing` | Scheme and keys (see [Sealing keys](#sealing-keys)). |
 
 ## Secrets
@@ -165,6 +165,66 @@ Every family is defined in [metrics.md](metrics.md). Signals that mean something
 The gateway does not export llm-d-async queue depth or `process_*` metrics; use llm-d-async's
 own metrics and container metrics.
 
+## Tracing
+
+With `tracing.otlp_endpoint` set (plaintext OTLP gRPC), the process exports spans under
+`tracing.service_name`; the chart names them `batch-gateway-api`, `batch-gateway-worker` and
+`batch-gateway-gc`. `tracing.sampler.kind` is `always_on` (default), `parent_based_ratio` (follow
+a sampled parent, otherwise keep `ratio` of new traces) or `ratio` (keep `ratio` of traces,
+ignoring the parent). How the context travels is in
+[architecture.md](architecture.md#trace-context).
+
+- The context is stored on every batch whether or not spans are exported, so a gateway without
+  an endpoint still passes the client's trace id to llm-d-async and the model servers.
+- Spans are created at `info`. A `level` or `RUST_LOG` that turns `info` off for the gateway
+  crates turns the API and worker spans off too; propagation then falls back to the stored
+  client context.
+- Each hop samples on its own. The endpoint picker defaults to `parentbased_traceidratio` at 0.1
+  and vLLM and llm-d-async to the OTel SDK defaults (`parentbased_always_on`); a parent-based hop
+  keeps a trace only when the gateway marked it sampled. `always_on` and `ratio` ignore the
+  client's sampled flag; with export on, the hops after the gateway follow the gateway's
+  decision, and with it off, the client's.
+- Per hop, to see the whole trace: llm-d-async needs `OTEL_EXPORTER_OTLP_ENDPOINT` (without it,
+  it neither exports nor extracts, and forwards our header unchanged); the endpoint picker needs
+  `--tracing=true` (chart `router.tracing.enabled`); vLLM needs `--otlp-traces-endpoint` and
+  records one `llm_request` span per request. Working settings:
+  [`deploy/e2e`](../deploy/e2e) (gateway variant).
+- Batches created before the upgrade to batches schema 2 have no stored context; their worker
+  spans start new traces.
+
+## Flow control through the endpoint picker
+
+The worker leaves admission and fairness to the llm-d-router endpoint picker in front of the
+model servers. Per route (`worker.routing.models.*` or `default_route`), `inference_objective`
+names an InferenceObjective; the worker sends it as `x-llm-d-inference-objective` and, with
+`fairness_id_from_tenant` (default), the batch tenant as `x-llm-d-inference-fairness-id`. These
+are set after the pass-through headers, and the allowlist refuses both names, so a client cannot
+change its band or flow.
+
+What the endpoint picker needs for batch traffic:
+
+- The `flowControl` feature gate, a priority band for the batch objective (for example -10)
+  with `round-robin-fairness-policy` so tenants share it, and a queue TTL under llm-d-async's
+  `--request-timeout` (default 5m). The default fairness policy is `global-strict`, which serves
+  flows in arrival order and lets one tenant's large batch hold everyone else back.
+- llm-d-async `--concurrency` well above the pool's dispatch capacity. llm-d-async drains its
+  queue earliest deadline first, so tenants interleave only among requests waiting in the
+  endpoint picker at the same time.
+- InferencePool `failureMode: FailClose` if fairness must hold: under `FailOpen` an unreachable
+  endpoint picker lets requests through unqueued.
+
+What shedding looks like: a request rejected for capacity or a per-flow limit gets 429
+`rejected-saturated` or `rejected-flow-limit`, one whose queue TTL ran out 429
+`rejected-ttl-expired`, and one with no endpoints 503 `rejected-no-endpoints` (header
+`x-llm-d-request-dropped-reason`). llm-d-async retries 429 and 5xx with backoff until the
+request's deadline, which is the batch's `expires_at`, so shedding delays lines rather than
+failing them. A line still refused when the batch expires ends in the error or output file with
+`batch_expired` or the last 429 or 503 response. Watch
+`llm_d_epp_flow_control_requests_total{outcome=~"Rejected.*|Evicted.*"}`, the queue size and
+wait per `fairness_id`, and llm-d-async's retry counters; a steady rejection rate means every
+retry costs an llm-d-async round trip and an admission. The worker does not send
+`x-llm-d-slo-ttft-ms` ([known-gaps.md](known-gaps.md)).
+
 ## Garbage collection
 
 The `gc` role runs every `gc.interval` seconds:
@@ -265,13 +325,17 @@ FROM batch_gateway_files GROUP BY tenant_id HAVING sum(bytes) <> 0` in one trans
 
 ## Upgrades and schema versions
 
-Each table group carries a version: files 2, batches 1, worker tables 1. Startup creates
+Each table group carries a version: files 2, batches 2, worker tables 1. Startup creates
 missing tables and indexes (`CREATE ... IF NOT EXISTS`), checks every existing table against
 its expected columns and keys, and stamps the version on first use. Files version 1 (no usage
 ledger) is upgraded at startup in the same transaction: the ledger is created and filled with
 each tenant's `sum(bytes)`, then the version is set to 2. Stop every process of the older
 release before the first process of the new one starts; one still running after the upgrade
-changes rows without the ledger (see [Storage quota ledger](#storage-quota-ledger)). Any other
+changes rows without the ledger (see [Storage quota ledger](#storage-quota-ledger)). Batches
+version 1 is upgraded the same way: the nullable `traceparent` and `tracestate` columns and
+their check are added, existing rows keep no trace context, and the version is set to 2. A
+process of the older release that is already running keeps working against the upgraded table
+(the batches it creates carry no trace context) but cannot start again. Any other
 stored version different from the one the binary writes stops startup with `schema version
 mismatch`; an existing table missing a column or key stops it with a table contract error.
 Concurrent starts serialize on a schema lock, so the upgrade runs once and rolling restarts
@@ -284,7 +348,8 @@ praxis-ai; [the filter README](../crates/praxis-batch-filters/README.md) covers 
 configuration and every behaviour difference. What runs where:
 
 - praxis-ai: the two filters, each with the `api` limits and the shared sections (`tenancy`,
-  `postgres`, `store`, `files`, `batches`, `sealing`), plus praxis `request_id` before them.
+  `postgres`, `store`, `files`, `batches`, `sealing`), plus praxis `request_id` and
+  `trace_context` before them.
 - `batch-gateway` with roles `worker` and `gc` (chart: `deployments.api.enabled: false`) against
   the same Postgres database and tables, the same store, and keys that open what the filters
   seal.

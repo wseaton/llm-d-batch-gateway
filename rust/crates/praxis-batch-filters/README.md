@@ -86,12 +86,20 @@ sections. A configuration reload keeps them when these sections are unchanged.
 When the sections change, the reload builds new services.
 
 - Give each filter a `path_prefix` condition (`/v1/files`, `/v1/batches`).
-  Otherwise every request on the chain is buffered before the filters run.
+  Otherwise praxis buffers the body of every request on the chain, whatever
+  its route, before the filters run.
 - Put the filters in a top-level chain, not a branch chain. Branch chains
   never get a buffered body.
 - Put praxis `request_id` before the filters. The filters stamp the id it
   resolved, client-supplied or generated, in `x-request-id` on their
   responses themselves: praxis echoes only a client-supplied id.
+- Put praxis `trace_context` before the filters so a created batch joins the
+  client's trace. The batch filter stores the hop context that filter queued
+  (the client's trace id, and a span id praxis generated); without it, the
+  request's own valid `traceparent` and `tracestate`. The worker parents its
+  `process-batch` span on the stored context. Because the filters answer the
+  request, praxis never sends the hop upstream, and its span is in the trace
+  only if praxis exports its own spans.
 - Do not use the praxis-ai `state_owner` filter with these filters. It strips
   its identity headers before they run. The owner comes from the trusted
   tenant header in `tenancy`.
@@ -111,5 +119,6 @@ When the sections change, the reload builds new services.
 | Known path, wrong method | 405 with `Allow` | same |
 | `x-request-id` | generated or echoed | stamped by the filters with the id praxis `request_id` resolved (client-supplied or generated); without that filter, the request id praxis tracks, if any |
 | Owner | trusted tenant header | same (no praxis `StateOwner`) |
+| Stored trace parent | the API's `POST /v1/batches` span | the hop span of praxis `trace_context`, else the client's span |
 | `/health` | served | not served; praxis has `/healthy` and `/ready` on its admin address |
 | Metrics | `/metrics` on the observability listener, own registry | praxis admin `/metrics`, praxis recorder; duration is a summary; praxis 413s not counted |

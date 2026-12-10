@@ -1,0 +1,133 @@
+# llm-d-router-gateway v1.1.0 for the gateway variant of the e2e: release
+# e2e-router creates the InferencePool e2e-router (FailClose), the endpoint
+# picker e2e-router-epp with flow control on and span export to Jaeger, the
+# HTTPRoute e2e-router on Gateway e2e-inference-gateway (manifests/gateway.yaml)
+# and the InferenceObjectives the batch worker and the acceptance test name.
+# Metrics auth is off so the release creates no cluster-scoped RBAC.
+#
+# Priority bands, one per objective, each with its own fairness policy and
+# queue TTL, so every acceptance scenario runs without redeploying:
+#
+#   objective     priority  fairness       TTL   used by
+#   interactive    100      round-robin    60s   requests sent straight to the gateway
+#   batch          -10      round-robin    240s  batch lines of every model but the two below
+#   batch-strict   -20      global-strict  240s  e2e-strict lines (fairness control run)
+#   batch-ttl      -30      round-robin    5s    e2e-ttl lines (queue expiry run)
+#
+# 240s stays under llm-d-async's 5m --request-timeout, so a queued request
+# expires in the endpoint picker, comes back as a 429 and is retried, rather
+# than timing out in llm-d-async. Saturation is counted by the endpoint picker
+# itself (concurrency-detector, 8 requests per endpoint, vLLM --max-num-seqs 8),
+# so the queue forms with modest load and no metrics scrape lag.
+provider:
+  name: istio
+
+httpRoute:
+  create: true
+  inferenceGatewayName: e2e-inference-gateway
+  requestTimeout: 600s
+
+router:
+  modelServers:
+    matchLabels:
+      app.kubernetes.io/name: vllm
+      app.kubernetes.io/part-of: batch-gateway-e2e
+    targetPorts:
+      - number: 8000
+
+  inferencePool:
+    create: true
+    failureMode: FailClose
+
+  inferenceObjectives:
+    - name: interactive
+      priority: 100
+    - name: batch
+      priority: -10
+    - name: batch-strict
+      priority: -20
+    - name: batch-ttl
+      priority: -30
+
+  epp:
+    image:
+      tag: v1.1.0
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: "1"
+        memory: 1Gi
+      limits:
+        memory: 4Gi
+    pluginsConfigFile: flow-control.yaml
+    pluginsCustomConfig:
+      flow-control.yaml: |
+        apiVersion: llm-d.ai/v1
+        kind: EndpointPickerConfig
+        featureGates:
+        - flowControl
+        plugins:
+        - type: queue-scorer
+        - type: kv-cache-utilization-scorer
+        - type: prefix-cache-scorer
+        - type: max-score-picker
+        - type: metrics-data-source
+          parameters:
+            scheme: http
+            path: /metrics
+            insecureSkipVerify: true
+        - type: core-metrics-extractor
+        - type: round-robin-fairness-policy
+        - type: global-strict-fairness-policy
+        - type: fcfs-ordering-policy
+        - type: concurrency-detector
+          parameters:
+            maxConcurrency: 8
+            concurrencyMode: requests
+        schedulingProfiles:
+        - name: default
+          plugins:
+          - pluginRef: queue-scorer
+            weight: 2
+          - pluginRef: kv-cache-utilization-scorer
+            weight: 2
+          - pluginRef: prefix-cache-scorer
+            weight: 3
+          - pluginRef: max-score-picker
+        flowControl:
+          maxRequests: "4k"
+          defaultRequestTTL: 240s
+          saturationDetector:
+            pluginRef: concurrency-detector
+          priorityBands:
+          - priority: 100
+            maxRequests: "500"
+            defaultRequestTTL: 60s
+            fairnessPolicyRef: round-robin-fairness-policy
+            orderingPolicyRef: fcfs-ordering-policy
+          - priority: -10
+            maxRequests: "2k"
+            fairnessPolicyRef: round-robin-fairness-policy
+            orderingPolicyRef: fcfs-ordering-policy
+          - priority: -20
+            maxRequests: "2k"
+            fairnessPolicyRef: global-strict-fairness-policy
+            orderingPolicyRef: fcfs-ordering-policy
+          - priority: -30
+            maxRequests: "2k"
+            defaultRequestTTL: 5s
+            fairnessPolicyRef: round-robin-fairness-policy
+            orderingPolicyRef: fcfs-ordering-policy
+
+  monitoring:
+    prometheus:
+      enabled: false
+      auth:
+        enabled: false
+
+  tracing:
+    enabled: true
+    otelExporterEndpoint: http://jaeger:4317
+    sampling:
+      sampler: parentbased_always_on
+      samplerArg: "1"

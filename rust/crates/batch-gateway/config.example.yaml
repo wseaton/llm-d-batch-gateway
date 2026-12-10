@@ -182,7 +182,9 @@ batches:
   # Request headers captured at batch creation and sent on every request
   # dispatched for the batch. They are sealed (see sealing) before storage,
   # and the worker forwards only those still on this list. Hop-by-hop and
-  # framing headers are never forwarded.
+  # framing headers are never forwarded. traceparent, tracestate, baggage and
+  # the x-llm-d-*, x-gateway-* and x-slo-* inference routing headers are set
+  # by the worker and cannot be listed: such a list fails to load.
   pass_through_headers: []
 
 gc:
@@ -268,12 +270,14 @@ worker:
       Qwen/Qwen2.5-0.5B-Instruct:
         # Required. llm-d-async request queue.
         queue: batch-gateway:requests
-        # Sent as x-gateway-inference-objective. Unset by default.
+        # Sent as x-llm-d-inference-objective, the InferenceObjective the
+        # endpoint picker reads for priority. Unset by default.
         # inference_objective: batch
     # Route of every other model. Unset by default.
     # default_route:
     #   queue: batch-gateway:requests
-    # Send the batch tenant as x-gateway-inference-fairness-id.
+    # Send the batch tenant as x-llm-d-inference-fairness-id, the endpoint
+    # picker's flow-control fairness key.
     fairness_id_from_tenant: true
   # Required. The llm-d-async transport, kind redis (a sorted-set queue per
   # queue name on a standalone Redis) or sql (Postgres).
@@ -305,10 +309,22 @@ logging:
   level: info
 
 tracing:
-  # OTLP gRPC endpoint for spans. No export when unset. W3C traceparent on
-  # incoming requests is honored either way.
+  # OTLP gRPC endpoint for spans. No export when unset. Trace context
+  # propagates either way: a batch is stored with the trace context of the
+  # request that created it (the API span when exported, else the client's
+  # valid traceparent and tracestate), and the worker sends it on every
+  # dispatched request in the llm-d-async message metadata and headers.
   # otlp_endpoint: http://otel-collector:4317
   service_name: batch-gateway
+  # Which spans are recorded and exported: always_on (default, ignores the
+  # sampled flag of a client's traceparent), parent_based_ratio (follows a
+  # remote parent's flag, samples ratio of new traces) or ratio (samples
+  # ratio of traces by trace ID). A span that is not sampled still passes
+  # its trace ID on with the sampled flag cleared, and downstream
+  # parent-based samplers (llm-d-async, the endpoint picker) follow it.
+  sampler:
+    kind: always_on
+  # sampler: {kind: parent_based_ratio, ratio: 0.1}
 
 # Encryption at rest of captured pass-through headers. Enabled by default:
 # with sealing enabled and no key configured the gateway refuses to start.

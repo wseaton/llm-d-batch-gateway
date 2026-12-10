@@ -1,0 +1,52 @@
+# The Istio Gateway of the gateway variant, on the cluster's existing istio
+# GatewayClass. istiod creates the e2e-inference-gateway-istio Deployment and
+# ClusterIP Service in this namespace from the parameters ConfigMap, and
+# deletes them with the Gateway. The llm-d-router-gateway release e2e-router
+# attaches its HTTPRoute to it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: e2e-inference-gateway
+  labels:
+    app.kubernetes.io/name: e2e-inference-gateway
+    app.kubernetes.io/part-of: batch-gateway-e2e
+data:
+  service: |
+    spec:
+      type: ClusterIP
+  deployment: |
+    spec:
+      template:
+        spec:
+          containers:
+          - name: istio-proxy
+            resources:
+              requests:
+                cpu: "1"
+                memory: 1Gi
+              limits:
+                memory: 4Gi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: e2e-inference-gateway
+  labels:
+    app.kubernetes.io/name: e2e-inference-gateway
+    app.kubernetes.io/part-of: batch-gateway-e2e
+spec:
+  gatewayClassName: istio
+  infrastructure:
+    labels:
+      app.kubernetes.io/part-of: batch-gateway-e2e
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: e2e-inference-gateway
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Same

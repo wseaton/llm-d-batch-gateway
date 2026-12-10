@@ -8,6 +8,7 @@ use crate::{
     batches::model::BatchId,
     sealing::{SealError, SealedBytes, Sealer, keys::SecretBuf},
     secret::Secret,
+    trace_context::{BAGGAGE, TRACEPARENT, TRACESTATE},
 };
 
 /// Domain prefix of the additional authenticated data of sealed headers.
@@ -28,6 +29,16 @@ const NEVER_FORWARDED: [&str; 9] = [
     "upgrade",
 ];
 
+/// Headers the worker sets on every dispatched request: W3C Trace Context
+/// and Baggage. They can never be allowed, so a client value never reaches
+/// the inference endpoint.
+const RESERVED: [&str; 3] = [TRACEPARENT, TRACESTATE, BAGGAGE];
+
+/// Prefixes of the inference gateway and endpoint picker control headers:
+/// objective, fairness ID, queue TTL, SLO, model rewrite and destination
+/// endpoint headers. Like [`RESERVED`], they can never be allowed.
+const RESERVED_PREFIXES: [&str; 3] = ["x-llm-d-", "x-gateway-", "x-slo-"];
+
 /// Captured header values keyed by lowercase header name. Values are
 /// [`Secret`]s, so they never appear in `Debug` output or logs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -35,7 +46,8 @@ pub struct PassThroughHeaders(BTreeMap<String, Secret>);
 
 /// The pass-through allowlist: lowercase names of the headers captured at
 /// batch creation and forwarded on dispatch. Hop-by-hop and framing headers
-/// and `proxy-*` headers are never on it, even when configured.
+/// and `proxy-*` headers are never on it, even when configured. Reserved
+/// headers (see [`is_reserved`]) cannot be configured.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeaderAllowlist(BTreeSet<String>);
 
@@ -45,18 +57,20 @@ impl HeaderAllowlist {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidHeaderName`] for a name that is empty or not an
-    /// RFC 9110 token.
-    pub fn new<S: AsRef<str>>(
-        names: impl IntoIterator<Item = S>,
-    ) -> Result<Self, InvalidHeaderName> {
+    /// Returns [`AllowlistError::InvalidName`] for a name that is empty or
+    /// not an RFC 9110 token, and [`AllowlistError::Reserved`] for a
+    /// reserved name.
+    pub fn new<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Result<Self, AllowlistError> {
         let mut allowed = BTreeSet::new();
         for name in names {
             let name = name.as_ref();
             if name.is_empty() || !name.chars().all(is_token_char) {
-                return Err(InvalidHeaderName(name.to_owned()));
+                return Err(AllowlistError::InvalidName(name.to_owned()));
             }
             let name = name.to_ascii_lowercase();
+            if is_reserved(&name) {
+                return Err(AllowlistError::Reserved(name));
+            }
             if never_forwarded(&name) {
                 tracing::warn!(
                     header = %name,
@@ -90,6 +104,18 @@ impl HeaderAllowlist {
         });
         dropped
     }
+}
+
+/// Whether header `name`, in any case, is set by the worker on dispatch and
+/// so can never be a pass-through header: `traceparent`, `tracestate`,
+/// `baggage`, and every `x-llm-d-*`, `x-gateway-*` and `x-slo-*` header.
+#[must_use]
+pub fn is_reserved(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    RESERVED.contains(&name.as_str())
+        || RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Whether the lowercase header `name` is never captured or forwarded.
@@ -257,10 +283,19 @@ pub enum InvalidHeader {
     Encoding,
 }
 
-/// A configured pass-through header name is empty or not an RFC 9110 token.
+/// A configured pass-through allowlist is unusable.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("invalid pass-through header name `{0}`")]
-pub struct InvalidHeaderName(pub String);
+pub enum AllowlistError {
+    /// A name is empty or not an RFC 9110 token.
+    #[error("invalid pass-through header name `{0}`")]
+    InvalidName(String),
+    /// A name is reserved for trace context or inference routing headers
+    /// the worker sets itself.
+    #[error(
+        "pass-through header `{0}` is reserved: trace context and inference routing headers are set by the worker"
+    )]
+    Reserved(String),
+}
 
 /// Headers could not be sealed.
 #[derive(Debug, thiserror::Error)]
@@ -298,8 +333,8 @@ mod tests {
     use crate::{
         batches::{
             headers::{
-                HeaderAllowlist, InvalidHeader, InvalidHeaderName, OpenHeadersError,
-                PassThroughHeaders, sealing_aad,
+                AllowlistError, HeaderAllowlist, InvalidHeader, OpenHeadersError,
+                PassThroughHeaders, is_reserved, sealing_aad,
             },
             model::BatchId,
         },
@@ -485,13 +520,65 @@ mod tests {
         for name in ["", "x api", "x:y", "t\u{e9}"] {
             assert_eq!(
                 HeaderAllowlist::new([name]),
-                Err(InvalidHeaderName(name.to_owned()))
+                Err(AllowlistError::InvalidName(name.to_owned()))
             );
         }
         assert_eq!(
             HeaderAllowlist::new(Vec::<String>::new()).unwrap(),
             HeaderAllowlist::default()
         );
+    }
+
+    #[test]
+    fn reserved_names_cannot_be_allowed() {
+        for name in [
+            "traceparent",
+            "TraceParent",
+            "tracestate",
+            "baggage",
+            "x-llm-d-inference-objective",
+            "X-LLM-D-Inference-Fairness-Id",
+            "x-llm-d-inference-ttl",
+            "x-llm-d-slo-ttft-ms",
+            "x-llm-d-model-name-rewrite",
+            "x-gateway-inference-objective",
+            "x-gateway-inference-fairness-id",
+            "x-gateway-destination-endpoint",
+            "x-gateway-destination-endpoint-subset",
+            "x-slo-ttft-ms",
+        ] {
+            assert!(is_reserved(name), "{name}");
+            assert_eq!(
+                HeaderAllowlist::new(["authorization", name]),
+                Err(AllowlistError::Reserved(name.to_ascii_lowercase())),
+                "{name}"
+            );
+        }
+        for name in [
+            "x-llm-d",
+            "x-gateway",
+            "traceparent-x",
+            "x-baggage",
+            "authorization",
+        ] {
+            assert!(!is_reserved(name), "{name}");
+        }
+        assert_eq!(
+            AllowlistError::Reserved("baggage".to_owned()).to_string(),
+            "pass-through header `baggage` is reserved: trace context and inference routing headers are set by the worker"
+        );
+        let mut forged = PassThroughHeaders::default();
+        forged.insert("traceparent", "00-forged").unwrap();
+        forged
+            .insert("x-llm-d-inference-fairness-id", "forged")
+            .unwrap();
+        forged.insert("authorization", "Bearer x").unwrap();
+        let allowlist = HeaderAllowlist::new(["Authorization"]).unwrap();
+        assert_eq!(
+            allowlist.retain_allowed(&mut forged),
+            ["traceparent", "x-llm-d-inference-fairness-id"]
+        );
+        assert_eq!(forged.len(), 1);
     }
 
     #[test]

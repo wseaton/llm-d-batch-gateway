@@ -17,6 +17,7 @@ use crate::{
     },
     owner::StateOwner,
     sealing::SealedBytes,
+    trace_context::TraceContext,
 };
 
 /// A validated batch to record in status `validating` with zero counts.
@@ -43,6 +44,9 @@ pub struct NewBatch {
     /// opaquely until the batch ends; they are bound as a statement
     /// parameter, so database parameter logging records the ciphertext.
     pub sealed_headers: SealedBytes,
+    /// Trace context of the creating request, stored unsealed as the parent
+    /// of the batch's processing; `None` when the request carried none.
+    pub trace_context: Option<TraceContext>,
 }
 
 /// Failures at the batch catalog boundary.

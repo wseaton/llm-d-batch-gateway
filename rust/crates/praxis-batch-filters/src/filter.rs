@@ -1,7 +1,7 @@
 //! [`BatchGatewayFilter`]: the praxis adapter over
 //! [`batch_gateway_core::api`] for one API family.
 
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use batch_gateway_core::{
@@ -15,6 +15,7 @@ use batch_gateway_core::{
     },
     error::{ErrorResponse, ErrorType, HttpError},
     owner::StateOwner,
+    trace_context::{TRACEPARENT, TRACESTATE, TraceContext},
 };
 use bytes::Bytes;
 use http::{HeaderMap, header};
@@ -125,6 +126,7 @@ impl BatchGatewayFilter {
             route,
             query: ctx.request.uri.query(),
             headers: &headers,
+            trace: trace_context(&ctx.extra_request_headers, &headers),
             content_type: ctx
                 .request
                 .headers
@@ -230,6 +232,8 @@ struct Request<'a> {
     query: Option<&'a str>,
     /// Request headers as `(name, value)` pairs.
     headers: &'a [(&'a str, &'a [u8])],
+    /// Trace context a created batch is stored with.
+    trace: Option<TraceContext>,
     /// The `Content-Type` header, if it is visible ASCII.
     content_type: Option<&'a str>,
     /// The body read by praxis pre-read, if any.
@@ -254,7 +258,10 @@ impl<'a> Request<'a> {
             Operation::RetrieveBatch => api.retrieve_batch(owner, id).await,
             Operation::CancelBatch => api.cancel_batch(owner, id).await,
             Operation::CreateBatch => match self.buffered_body(self.limits.max_json_body_bytes) {
-                Ok(body) => api.create_batch(owner, body, self.headers).await,
+                Ok(body) => {
+                    api.create_batch(owner, body, self.headers, self.trace.clone())
+                        .await
+                }
                 Err(response) => response,
             },
             Operation::CreateFile => match self.buffered_body(self.limits.upload_body_limit) {
@@ -330,6 +337,24 @@ fn request_id<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
         .or_else(|| ctx.request_id())
 }
 
+/// The trace context a batch created by this request is stored with: the
+/// hop context a praxis `trace_context` filter earlier in the chain queued
+/// in `extra`, else the request's own valid `traceparent` and `tracestate`
+/// in `headers`.
+fn trace_context(
+    extra: &[(Cow<'static, str>, String)],
+    headers: &[(&str, &[u8])],
+) -> Option<TraceContext> {
+    let queued: Vec<(&str, &[u8])> = extra
+        .iter()
+        .filter(|(name, _value)| {
+            name.eq_ignore_ascii_case(TRACEPARENT) || name.eq_ignore_ascii_case(TRACESTATE)
+        })
+        .map(|(name, value)| (name.as_ref(), value.as_bytes()))
+        .collect();
+    TraceContext::from_headers(&queued).or_else(|| TraceContext::from_headers(headers))
+}
+
 /// Request headers as `(name, value)` pairs.
 fn header_pairs(headers: &HeaderMap) -> Vec<(&str, &[u8])> {
     headers
@@ -349,4 +374,66 @@ fn unavailable() -> ApiResponse {
             None,
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use crate::filter::trace_context;
+
+    const CLIENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const HOP: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01";
+
+    fn queued(pairs: &[(&'static str, &str)]) -> Vec<(Cow<'static, str>, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (Cow::Borrowed(*name), (*value).to_owned()))
+            .collect()
+    }
+
+    fn stored(extra: &[(Cow<'static, str>, String)], headers: &[(&str, &[u8])]) -> Option<String> {
+        trace_context(extra, headers).map(|trace| {
+            let state = trace
+                .tracestate()
+                .map(|state| format!(";{}", state.as_str()))
+                .unwrap_or_default();
+            format!("{}{state}", trace.traceparent())
+        })
+    }
+
+    #[test]
+    fn the_queued_hop_context_wins_over_the_inbound_one() {
+        let inbound: &[(&str, &[u8])] = &[
+            ("traceparent", CLIENT.as_bytes()),
+            ("tracestate", b"client=1"),
+        ];
+        assert_eq!(
+            stored(
+                &queued(&[
+                    ("x-request-id", "r"),
+                    ("TraceParent", HOP),
+                    ("tracestate", "hop=1")
+                ]),
+                inbound
+            ),
+            Some(format!("{HOP};hop=1"))
+        );
+        assert_eq!(
+            stored(&queued(&[("traceparent", HOP)]), inbound),
+            Some(HOP.to_owned()),
+            "a tracestate the hop stripped is not taken from the request"
+        );
+        assert_eq!(
+            stored(&queued(&[("x-request-id", "r")]), inbound),
+            Some(format!("{CLIENT};client=1")),
+            "without a trace_context filter the request's own context is stored"
+        );
+        assert_eq!(
+            stored(&queued(&[("traceparent", "garbage")]), inbound),
+            Some(format!("{CLIENT};client=1"))
+        );
+        assert_eq!(stored(&[], &[("traceparent", b"00-bad")]), None);
+        assert_eq!(stored(&[], &[]), None);
+    }
 }

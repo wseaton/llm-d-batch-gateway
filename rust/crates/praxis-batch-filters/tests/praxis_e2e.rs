@@ -6,6 +6,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     reason = "test helpers outside #[test] functions fail loudly"
 )]
@@ -175,6 +176,7 @@ filter_chains:
   - name: main
     filters:
       - filter: request_id
+      - filter: trace_context
 {files}{batches}      - filter: static_response
         status: 404
         headers:
@@ -476,6 +478,21 @@ async fn seed_batch_input(
 }
 
 const INPUT: &[u8] = b"{\"custom_id\":\"r1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}}\n";
+
+const CLIENT_TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+/// The stored `(traceparent, tracestate)` of batch `id`.
+async fn stored_trace(postgres: &Postgres, id: &str) -> (Option<String>, Option<String>) {
+    let pool = sqlx::PgPool::connect(&postgres.url).await.unwrap();
+    let stored =
+        sqlx::query_as("SELECT traceparent, tracestate FROM batch_gateway_batches WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    stored
+}
 
 #[tokio::test]
 async fn files_and_batches_are_served_inside_praxis() {
@@ -813,6 +830,34 @@ async fn files_and_batches_are_served_inside_praxis() {
     let batch_id = batch["id"].as_str().unwrap().to_owned();
     assert_eq!(batch["input_file_id"], file_id.as_str());
     assert_eq!(batch["status"], "validating");
+    let (traceparent, tracestate) = stored_trace(&postgres, &batch_id).await;
+    let traceparent = traceparent.expect("praxis starts a trace for a request without one");
+    assert_eq!(traceparent.len(), 55, "{traceparent}");
+    assert_eq!(tracestate, None);
+
+    let (status, _headers, traced) = json_of(
+        praxis
+            .request(Method::POST, "/v1/batches", Some("acme"))
+            .header("traceparent", CLIENT_TRACEPARENT)
+            .header("tracestate", "client=1")
+            .json(&create)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{traced}");
+    let (traceparent, tracestate) = stored_trace(&postgres, traced["id"].as_str().unwrap()).await;
+    let traceparent = traceparent.unwrap();
+    assert!(
+        traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+        "the batch joins the client's trace: {traceparent}"
+    );
+    assert!(
+        !traceparent.contains("00f067aa0ba902b7"),
+        "the parent is the praxis hop, not the client span: {traceparent}"
+    );
+    assert_eq!(tracestate.as_deref(), Some("client=1"));
 
     let (status, _headers, body) = json_of(
         praxis
@@ -838,7 +883,7 @@ async fn files_and_batches_are_served_inside_praxis() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"][0]["id"], batch_id.as_str());
+    assert_eq!(body["data"][0]["id"], traced["id"], "newest first");
 
     let (status, _headers, body) = json_of(
         praxis
@@ -937,7 +982,7 @@ async fn files_and_batches_are_served_inside_praxis() {
             ("DELETE", "/v1/files/{file_id}", "200", 1.0),
             ("GET", "/v1/batches", "200", 3.0),
             ("POST", "/v1/batches", "400", 1.0),
-            ("POST", "/v1/batches", "200", 1.0),
+            ("POST", "/v1/batches", "200", 2.0),
             ("GET", "/v1/batches/{batch_id}", "200", 1.0),
             ("GET", "/v1/batches/{batch_id}", "404", 1.0),
             ("POST", "/v1/batches/{batch_id}/cancel", "200", 1.0),

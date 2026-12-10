@@ -35,7 +35,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        checksum/config: {{ include "batch-gateway.configDocument" (dict "root" $ "deployment" $deployment) | sha256sum }}
+        checksum/config: {{ include "batch-gateway.configDocument" (dict "root" $ "name" $name "deployment" $deployment) | sha256sum }}
         checksum/secrets: {{ $secretsChecksum }}
         {{- with $podAnnotations }}
         {{- toYaml . | nindent 8 }}

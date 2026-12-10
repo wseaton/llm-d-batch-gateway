@@ -52,8 +52,24 @@ deployments:
       limits: {memory: 2Gi}
 # Each entry also accepts nodeSelector, tolerations, affinity,
 # topologySpreadConstraints, podAnnotations, extraEnv,
-# terminationGracePeriodSeconds and preStopSleepSeconds, overriding the
-# top-level value of the same name.
+# terminationGracePeriodSeconds, preStopSleepSeconds and tracing (any of
+# otlpEndpoint, serviceName, sampler), overriding the top-level value of the
+# same name.
+
+# Span export over OTLP gRPC. When otlpEndpoint is set, each Deployment's
+# config gets a tracing section with service name
+# <serviceNamePrefix>-<deployment name> (batch-gateway-api,
+# batch-gateway-worker, ...) unless its entry sets tracing.serviceName.
+# Leave config.tracing unset when using this. Trace context propagates to
+# llm-d-async whether or not spans are exported.
+tracing:
+  # For example http://otel-collector.observability.svc:4317.
+  otlpEndpoint: ""
+  serviceNamePrefix: batch-gateway
+  # always_on, or {kind: parent_based_ratio, ratio: 0.1} or
+  # {kind: ratio, ratio: 0.1}; see config.example.yaml.
+  sampler:
+    kind: always_on
 
 # The batch-gateway configuration file, rendered verbatim into a ConfigMap
 # per Deployment with `roles` set from the Deployment entry. Schema:

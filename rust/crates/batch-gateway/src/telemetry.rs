@@ -19,7 +19,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt as _,
 };
 
-use crate::config::{LogFormat, LoggingConfig, TracingConfig};
+use crate::config::{LogFormat, LoggingConfig, SamplerConfig, TracingConfig};
 
 /// The installed subscriber and, when export is configured, the span
 /// exporter to flush at exit.
@@ -79,7 +79,7 @@ impl Telemetry {
                     .build()
                     .map_err(TelemetryError::Exporter)?;
                 let provider = SdkTracerProvider::builder()
-                    .with_sampler(sampler())
+                    .with_sampler(sampler(tracing.sampler))
                     .with_batch_exporter(exporter)
                     .with_resource(
                         Resource::builder()
@@ -114,11 +114,17 @@ impl Telemetry {
     }
 }
 
-/// The span sampler: every span is sampled, whatever the sampled flag of a
-/// client's `traceparent`, which still links the span to the client's
-/// trace.
-const fn sampler() -> Sampler {
-    Sampler::AlwaysOn
+/// The span sampler `config` names. Under `always_on` every span is
+/// sampled, whatever the sampled flag of a client's `traceparent`, which
+/// still links the span to the client's trace.
+fn sampler(config: SamplerConfig) -> Sampler {
+    match config {
+        SamplerConfig::AlwaysOn {} => Sampler::AlwaysOn,
+        SamplerConfig::ParentBasedRatio { ratio } => {
+            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio.get())))
+        }
+        SamplerConfig::Ratio { ratio } => Sampler::TraceIdRatioBased(ratio.get()),
+    }
 }
 
 /// Install a log-only subscriber writing to standard error, for commands
@@ -177,7 +183,10 @@ mod tests {
         trace::{SamplingDecision, ShouldSample as _},
     };
 
-    use crate::telemetry::{HeaderExtractor, sampler};
+    use crate::{
+        config::SamplerConfig,
+        telemetry::{HeaderExtractor, sampler},
+    };
 
     #[test]
     fn a_remote_parent_does_not_decide_sampling() {
@@ -193,7 +202,7 @@ mod tests {
             let parent = TraceContextPropagator::new().extract(&HeaderExtractor(&headers));
             let trace_id = parent.span().span_context().trace_id();
             assert!(parent.span().span_context().is_remote());
-            let result = sampler().should_sample(
+            let result = sampler(SamplerConfig::AlwaysOn {}).should_sample(
                 Some(&parent),
                 trace_id,
                 "GET /v1/files",
@@ -207,6 +216,63 @@ mod tests {
                 "{flags}"
             );
         }
+    }
+
+    #[test]
+    fn configured_samplers_follow_or_ignore_the_parent() {
+        let decide = |config: SamplerConfig, flags: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "traceparent",
+                HeaderValue::from_str(&format!(
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-{flags}"
+                ))
+                .unwrap(),
+            );
+            let parent = TraceContextPropagator::new().extract(&HeaderExtractor(&headers));
+            let trace_id = parent.span().span_context().trace_id();
+            sampler(config)
+                .should_sample(
+                    Some(&parent),
+                    trace_id,
+                    "POST /v1/batches",
+                    &SpanKind::Server,
+                    &[],
+                    &[],
+                )
+                .decision
+        };
+        let ratio = |value: f64| value.try_into().unwrap();
+        let parent_based = |value| SamplerConfig::ParentBasedRatio {
+            ratio: ratio(value),
+        };
+        assert_eq!(
+            decide(parent_based(0.0), "01"),
+            SamplingDecision::RecordAndSample
+        );
+        assert_eq!(decide(parent_based(1.0), "00"), SamplingDecision::Drop);
+        assert_eq!(
+            decide(SamplerConfig::Ratio { ratio: ratio(0.0) }, "01"),
+            SamplingDecision::Drop
+        );
+        assert_eq!(
+            decide(SamplerConfig::Ratio { ratio: ratio(1.0) }, "00"),
+            SamplingDecision::RecordAndSample
+        );
+        let root = |config: SamplerConfig| {
+            sampler(config)
+                .should_sample(
+                    None,
+                    opentelemetry::trace::TraceId::from_bytes([7; 16]),
+                    "POST /v1/batches",
+                    &SpanKind::Server,
+                    &[],
+                    &[],
+                )
+                .decision
+        };
+        assert_eq!(root(parent_based(0.0)), SamplingDecision::Drop);
+        assert_eq!(root(parent_based(1.0)), SamplingDecision::RecordAndSample);
     }
 
     #[test]

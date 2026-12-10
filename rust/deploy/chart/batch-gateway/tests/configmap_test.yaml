@@ -120,3 +120,93 @@ tests:
             - worker
             - gc
         documentIndex: 1
+
+  - it: adds no tracing section without an OTLP endpoint
+    set:
+      config.api: null
+      config.observability: null
+      config.sealing: null
+      deployments.worker.tracing.serviceName: ignored
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - worker
+        documentIndex: 2
+
+  - it: names each Deployment's service and applies its overrides
+    set:
+      config.api: null
+      config.observability: null
+      config.sealing: null
+      tracing:
+        otlpEndpoint: http://jaeger-collector:4317
+        sampler:
+          kind: parent_based_ratio
+          ratio: 0.25
+      deployments.worker.tracing:
+        serviceName: batch-worker
+        sampler:
+          kind: always_on
+      deployments.gc.tracing.otlpEndpoint: http://other:4317
+    asserts:
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - api
+            tracing:
+              otlp_endpoint: http://jaeger-collector:4317
+              sampler:
+                kind: parent_based_ratio
+                ratio: 0.25
+              service_name: batch-gateway-api
+        documentIndex: 0
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - gc
+            tracing:
+              otlp_endpoint: http://other:4317
+              sampler:
+                kind: parent_based_ratio
+                ratio: 0.25
+              service_name: batch-gateway-gc
+        documentIndex: 1
+      - equal:
+          path: data["config.yaml"]
+          value: |
+            roles:
+            - worker
+            tracing:
+              otlp_endpoint: http://jaeger-collector:4317
+              sampler:
+                kind: always_on
+              service_name: batch-worker
+        documentIndex: 2
+
+  - it: uses the prefix for unnamed services
+    set:
+      tracing.otlpEndpoint: http://c:4317
+      tracing.serviceNamePrefix: bg
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "service_name: bg-api\n"
+        documentIndex: 0
+
+  - it: refuses tracing in config as well as from tracing
+    set:
+      tracing.otlpEndpoint: http://c:4317
+      config.tracing.service_name: x
+    asserts:
+      - failedTemplate:
+          errorMessage: "config.tracing is set from tracing and deployments.<name>.tracing; remove it from config"
+
+  - it: refuses a ratio sampler without a ratio and always_on with one
+    set:
+      tracing.sampler.kind: ratio
+    asserts:
+      - failedTemplate: {}

@@ -13,6 +13,7 @@ use crate::{
     ids::{RandomError, RandomSource, random_token},
     owner::StateOwner,
     sealing::SealedBytes,
+    trace_context::TraceContext,
 };
 
 /// Prefix of every worker identifier.
@@ -68,6 +69,9 @@ pub struct OwnedBatch {
     /// Sealed headers to forward on every dispatched request; `None` once
     /// cleared.
     pub sealed_headers: Option<SealedBytes>,
+    /// Trace context stored at creation, the parent of the batch's
+    /// processing; `None` when there is none or it no longer parses.
+    pub trace_context: Option<TraceContext>,
     /// The lease the claim granted.
     pub lease: BatchLease,
     /// Catalog clock when the claim was made.

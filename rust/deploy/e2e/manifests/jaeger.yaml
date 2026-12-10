@@ -1,0 +1,79 @@
+# Jaeger v2 all-in-one with in-memory storage, the trace backend of the
+# gateway variant. OTLP gRPC on jaeger:4317 and HTTP on jaeger:4318; the
+# query API and UI on jaeger:16686. Traces live until the pod restarts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  labels:
+    app.kubernetes.io/name: jaeger
+    app.kubernetes.io/part-of: batch-gateway-e2e
+spec:
+  selector:
+    app.kubernetes.io/name: jaeger
+  ports:
+    - name: grpc-otlp
+      port: 4317
+      targetPort: otlp-grpc
+      appProtocol: grpc
+    - name: http-otlp
+      port: 4318
+      targetPort: otlp-http
+    - name: http-query
+      port: 16686
+      targetPort: query
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  labels:
+    app.kubernetes.io/name: jaeger
+    app.kubernetes.io/part-of: batch-gateway-e2e
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: jaeger
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: jaeger
+        app.kubernetes.io/part-of: batch-gateway-e2e
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jaeger
+          image: docker.io/jaegertracing/jaeger:2.23.0
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: query
+              containerPort: 16686
+            - name: health
+              containerPort: 13133
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: health
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: health
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]

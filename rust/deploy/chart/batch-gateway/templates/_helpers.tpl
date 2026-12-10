@@ -136,10 +136,26 @@ checks the variable names and references.
 {{- printf "%s-%s" (include "batch-gateway.fullname" .root) .name | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{/* Takes (dict "root" $ "deployment" entry). */}}
+{{/*
+The config file of Deployment entry `name`: config with roles set from the
+entry and, when an OTLP endpoint is configured, a tracing section from
+tracing with each key the entry's tracing sets replaced whole.
+Takes (dict "root" $ "name" name "deployment" entry).
+*/}}
 {{- define "batch-gateway.configDocument" -}}
 {{- $config := deepCopy .root.Values.config }}
 {{- $_ := set $config "roles" .deployment.roles }}
+{{- $tracing := deepCopy (.root.Values.tracing | default dict) }}
+{{- range $key, $value := .deployment.tracing | default dict }}
+{{- $_ := set $tracing $key $value }}
+{{- end }}
+{{- if $tracing.otlpEndpoint }}
+{{- if hasKey .root.Values.config "tracing" }}
+{{- fail "config.tracing is set from tracing and deployments.<name>.tracing; remove it from config" }}
+{{- end }}
+{{- $serviceName := $tracing.serviceName | default (printf "%s-%s" ($tracing.serviceNamePrefix | default "batch-gateway") .name) }}
+{{- $_ := set $config "tracing" (dict "otlp_endpoint" $tracing.otlpEndpoint "service_name" $serviceName "sampler" ($tracing.sampler | default (dict "kind" "always_on"))) }}
+{{- end }}
 {{- toYaml $config }}
 {{- end }}
 

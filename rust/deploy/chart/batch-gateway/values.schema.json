@@ -35,8 +35,29 @@
         "podAnnotations": {"$ref": "#/definitions/stringMap"},
         "extraEnv": {"$ref": "#/definitions/envList"},
         "terminationGracePeriodSeconds": {"$ref": "#/definitions/nullableInt"},
-        "preStopSleepSeconds": {"type": "integer", "minimum": 0}
+        "preStopSleepSeconds": {"type": "integer", "minimum": 0},
+        "tracing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "otlpEndpoint": {"type": "string"},
+            "serviceName": {"type": "string", "minLength": 1},
+            "sampler": {"$ref": "#/definitions/sampler"}
+          }
+        }
       }
+    },
+    "sampler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"enum": ["always_on", "parent_based_ratio", "ratio"]},
+        "ratio": {"type": "number", "minimum": 0, "maximum": 1}
+      },
+      "if": {"properties": {"kind": {"const": "always_on"}}},
+      "then": {"not": {"required": ["ratio"]}},
+      "else": {"required": ["ratio"]}
     },
     "probe": {
       "type": "object",
@@ -87,6 +108,15 @@
       "minProperties": 1,
       "propertyNames": {"pattern": "^[a-z]([a-z0-9-]{0,20}[a-z0-9])?$"},
       "additionalProperties": {"$ref": "#/definitions/deployment"}
+    },
+    "tracing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "otlpEndpoint": {"type": "string"},
+        "serviceNamePrefix": {"type": "string", "minLength": 1},
+        "sampler": {"$ref": "#/definitions/sampler"}
+      }
     },
     "config": {"type": "object"},
     "secretFiles": {

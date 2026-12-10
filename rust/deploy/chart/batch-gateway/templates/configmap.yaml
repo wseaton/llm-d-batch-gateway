@@ -10,5 +10,5 @@ metadata:
     app.kubernetes.io/component: {{ $name }}
 data:
   config.yaml: |
-    {{- include "batch-gateway.configDocument" (dict "root" $ "deployment" $deployment) | nindent 4 }}
+    {{- include "batch-gateway.configDocument" (dict "root" $ "name" $name "deployment" $deployment) | nindent 4 }}
 {{- end }}

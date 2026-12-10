@@ -45,6 +45,7 @@ use llm_d_async_producer::{
 };
 use serde_json::value::RawValue;
 use tokio::time::Instant;
+use tracing::Instrument as _;
 
 use crate::{
     batch::{BatchRun, StepError, chain},
@@ -52,6 +53,7 @@ use crate::{
     input::{InputLine, InputLines, LineContent, body},
     metrics::Counter,
     routing::no_route_message,
+    trace,
 };
 
 /// What one owner remembers about a batch's dispatch between passes.
@@ -235,7 +237,8 @@ pub(crate) async fn pass(run: &mut BatchRun<'_>) -> Result<(), StepError> {
             run.dispatch.resume();
             return Ok(());
         }
-        match chunk(run, &mut bodies, lines).await? {
+        let span = tracing::info_span!("dispatch", lines = lines.len());
+        match chunk(run, &mut bodies, lines).instrument(span).await? {
             Next::After(last) => after = Some(last),
             Next::Pause => {
                 let settings = &run.context.settings;
@@ -321,6 +324,10 @@ async fn chunk(
         return Ok(Next::Stop);
     }
     let created = UnixSeconds::from_system_time(SystemTime::now());
+    let mut fields = BTreeMap::new();
+    if let Some(trace) = trace::outgoing(&tracing::Span::current(), run.trace_context.as_ref()) {
+        trace.insert_into(&mut fields);
+    }
     let mut assignments = Vec::new();
     let mut ready = Vec::new();
     let mut bytes = 0_usize;
@@ -374,6 +381,7 @@ async fn chunk(
         context
             .router
             .apply_headers(route, run.owner.tenant_id(), &mut headers);
+        headers.extend(fields.clone());
         ready.push(Ready {
             ordinal: line.ordinal,
             request_id: line.request_id.clone(),
@@ -385,7 +393,7 @@ async fn chunk(
                 created,
                 deadline: UnixSeconds(run.info.timestamps.expires_at),
                 payload: Some(payload),
-                metadata: BTreeMap::new(),
+                metadata: fields.clone(),
                 headers,
                 endpoint: Some(run.info.endpoint.as_str().to_owned()),
                 model: line.model,

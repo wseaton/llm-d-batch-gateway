@@ -1,7 +1,8 @@
 # Deploying the Rust batch gateway
 
 `chart/batch-gateway/` is the Helm chart. `e2e/` brings up a full stack (Postgres, Valkey,
-SeaweedFS, vLLM on two GPUs, llm-d-async) in one namespace and runs the acceptance test.
+SeaweedFS, vLLM on two GPUs, llm-d-async, and for the gateway variant an Istio Gateway, the
+llm-d-router endpoint picker and Jaeger) in one namespace and runs the acceptance test.
 Recipes below run from `rust/`.
 
 ## Image
@@ -35,6 +36,16 @@ chart mounts the key and sets `VARIABLE_FILE`):
 `devSecrets` and `sealing.devKeys` create them from values, for development only. Probes:
 `/health` (liveness, startup) and `/ready` (Postgres and schema) on the observability port,
 which also serves `/metrics` (`serviceMonitor.enabled: true`).
+
+## Tracing
+
+`tracing.otlpEndpoint` (OTLP gRPC, plaintext) turns span export on for every Deployment; each
+gets a `tracing` section with service name `<serviceNamePrefix>-<name>` (`batch-gateway-api`,
+`batch-gateway-worker`, `batch-gateway-gc`) and `tracing.sampler` (`{kind: always_on}`, or
+`parent_based_ratio` or `ratio` with a `ratio` from 0 to 1; pass numbers with `--set-json`).
+A `deployments.<name>.tracing` entry replaces any of `otlpEndpoint`, `serviceName` and
+`sampler` for that Deployment. Leave `config.tracing` unset: the chart refuses both. Trace
+context reaches llm-d-async whether or not spans are exported ([operations.md](../docs/operations.md#tracing)).
 
 ## Sealing keys
 
@@ -107,7 +118,36 @@ just e2e-teardown coreweave wseaton-batch-rs                  # (M) vLLM first, 
 just e2e-delete-namespace coreweave wseaton-batch-rs          # (M) only namespaces e2e created
 ```
 
-For the other transport, tear down (or use another namespace) and deploy with `sql`. `e2e-test`
+For the other transport, tear down (or use another namespace) and deploy with `sql`.
+
+### Gateway variant
+
+`--variant gateway` (or the `e2e-deploy-gateway` and `e2e-test-gateway` recipes) puts the
+llm-d-router endpoint picker between llm-d-async and vLLM and exports spans from every hop:
+
+| Piece | From | Notes |
+|---|---|---|
+| Jaeger 2.23.0 | `e2e/manifests/jaeger.yaml` | in-memory; OTLP on `jaeger:4317`, query on `:16686` |
+| Istio Gateway `e2e-inference-gateway` | `e2e/manifests/gateway.yaml` | existing `istio` GatewayClass; istiod creates its ClusterIP Service `e2e-inference-gateway-istio` |
+| InferencePool, endpoint picker, HTTPRoute, InferenceObjectives | `llm-d-router-gateway` v1.1.0 chart (digest-pinned in `e2e/run.sh`), release `e2e-router`, values `e2e/router/values.yaml` | `FailClose`; flow control with bands `interactive` 100, `batch` -10 (round-robin), `batch-strict` -20 (global-strict control), `batch-ttl` -30 (5s TTL); metrics auth off, so nothing cluster-scoped |
+| vLLM | `e2e/manifests/vllm-gateway.yaml` | no Service, `--max-num-seqs 8`, spans to Jaeger, also served as `e2e-strict` and `e2e-ttl` |
+| llm-d-async | `e2e/manifests/llm-d-async-gateway-{redis,sql}.yaml` | `igw_base_url` the Istio gateway, `--concurrency=256`, spans to Jaeger |
+| gateway | `e2e/gateway/values-gateway.yaml` | span export, objective `batch` by default, `batch-strict` for model `e2e-strict`, `batch-ttl` for `e2e-ttl` |
+
+```sh
+just deploy-dry-run coreweave wseaton-batch-rs redis gateway             # client-side dry run
+just e2e-deploy-gateway coreweave wseaton-batch-rs redis "$IMG" \
+  --pull-secret-from weaton-dev/quay-wseaton-pull                          # (M)
+just e2e-test-gateway coreweave wseaton-batch-rs --skip-sdk               # port-forwards, scenarios
+just e2e-deploy coreweave wseaton-batch-rs redis "$IMG"                  # (M) back to direct
+```
+
+Deploying either variant removes the other's pieces; `e2e-teardown` removes both. `e2e-test`
+with `--variant gateway` first checks that vLLM has no Service and the pool fails closed, then
+port-forwards Jaeger, the endpoint picker metrics, the gateway and llm-d-async metrics on the
+four ports after `--local-port`, and runs the gateway scenarios before the base ones. The
+report records each scenario's measurements (queue peaks, waits, latencies, span counts) and
+the tolerance of every timing-dependent check. `e2e-test`
 writes `target/e2e/report.json` (per scenario: wall time, request counts, HTTP status and error
 code counts, token totals). Against any gateway URL:
 

@@ -13,6 +13,7 @@ use batch_gateway_core::{
     files::catalog::CatalogBackendError,
     owner::StateOwner,
     sealing::SealedBytes,
+    trace_context::TraceContext,
 };
 use sqlx::{AssertSqlSafe, Postgres, Row as _, Transaction, postgres::PgRow, types::Json};
 
@@ -56,6 +57,8 @@ fn owned_from_row(row: &PgRow, worker: &WorkerId) -> Result<OwnedBatch, CatalogB
     )
     .map_err(|_malformed| invalid("stored batch owner is malformed"))?;
     let sealed: Option<Vec<u8>> = row.try_get("pass_through_headers").map_err(decode)?;
+    let traceparent: Option<String> = row.try_get("traceparent").map_err(decode)?;
+    let tracestate: Option<String> = row.try_get("tracestate").map_err(decode)?;
     let epoch: i64 = row.try_get("epoch").map_err(decode)?;
     Ok(OwnedBatch {
         lease: BatchLease {
@@ -66,6 +69,13 @@ fn owned_from_row(row: &PgRow, worker: &WorkerId) -> Result<OwnedBatch, CatalogB
         info,
         owner,
         sealed_headers: sealed.map(SealedBytes::from_stored),
+        trace_context: traceparent.and_then(|traceparent| {
+            TraceContext::from_stored(&traceparent, tracestate.as_deref())
+                .inspect_err(|error| {
+                    tracing::warn!(error = %error, "stored trace context is malformed, ignoring it");
+                })
+                .ok()
+        }),
         clock: row.try_get("clock").map_err(decode)?,
     })
 }

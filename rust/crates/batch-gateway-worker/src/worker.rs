@@ -23,6 +23,7 @@ use crate::{
     metrics::{Counter, Executions, WorkerMetrics},
     routing::Router,
     spill::SpillStore,
+    trace,
     transport::{TransportError, Transports},
 };
 
@@ -231,12 +232,7 @@ async fn claim(
     );
     for owned in claimed {
         context.metrics.queue_wait(owned.info.timestamps.created_at);
-        let span = tracing::info_span!(
-            "batch",
-            batch_id = %owned.info.id,
-            worker_id = %context.worker,
-            epoch = owned.lease.epoch,
-        );
+        let span = trace::batch_span(&owned, &context.worker);
         batches.spawn(
             batch::run(
                 Arc::clone(context),

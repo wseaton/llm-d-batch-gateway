@@ -409,7 +409,7 @@ fn validate_api_settings(settings: &ApiSettings) -> Result<HeaderAllowlist, Shar
         return Err(SharedConfigError::Api(ApiSettingsError::ZeroUploadTimeout));
     }
     HeaderAllowlist::new(&settings.pass_through_headers)
-        .map_err(|invalid| SharedConfigError::Api(ApiSettingsError::PassThroughHeader(invalid.0)))
+        .map_err(|error| SharedConfigError::Api(ApiSettingsError::PassThroughHeader(error)))
 }
 
 #[cfg(test)]
@@ -418,6 +418,7 @@ mod tests {
 
     use batch_gateway_core::{
         api::service::ApiSettingsError,
+        batches::headers::AllowlistError,
         files::{service::default::FileServiceConfig, store::cloud::CloudStoreError},
         sealing::SealingSettings,
     };
@@ -659,7 +660,7 @@ sealing: {enabled: false, accept_plaintext: true}
     #[test]
     fn each_invalid_setting_has_its_error() {
         type Check = fn(&SharedConfigError) -> bool;
-        let cases: [(&str, Check); 17] = [
+        let cases: [(&str, Check); 19] = [
             ("api: {request_timeout: 0}", |e| {
                 matches!(e, SharedConfigError::ZeroDuration("api.request_timeout"))
             }),
@@ -706,9 +707,33 @@ sealing: {enabled: false, accept_plaintext: true}
             ("batches: {pass_through_headers: ['x y']}", |e| {
                 matches!(
                     e,
-                    SharedConfigError::Api(ApiSettingsError::PassThroughHeader(name)) if name == "x y"
+                    SharedConfigError::Api(ApiSettingsError::PassThroughHeader(
+                        AllowlistError::InvalidName(name)
+                    )) if name == "x y"
                 )
             }),
+            (
+                "batches: {pass_through_headers: [Authorization, TraceParent]}",
+                |e| {
+                    matches!(
+                        e,
+                        SharedConfigError::Api(ApiSettingsError::PassThroughHeader(
+                            AllowlistError::Reserved(name)
+                        )) if name == "traceparent"
+                    )
+                },
+            ),
+            (
+                "batches: {pass_through_headers: [x-llm-d-inference-objective]}",
+                |e| {
+                    matches!(
+                        e,
+                        SharedConfigError::Api(ApiSettingsError::PassThroughHeader(
+                            AllowlistError::Reserved(name)
+                        )) if name == "x-llm-d-inference-objective"
+                    )
+                },
+            ),
             ("store: {s3: {bucket: ''}}", |e| {
                 matches!(
                     e,

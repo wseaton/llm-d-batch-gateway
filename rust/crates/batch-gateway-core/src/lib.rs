@@ -12,3 +12,4 @@ pub mod sealing;
 pub mod secret;
 #[cfg(test)]
 mod test_logs;
+pub mod trace_context;

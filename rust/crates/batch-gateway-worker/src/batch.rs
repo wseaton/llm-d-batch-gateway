@@ -41,6 +41,7 @@ use batch_gateway_core::{
     ids::RandomError,
     owner::StateOwner,
     sealing::{SealError, SealedBytes},
+    trace_context::TraceContext,
 };
 use llm_d_async_producer::{
     producer::{Producer as _, ProducerError},
@@ -172,6 +173,9 @@ pub(crate) struct BatchRun<'a> {
     pub(crate) owner: StateOwner,
     /// Pass-through headers.
     headers: Headers,
+    /// Trace context stored at creation, sent on dispatch when spans are
+    /// not exported.
+    pub(crate) trace_context: Option<TraceContext>,
     /// Status and clock reported by the latest lease renewal.
     observed: watch::Receiver<LeaseStatus>,
     /// Output and error files created under this lease.
@@ -240,6 +244,7 @@ pub(crate) async fn run(
         info: owned.info,
         owner: owned.owner,
         headers: Headers::Sealed(owned.sealed_headers),
+        trace_context: owned.trace_context,
         observed,
         created_files: Vec::new(),
         terminated: false,

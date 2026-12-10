@@ -21,6 +21,7 @@ use crate::{
     ids::{OpensslRandom, RandomSource},
     owner::StateOwner,
     sealing::sealer::EnvelopeSealer,
+    trace_context::TraceContext,
 };
 
 /// Request limits of [`DefaultBatchService`].
@@ -171,6 +172,7 @@ impl<C: BatchCatalog, F: FileService, R: RandomSource> BatchService
         owner: &StateOwner,
         request: CreateBatchRequest,
         pass_through_headers: PassThroughHeaders,
+        trace_context: Option<TraceContext>,
     ) -> Result<BatchInfo, BatchServiceError> {
         let request = self
             .config
@@ -193,6 +195,7 @@ impl<C: BatchCatalog, F: FileService, R: RandomSource> BatchService
             metadata: request.metadata,
             output_expires_after: request.output_expires_after,
             sealed_headers,
+            trace_context,
         };
         Ok(self.catalog.create(&batch).await?)
     }

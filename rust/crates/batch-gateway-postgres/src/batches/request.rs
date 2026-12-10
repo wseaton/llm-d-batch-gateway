@@ -153,12 +153,22 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     let expires_after = batch
         .output_expires_after
         .map(|expiration| i64::from(expiration.seconds()));
+    let traceparent = batch
+        .trace_context
+        .as_ref()
+        .map(|trace| trace.traceparent().to_string());
+    let tracestate = batch
+        .trace_context
+        .as_ref()
+        .and_then(|trace| trace.tracestate())
+        .map(|state| state.as_str().to_owned());
     let mut tx = c.begin().await?;
     let inserted = sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO {} (id, tenant_id, owner_issuer, owner_subject, endpoint, input_file_id, \
                          completion_window, metadata, output_expires_after, pass_through_headers, \
-                         status, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'validating', {CLOCK}, {CLOCK} + $11) \
+                         status, created_at, expires_at, traceparent, tracestate) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'validating', {CLOCK}, {CLOCK} + $11, \
+                 $12, $13) \
          ON CONFLICT (id) DO NOTHING RETURNING {RECORD_COLUMNS}",
         c.batches
     )))
@@ -173,6 +183,8 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(expires_after)
     .bind(batch.sealed_headers.as_bytes())
     .bind(window)
+    .bind(&traceparent)
+    .bind(&tracestate)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;
@@ -185,7 +197,8 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
         "SELECT {RECORD_COLUMNS} FROM {} WHERE id = $1 AND tenant_id = $2 AND owner_issuer = $3 \
          AND owner_subject = $4 AND endpoint = $5 AND input_file_id = $6 \
          AND completion_window = $7 AND metadata IS NOT DISTINCT FROM $8 \
-         AND output_expires_after IS NOT DISTINCT FROM $9",
+         AND output_expires_after IS NOT DISTINCT FROM $9 \
+         AND traceparent IS NOT DISTINCT FROM $10 AND tracestate IS NOT DISTINCT FROM $11",
         c.batches
     )))
     .bind(batch.id.as_str())
@@ -197,6 +210,8 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .bind(batch.completion_window.as_str())
     .bind(metadata)
     .bind(expires_after)
+    .bind(&traceparent)
+    .bind(&tracestate)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;

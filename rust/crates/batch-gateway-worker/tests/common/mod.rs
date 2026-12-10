@@ -43,6 +43,7 @@ use batch_gateway_core::{
     owner::StateOwner,
     sealing::{SealingSettings, sealer::EnvelopeSealer},
     secret::Secret,
+    trace_context::TraceContext,
 };
 use batch_gateway_postgres::{
     batches::{PostgresBatchCatalog, schema::batches_table, worker::PostgresWorkerCatalog},
@@ -81,6 +82,8 @@ pub const HOST: &str = "host.docker.internal";
 pub const REQUEST_QUEUE: &str = "requests";
 pub const OBJECTIVE: &str = "batch-e2e";
 pub const TENANT: &str = "tenant-e2e";
+pub const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+pub const TRACESTATE: &str = "vendor=e2e";
 pub const POSTGRES_PASSWORD: &str = "postgres";
 const KUBECONFIG: &str = "apiVersion: v1
 kind: Config
@@ -741,6 +744,18 @@ impl Scenario<'_> {
         window: &str,
         headers: PassThroughHeaders,
     ) -> BatchInfo {
+        self.create_traced(lines, window, headers, None).await
+    }
+
+    /// Create a batch over an input file of `lines` under trace context
+    /// `trace`.
+    pub async fn create_traced(
+        &self,
+        lines: &str,
+        window: &str,
+        headers: PassThroughHeaders,
+        trace: Option<TraceContext>,
+    ) -> BatchInfo {
         let input = self.upload(lines).await;
         self.service
             .create(
@@ -753,6 +768,7 @@ impl Scenario<'_> {
                     output_expires_after: None,
                 },
                 headers,
+                trace,
             )
             .await
             .unwrap()

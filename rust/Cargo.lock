@@ -392,6 +392,8 @@ dependencies = [
  "llm-d-async-producer",
  "object_store",
  "openssl",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "prometheus",
  "redis",
  "serde",
@@ -401,6 +403,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
 ]
 

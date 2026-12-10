@@ -38,6 +38,7 @@ use batch_gateway_core::{
     ids::OpensslRandom,
     owner::StateOwner,
     sealing::{SealedBytes, Sealer, SealingSettings, sealer::EnvelopeSealer},
+    trace_context::TraceContext,
 };
 use batch_gateway_postgres::{
     batches::{PostgresBatchCatalog, schema::batches_table},
@@ -158,8 +159,20 @@ impl Harness {
         request: CreateBatchRequest,
     ) -> Result<BatchInfo, BatchServiceError> {
         self.service
-            .create(owner, request, PassThroughHeaders::default())
+            .create(owner, request, PassThroughHeaders::default(), None)
             .await
+    }
+
+    /// The stored `(traceparent, tracestate)` columns of a batch.
+    async fn trace_columns(&self, id: &BatchId) -> (Option<String>, Option<String>) {
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT traceparent, tracestate FROM {} WHERE id = $1",
+            self.batch_catalog.table()
+        )))
+        .bind(id.as_str())
+        .fetch_one(&self.pg.pool)
+        .await
+        .unwrap()
     }
 
     /// The stored `pass_through_headers` column of a batch.
@@ -226,6 +239,11 @@ async fn create_records_a_validating_batch_for_a_real_input_file() {
     headers
         .insert("Authorization", "Bearer token-SECRET-MARKER")
         .unwrap();
+    let trace = TraceContext::from_stored(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        Some("vendor=opaque"),
+    )
+    .unwrap();
     let created = h
         .service
         .create(
@@ -241,6 +259,7 @@ async fn create_records_a_validating_batch_for_a_real_input_file() {
                 ..request(&input)
             },
             headers.clone(),
+            Some(trace),
         )
         .await
         .unwrap();
@@ -283,8 +302,18 @@ async fn create_records_a_validating_batch_for_a_real_input_file() {
         .unwrap();
     assert_eq!(PassThroughHeaders::decode(&opened).unwrap(), headers);
 
+    assert_eq!(
+        h.trace_columns(&created.id).await,
+        (
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
+            Some("vendor=opaque".to_owned())
+        ),
+        "the trace context is stored unsealed"
+    );
+
     let second = h.create(&a, request(&input)).await.unwrap();
     assert_ne!(second.id, created.id, "each create draws a fresh id");
+    assert_eq!(h.trace_columns(&second.id).await, (None, None));
     assert_eq!(second.metadata, None);
     assert!(
         h.sealer

@@ -22,5 +22,6 @@ mod output;
 mod results;
 pub mod routing;
 pub mod spill;
+pub mod trace;
 pub mod transport;
 pub mod worker;

@@ -19,6 +19,7 @@ use crate::{
     ids::RandomError,
     owner::StateOwner,
     sealing::SealError,
+    trace_context::TraceContext,
 };
 
 /// Failures of the Batch service.
@@ -90,7 +91,9 @@ impl From<BatchCatalogError> for BatchServiceError {
 pub trait BatchService: Send + Sync {
     /// Validate `request`, check that its input file is a ready file of the
     /// owner's tenant with purpose `batch`, and record the batch in status
-    /// `validating`. `pass_through_headers` are kept for dispatch.
+    /// `validating`. `pass_through_headers` are kept for dispatch, and
+    /// `trace_context`, when present, is stored as the parent of the
+    /// batch's processing.
     ///
     /// # Errors
     ///
@@ -105,6 +108,7 @@ pub trait BatchService: Send + Sync {
         owner: &StateOwner,
         request: CreateBatchRequest,
         pass_through_headers: PassThroughHeaders,
+        trace_context: Option<TraceContext>,
     ) -> Result<BatchInfo, BatchServiceError>;
 
     /// Retrieve a batch.

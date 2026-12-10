@@ -25,6 +25,7 @@ use batch_gateway_core::{
     files::{catalog::BackendFailure, model::FileExpiration},
     owner::StateOwner,
     sealing::SealedBytes,
+    trace_context::TraceContext,
 };
 use batch_gateway_postgres::{
     batches::{
@@ -109,6 +110,7 @@ fn new_batch(n: u32, owner: &StateOwner) -> NewBatch {
         metadata: None,
         output_expires_after: None,
         sealed_headers: sealed(format!("sealed-{n}").as_bytes()),
+        trace_context: None,
     }
 }
 
@@ -296,6 +298,13 @@ async fn create_is_idempotent_and_conflicts() {
         ),
         output_expires_after: Some(FileExpiration::MAX),
         sealed_headers: sealed(b"first"),
+        trace_context: Some(
+            TraceContext::from_stored(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                Some("a=1"),
+            )
+            .unwrap(),
+        ),
         ..new_batch(1, &a)
     };
     let first = c.create(&new).await.unwrap();
@@ -357,6 +366,20 @@ async fn create_is_idempotent_and_conflicts() {
         },
         NewBatch {
             output_expires_after: None,
+            ..new.clone()
+        },
+        NewBatch {
+            trace_context: None,
+            ..new.clone()
+        },
+        NewBatch {
+            trace_context: Some(
+                TraceContext::from_stored(
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    None,
+                )
+                .unwrap(),
+            ),
             ..new.clone()
         },
     ];

@@ -192,6 +192,7 @@ impl Process {
             .post(format!("{}/v1/batches", self.api))
             .header(TENANT_HEADER, TENANT)
             .header("x-batch-pass", "through-the-binary")
+            .header("traceparent", CLIENT_TRACEPARENT)
             .json(&serde_json::json!({
                 "input_file_id": file["id"],
                 "endpoint": "/v1/chat/completions",
@@ -259,6 +260,9 @@ fn requests(prefix: &str, count: usize, max_tokens: u32) -> Vec<(String, String)
         .collect()
 }
 
+/// The `traceparent` every batch is created under.
+const CLIENT_TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
 /// The JSON lines of a file.
 fn lines(text: &str) -> Vec<Value> {
     assert!(text.ends_with('\n'), "{text}");
@@ -300,8 +304,13 @@ async fn happy_path(process: &Process, recorder: &Recorder, setup: &Setup) {
         assert_eq!(exchanges.len(), 1, "dispatched once, byte for byte");
         let exchange = &exchanges[0];
         assert_eq!(
-            exchange.header("x-gateway-inference-objective").as_deref(),
+            exchange.header("x-llm-d-inference-objective").as_deref(),
             Some("worker-role")
+        );
+        assert_eq!(
+            exchange.header("traceparent").as_deref(),
+            Some(CLIENT_TRACEPARENT),
+            "without span export the client's trace context reaches the server"
         );
         assert_eq!(
             exchange.header("x-batch-pass").as_deref(),
@@ -309,9 +318,7 @@ async fn happy_path(process: &Process, recorder: &Recorder, setup: &Setup) {
             "pass-through headers are sealed, opened and forwarded"
         );
         assert_eq!(
-            exchange
-                .header("x-gateway-inference-fairness-id")
-                .as_deref(),
+            exchange.header("x-llm-d-inference-fairness-id").as_deref(),
             Some(TENANT)
         );
         assert_eq!(line["response"]["status_code"], 200);

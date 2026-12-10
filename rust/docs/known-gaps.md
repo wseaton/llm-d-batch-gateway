@@ -20,9 +20,10 @@ would close some of them.
 - **Origin authentication under `kem`.** Anyone who can write the batches table and knows the
   public key can replace sealed headers with ones that open. The worker still forwards only
   allowlisted headers. Use `symmetric` where database writers are not trusted.
-- **Schema migrations.** Only files version 1 is upgraded (to 2, filling the usage ledger). Any
-  other stored schema version different from the binary's stops startup; a release that changes
-  another version needs a manual migration. Writes to the files table from outside the gateway
+- **Schema migrations.** Only files version 1 (to 2, filling the usage ledger) and batches
+  version 1 (to 2, adding the trace context columns) are upgraded. Any other stored schema
+  version different from the binary's stops startup; a release that changes another version
+  needs a manual migration. Writes to the files table from outside the gateway
   leave the usage ledger stale until it is rebuilt (`operations.md`, Storage quota ledger).
 - **TLS certificate reload.** Certificates and keys are read at startup; a renewed certificate
   takes a restart.
@@ -36,6 +37,16 @@ would close some of them.
   the gateway does not export llm-d-async queue depth, and the chart ships dashboards but no
   alert rules. Use container metrics, llm-d-async's own metrics, and the Go chart's rules on the
   identical families ([metrics.md](metrics.md#dashboards-and-alerts)).
+- **`x-llm-d-slo-ttft-ms` and other SLO headers.** The worker does not send them. A remaining-time
+  value computed at dispatch goes stale while the line waits in llm-d-async, so the endpoint
+  picker's `slo-deadline` ordering would see deadlines later than the real ones. Go sends
+  `x-slo-ttft-ms`. Batch lines are ordered by the objective's band and the fairness policy only.
+- **Tenant in llm-d-async metadata.** No `tenant_metadata_key`: llm-d-async quotas and its own
+  fairness stamp (`metadata.userid`) do not see the tenant. The worker sends the tenant as the
+  endpoint picker fairness ID itself, and llm-d-async skips its stamp when the attribute is
+  absent, so the header reaches the endpoint picker unchanged.
+- **Baggage.** `baggage` is never propagated and cannot be allowlisted as a pass-through header;
+  it may carry user data. Go does not propagate it either.
 - **Readiness of the transport and object store.** `/ready` checks only Postgres and the schema
   versions. A worker that loses Redis or the object store stays ready and retries its steps.
 
@@ -50,6 +61,17 @@ would close some of them.
   worker.
 - **Dashboards.** The Grafana dashboards are rendered by `helm unittest` and have not been
   loaded into a running Grafana.
+- **The gateway variant of the GPU end to end.** The trace, path, saturation, fairness,
+  priority and TTL scenarios (`deploy/e2e`, `--variant gateway`) are written and type-checked,
+  and every manifest passes a client-side dry run, but the scenarios have not run on a cluster.
+  Their timing-dependent thresholds (fairness share, priority latency factor) are estimates from
+  the configured capacity, not measurements.
+- **OTel in the stock vLLM image.** `vllm/vllm-openai:v0.31.0` should include the OpenTelemetry
+  packages (they are in vLLM's common requirements); without them `--otlp-traces-endpoint` fails
+  at startup.
+- **The Istio gateway's tracer.** The mesh configuration has no tracing provider, so the gateway
+  Envoy should pass `traceparent` through. If it had one, its own span would sit between
+  llm-d-async and the endpoint picker, and the trace scenario would fail on that span missing.
 - **Benchmark numbers.** Local results come from containers in one podman VM on a laptop;
   only the Go to Rust ratio under identical conditions means anything
   ([bench README](../difftest/bench/README.md)).
@@ -63,6 +85,15 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
 - **Line-count validation at ingest.** An upload over `worker.ingest.max_lines` is stored and
   returned as a file; the batch that uses it fails with `too_many_lines` when a worker ingests
   it. Go rejects such an upload with 400.
+- **Endpoint picker header names.** The worker sends `x-llm-d-inference-objective` and
+  `x-llm-d-inference-fairness-id`; Go sends the legacy `x-gateway-inference-*` names, which the
+  endpoint picker still reads after the new ones.
+- **Trace context.** The API stores its request span's context, parented on the client's
+  `traceparent` when there is one; the Go API ignores an incoming `traceparent` and starts a new
+  trace for every create. The worker sends the context in llm-d-async `metadata` (as Go does)
+  and also in the request `headers`. Span names: `POST /v1/batches` for the API (Go:
+  `api-create-batch`), then `process-batch` as in Go, with `dispatch` per chunk instead of Go's
+  `ingest-and-plan` and `execute-job`.
 - **Bodies byte for byte.** Request and response bodies of batch lines are not re-encoded; Go
   sorts their keys.
 - **Status codes.** A wrong method on a known path is 405 with `Allow` (Go: 404); cancelling a
@@ -99,6 +130,11 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
 - **Filesystem store.** Works only with one replica running every role.
 - **Startup needs every dependency.** A process exits if Postgres, the byte store or (for a
   worker) the transport is unreachable at startup, and relies on its supervisor to restart it.
+- **Trace context without a header copy.** Until llm-d-async installs its propagator when
+  export is off ([upstream-proposals.md](upstream-proposals.md#install-the-trace-propagator-when-export-is-off)),
+  the worker writes the context into the request `headers` as well as `metadata`. With
+  llm-d-async export off, the model server therefore sees the worker's `dispatch` span as its
+  parent, which llm-d-async did not record.
 - **FIPS.** Crypto, RNG and TLS go through the system OpenSSL, and `cargo deny` bans `ring` and
   `aws-lc-rs`. Pure-Rust hashing still enters through dependencies: `sha2`, `hmac`, `hkdf` and
   `md-5` through `sqlx-postgres` for SCRAM and MD5 password authentication, and `md-5` through
@@ -122,5 +158,16 @@ Details and the configuration that limits each one are in the
 - **praxis's 413 is not an OpenAI envelope.** A body over the praxis limits gets
   `{"error":"request body too large"}` from praxis, without `x-request-id`, and is not counted in
   the gateway's metrics.
+- **A filter without a `path_prefix` condition buffers every request.** praxis buffers the
+  body of every request on the chain for a filter that asks for bodies, unless a condition keeps
+  the request away from it. Give each filter its `path_prefix` (`/v1/files`, `/v1/batches`), or
+  every request on the chain, whatever its route, is held in memory up to `max_buffer_bytes`
+  before the filters run.
+- **The stored trace parent is a span praxis may not export.** With a praxis `trace_context`
+  filter before them, the filters store the hop context it queued: same trace id, and as parent
+  the span id praxis generated for the hop. The filters are terminal, so praxis never sends that
+  hop upstream, and whether the span is exported depends on praxis's own tracing. The worker's
+  `process-batch` span then has a parent missing from the trace. Without that filter the
+  client's own context is stored.
 - **No praxis `StateOwner`.** The owner comes from the trusted tenant header; the praxis
   `state_owner` filter cannot be combined with these filters.

@@ -37,6 +37,9 @@ filter_chains:
       # responses.
       - filter: request_id
 
+      # Joins the client's trace; created batches store the hop context.
+      - filter: trace_context
+
       - filter: batch_gateway_files
         # Keeps other routes out of the body buffering this filter asks for.
         conditions:

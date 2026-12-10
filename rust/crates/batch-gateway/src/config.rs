@@ -281,7 +281,7 @@ impl Default for LoggingConfig {
 }
 
 /// Trace export settings.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct TracingConfig {
     /// OTLP gRPC endpoint such as `http://collector:4317`; spans are not
@@ -289,6 +289,8 @@ pub struct TracingConfig {
     pub otlp_endpoint: Option<String>,
     /// `service.name` resource attribute of exported spans.
     pub service_name: String,
+    /// Which spans are recorded and exported.
+    pub sampler: SamplerConfig,
 }
 
 impl Default for TracingConfig {
@@ -296,9 +298,63 @@ impl Default for TracingConfig {
         Self {
             otlp_endpoint: None,
             service_name: "batch-gateway".to_owned(),
+            sampler: SamplerConfig::AlwaysOn {},
         }
     }
 }
+
+/// The span sampler. Whatever it decides, trace context still propagates:
+/// a span that is not sampled passes on its trace ID with the sampled flag
+/// cleared.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SamplerConfig {
+    /// Sample every span, whatever the sampled flag of a client's
+    /// `traceparent`. The default.
+    AlwaysOn {},
+    /// Follow the sampled flag of a remote parent; sample a share `ratio`
+    /// of traces this process starts.
+    ParentBasedRatio {
+        /// Share of new traces sampled.
+        ratio: SampleRatio,
+    },
+    /// Sample a share `ratio` of traces by trace ID, whatever the parent
+    /// decided.
+    Ratio {
+        /// Share of traces sampled.
+        ratio: SampleRatio,
+    },
+}
+
+/// A sampling ratio from 0 to 1.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, PartialOrd)]
+#[serde(try_from = "f64")]
+pub struct SampleRatio(f64);
+
+impl SampleRatio {
+    /// The ratio.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for SampleRatio {
+    type Error = InvalidSampleRatio;
+
+    fn try_from(ratio: f64) -> Result<Self, Self::Error> {
+        if (0.0..=1.0).contains(&ratio) {
+            Ok(Self(ratio))
+        } else {
+            Err(InvalidSampleRatio(ratio))
+        }
+    }
+}
+
+/// A sampling ratio is outside 0 to 1, or not a number.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+#[error("sampling ratio {0} is not between 0 and 1")]
+pub struct InvalidSampleRatio(f64);
 
 /// Values derived from a [`Config`] during validation.
 #[derive(Clone, Debug)]
@@ -558,7 +614,7 @@ mod tests {
     use batch_gateway_core::files::store::cloud::CloudStoreError;
     use batch_gateway_worker::config::{ConfigError as WorkerConfigError, TransportConfig};
 
-    use crate::config::{Config, ConfigError, LogFormat, Role, WorkerGcSettings};
+    use crate::config::{Config, ConfigError, LogFormat, Role, SamplerConfig, WorkerGcSettings};
 
     const MINIMAL: &str = "
 roles: [api]
@@ -614,6 +670,7 @@ store:
         assert!(config.worker.is_none());
         assert_eq!(config.logging.format, LogFormat::Json);
         assert!(config.tracing.otlp_endpoint.is_none());
+        assert_eq!(config.tracing.sampler, SamplerConfig::AlwaysOn {});
         let validated = config.validate().unwrap();
         assert!(validated.worker.is_none());
         assert!(validated.worker_gc.is_none());
@@ -642,6 +699,12 @@ store:
             MINIMAL.replace("filesystem:", "azure:"),
             "roles: [api]\nstore:\n  filesystem:\n    root: /x\n".to_owned(),
             "not: [valid".to_owned(),
+            format!("{MINIMAL}tracing:\n  sampler: {{kind: ratio, ratio: 1.5}}\n"),
+            format!("{MINIMAL}tracing:\n  sampler: {{kind: ratio, ratio: -0.1}}\n"),
+            format!("{MINIMAL}tracing:\n  sampler: {{kind: ratio, ratio: .nan}}\n"),
+            format!("{MINIMAL}tracing:\n  sampler: {{kind: ratio}}\n"),
+            format!("{MINIMAL}tracing:\n  sampler: {{kind: always_off}}\n"),
+            format!("{MINIMAL}tracing:\n  sampler: {{kind: always_on, ratio: 1}}\n"),
         ] {
             assert!(
                 matches!(Config::parse(&text, no_env), Err(ConfigError::Parse(_))),
@@ -1125,6 +1188,7 @@ logging:
 tracing:
   otlp_endpoint: http://collector:4317
   service_name: gw
+  sampler: {kind: parent_based_ratio, ratio: 0.25}
 ";
         let config = Config::parse(text, no_env).unwrap();
         let validated = config.validate().unwrap();
@@ -1155,6 +1219,12 @@ tracing:
         assert_eq!(validated.shared.services.files_table.as_str(), "f");
         assert_eq!(config.logging.format, LogFormat::Text);
         assert_eq!(config.tracing.service_name, "gw");
+        assert_eq!(
+            config.tracing.sampler,
+            crate::config::SamplerConfig::ParentBasedRatio {
+                ratio: 0.25.try_into().unwrap()
+            }
+        );
         assert!(!format!("{config:?}").contains("key\""));
         assert!(!format!("{config:?}").contains("u:p@h"));
         let worker = validated.worker.unwrap();

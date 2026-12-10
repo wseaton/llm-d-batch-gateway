@@ -7,11 +7,13 @@ use crate::{
     config::{RouteConfig, RoutingConfig},
 };
 
-/// Header carrying the inference objective of a request.
-pub const OBJECTIVE_HEADER: &str = "x-gateway-inference-objective";
+/// Header carrying the inference objective of a request, read by the
+/// endpoint picker.
+pub const OBJECTIVE_HEADER: &str = "x-llm-d-inference-objective";
 
-/// Header carrying the fairness ID of a request.
-pub const FAIRNESS_HEADER: &str = "x-gateway-inference-fairness-id";
+/// Header carrying the fairness ID of a request, read by the endpoint
+/// picker's flow control.
+pub const FAIRNESS_HEADER: &str = "x-llm-d-inference-fairness-id";
 
 /// Where one line goes.
 #[derive(Clone, Debug, Eq, PartialEq)]

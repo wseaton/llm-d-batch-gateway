@@ -10,19 +10,29 @@
 //!   the status without touching the epoch. Zero means never claimed.
 //! * `lease_expires_at`: Unix seconds after which the ownership lapses and
 //!   another worker may claim the batch; null exactly when `worker_id` is.
+//!
+//! Trace context columns, unsealed and kept after the batch ends:
+//!
+//! * `traceparent`: the W3C `traceparent` of the creating request, or null.
+//! * `tracestate`: its `tracestate`, null when absent; never set without
+//!   `traceparent`.
 
 use sqlx::PgPool;
 
 use crate::schema::{
-    ExpectedTable, SchemaError, TableName, begin_initialization, check_schema_version, run_ddl,
-    validate_table,
+    ExpectedTable, SchemaError, TableName, begin_initialization, run_ddl, stamp_schema_version,
+    stored_schema_version, validate_table,
 };
 
 /// Default name of the batches table.
 pub const DEFAULT_BATCHES_TABLE: &str = "batch_gateway_batches";
 
 /// Current batches schema version. Bump it when the DDL changes.
-pub const BATCHES_SCHEMA_VERSION: i64 = 1;
+pub const BATCHES_SCHEMA_VERSION: i64 = 2;
+
+/// The batches schema version before the trace context columns, which
+/// initialization upgrades in place.
+pub const BATCHES_SCHEMA_VERSION_WITHOUT_TRACE: i64 = 1;
 
 /// Suffix of the schema version table, the longest derived name.
 const VERSION_SUFFIX: &str = "_schema_version";
@@ -80,6 +90,17 @@ const BATCHES_TABLE: ExpectedTable = ExpectedTable {
     unique_indexes: &[],
 };
 
+/// The trace context columns [`BATCHES_SCHEMA_VERSION`] adds to
+/// [`BATCHES_TABLE`].
+const TRACE_COLUMNS: ExpectedTable = ExpectedTable {
+    columns: &["traceparent", "tracestate"],
+    primary_key: &["id"],
+    unique_indexes: &[],
+};
+
+/// Suffix of the constraint tying `tracestate` to `traceparent`.
+const TRACE_CHECK_SUFFIX: &str = "_trace_chk";
+
 /// SQL list of the non-terminal statuses.
 pub(crate) const ACTIVE_STATUSES: &str = "'validating', 'in_progress', 'finalizing', 'cancelling'";
 
@@ -124,12 +145,13 @@ pub fn claim_statement(batches: &TableName) -> String {
 }
 
 /// Columns a worker reads for a batch it owns: the client-visible record,
-/// the owner, the pass-through headers, the epoch and the clock.
+/// the owner, the pass-through headers, the trace context, the epoch and the
+/// clock.
 pub(crate) const OWNED_COLUMNS: &str = "id, endpoint, input_file_id, completion_window, metadata, \
      output_expires_after, status, output_file_id, error_file_id, errors, total_requests, \
      completed_requests, failed_requests, created_at, expires_at, in_progress_at, finalizing_at, \
      completed_at, failed_at, expired_at, cancelling_at, cancelled_at, tenant_id, owner_issuer, \
-     owner_subject, pass_through_headers, epoch, \
+     owner_subject, pass_through_headers, traceparent, tracestate, epoch, \
      floor(extract(epoch FROM statement_timestamp()))::bigint AS clock";
 
 /// Validate a batches table name, leaving room for every derived name.
@@ -153,6 +175,7 @@ pub fn version_table(batches: &TableName) -> String {
 /// validation.
 pub(crate) fn table_ddl(batches: &TableName) -> String {
     let pkey = batches.derived(PRIMARY_KEY_SUFFIX);
+    let trace_check = batches.derived(TRACE_CHECK_SUFFIX);
     format!(
         "CREATE TABLE IF NOT EXISTS {batches} (\n\
          \x20 id                   TEXT   CONSTRAINT {pkey} PRIMARY KEY,\n\
@@ -186,6 +209,9 @@ pub(crate) fn table_ddl(batches: &TableName) -> String {
          \x20 worker_id            TEXT,\n\
          \x20 epoch                BIGINT NOT NULL DEFAULT 0 CHECK (epoch >= 0),\n\
          \x20 lease_expires_at     BIGINT,\n\
+         \x20 traceparent          TEXT,\n\
+         \x20 tracestate           TEXT,\n\
+         \x20 CONSTRAINT {trace_check} CHECK (tracestate IS NULL OR traceparent IS NOT NULL),\n\
          \x20 CHECK ((worker_id IS NULL) = (lease_expires_at IS NULL)),\n\
          \x20 CHECK (expires_at >= created_at),\n\
          \x20 CHECK (completed_requests + failed_requests <= total_requests),\n\
@@ -219,14 +245,39 @@ pub(crate) fn dependent_ddl(batches: &TableName) -> Vec<String> {
     ]
 }
 
+/// The statements that bring a validated table at
+/// [`BATCHES_SCHEMA_VERSION_WITHOUT_TRACE`] to [`BATCHES_SCHEMA_VERSION`]:
+/// add the trace context columns and their constraint, then set the version.
+/// Existing rows have no trace context.
+pub(crate) fn trace_upgrade(batches: &TableName) -> Vec<String> {
+    let versions = version_table(batches);
+    let trace_check = batches.derived(TRACE_CHECK_SUFFIX);
+    vec![
+        format!(
+            "ALTER TABLE {batches} ADD COLUMN IF NOT EXISTS traceparent TEXT, \
+             ADD COLUMN IF NOT EXISTS tracestate TEXT"
+        ),
+        format!(
+            "ALTER TABLE {batches} ADD CONSTRAINT {trace_check} \
+             CHECK (tracestate IS NULL OR traceparent IS NOT NULL)"
+        ),
+        format!("UPDATE {versions} SET version = {BATCHES_SCHEMA_VERSION}"),
+    ]
+}
+
 /// Create the batches table if needed and check it against its contract,
-/// then create its indexes and stamp or check the schema version, in one
-/// transaction under the schema lock.
+/// create its indexes, stamp, upgrade or check the schema version, then
+/// check the trace context columns, in one transaction under the schema
+/// lock.
+///
+/// A table at [`BATCHES_SCHEMA_VERSION_WITHOUT_TRACE`] is upgraded: the
+/// trace context columns are added, empty for existing batches, then the
+/// version is set to [`BATCHES_SCHEMA_VERSION`].
 ///
 /// # Errors
 ///
 /// Returns [`SchemaError`] for a failed statement, an incompatible existing
-/// table, or a version mismatch.
+/// table, or a stored version other than these two.
 pub async fn initialize_batches_schema(
     pool: &PgPool,
     batches: &TableName,
@@ -235,7 +286,22 @@ pub async fn initialize_batches_schema(
     run_ddl(&mut tx, &[table_ddl(batches)]).await?;
     validate_table(&mut tx, batches.as_str(), BATCHES_TABLE).await?;
     run_ddl(&mut tx, &dependent_ddl(batches)).await?;
-    check_schema_version(&mut tx, &version_table(batches), BATCHES_SCHEMA_VERSION).await?;
+    let versions = version_table(batches);
+    match stored_schema_version(&mut tx, &versions).await? {
+        None => stamp_schema_version(&mut tx, &versions, BATCHES_SCHEMA_VERSION).await?,
+        Some(BATCHES_SCHEMA_VERSION) => {}
+        Some(BATCHES_SCHEMA_VERSION_WITHOUT_TRACE) => {
+            run_ddl(&mut tx, &trace_upgrade(batches)).await?;
+        }
+        Some(stored) => {
+            return Err(SchemaError::VersionMismatch {
+                table: versions,
+                stored,
+                expected: BATCHES_SCHEMA_VERSION,
+            });
+        }
+    }
+    validate_table(&mut tx, batches.as_str(), TRACE_COLUMNS).await?;
     tx.commit().await.map_err(SchemaError::Database)
 }
 
@@ -245,8 +311,8 @@ mod tests {
 
     use crate::{
         batches::schema::{
-            ACTIVE_STATUSES, DEFAULT_BATCHES_TABLE, TERMINAL_STATUSES, batches_table,
-            dependent_ddl, table_ddl, version_table,
+            ACTIVE_STATUSES, DEFAULT_BATCHES_TABLE, TERMINAL_STATUSES, TRACE_CHECK_SUFFIX,
+            VERSION_SUFFIX, batches_table, dependent_ddl, table_ddl, trace_upgrade, version_table,
         },
         schema::POSTGRES_MAX_IDENTIFIER_LEN,
     };
@@ -256,6 +322,8 @@ mod tests {
         batches_table(DEFAULT_BATCHES_TABLE).unwrap();
         let longest = batches_table(&"a".repeat(48)).unwrap();
         assert!(version_table(&longest).len() <= POSTGRES_MAX_IDENTIFIER_LEN);
+        assert!(TRACE_CHECK_SUFFIX.len() <= VERSION_SUFFIX.len());
+        assert!(longest.derived(TRACE_CHECK_SUFFIX).len() <= POSTGRES_MAX_IDENTIFIER_LEN);
         assert!(batches_table(&"a".repeat(49)).is_err());
         for bad in ["Batches", "bad-name", "", "1batches"] {
             assert!(batches_table(bad).is_err(), "{bad:?}");
@@ -273,6 +341,21 @@ mod tests {
         assert!(table.starts_with("CREATE TABLE IF NOT EXISTS b1 ("));
         assert!(table.contains("CONSTRAINT b1_pkey PRIMARY KEY"));
         assert!(table.contains("pass_through_headers BYTEA,"));
+        assert!(table.contains("traceparent          TEXT,"));
+        assert!(table.contains(
+            "CONSTRAINT b1_trace_chk CHECK (tracestate IS NULL OR traceparent IS NOT NULL)"
+        ));
+        let upgrade = trace_upgrade(&batches);
+        assert_eq!(
+            upgrade,
+            [
+                "ALTER TABLE b1 ADD COLUMN IF NOT EXISTS traceparent TEXT, \
+                 ADD COLUMN IF NOT EXISTS tracestate TEXT",
+                "ALTER TABLE b1 ADD CONSTRAINT b1_trace_chk \
+                 CHECK (tracestate IS NULL OR traceparent IS NOT NULL)",
+                "UPDATE b1_schema_version SET version = 2",
+            ]
+        );
         assert_eq!(
             list,
             "CREATE INDEX IF NOT EXISTS b1_list_idx ON b1 (tenant_id, created_at, id)"

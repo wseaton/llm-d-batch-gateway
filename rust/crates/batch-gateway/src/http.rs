@@ -25,7 +25,9 @@ use batch_gateway_core::{
     files::store::observed::ObservedFileStore,
     ids::{OpensslRandom, random_token},
     owner::StateOwner,
+    trace_context::TraceContext,
 };
+use batch_gateway_worker::trace::span_trace_context;
 use futures::{StreamExt as _, TryStreamExt as _};
 use tokio::sync::watch;
 use tower_http::request_id::{
@@ -275,8 +277,10 @@ async fn serve(
             let (parts, body) = request.into_parts();
             match read_body(body, &parts.headers, state.max_json_body_bytes).await {
                 Ok(bytes) => {
-                    api.create_batch(owner, &bytes, &header_pairs(&parts.headers))
-                        .await
+                    let headers = header_pairs(&parts.headers);
+                    let trace = span_trace_context(&tracing::Span::current())
+                        .or_else(|| TraceContext::from_headers(&headers));
+                    api.create_batch(owner, &bytes, &headers, trace).await
                 }
                 Err(error) => ApiResponse::error(error.to_http_error()),
             }

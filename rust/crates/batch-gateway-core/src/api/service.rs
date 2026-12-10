@@ -20,7 +20,7 @@ use crate::{
     },
     batches::{
         contracts::{Batch, CreateBatchRequest, ListBatchesQuery, ListBatchesResponse},
-        headers::{HeaderAllowlist, PassThroughHeaders},
+        headers::{AllowlistError, HeaderAllowlist, PassThroughHeaders},
         model::{BatchId, BatchListQuery},
         service::{BatchService, BatchServiceError},
     },
@@ -31,6 +31,7 @@ use crate::{
         service::{FileDownload, FileService, FileServiceError, FileUploadSession},
     },
     owner::StateOwner,
+    trace_context::TraceContext,
 };
 
 /// Query parameters `listFiles` reads.
@@ -56,9 +57,10 @@ pub struct ApiSettings {
 /// Invalid [`ApiSettings`].
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ApiSettingsError {
-    /// A pass-through header name is empty or not an RFC 9110 token.
-    #[error("invalid pass-through header name `{0}`")]
-    PassThroughHeader(String),
+    /// A pass-through header name is empty, not an RFC 9110 token, or
+    /// reserved.
+    #[error(transparent)]
+    PassThroughHeader(AllowlistError),
     /// The upload deadline must allow time for the upload to run.
     #[error("upload_timeout must be greater than zero")]
     ZeroUploadTimeout,
@@ -85,14 +87,14 @@ impl<F: FileService, B: BatchService> Api<F, B> {
     ///
     /// # Errors
     ///
-    /// Returns [`ApiSettingsError`] for an invalid header name or a zero
-    /// upload timeout.
+    /// Returns [`ApiSettingsError`] for an invalid or reserved header name or
+    /// a zero upload timeout.
     pub fn new(files: F, batches: B, settings: ApiSettings) -> Result<Self, ApiSettingsError> {
         if settings.upload_timeout.is_zero() {
             return Err(ApiSettingsError::ZeroUploadTimeout);
         }
         let pass_through_headers = HeaderAllowlist::new(&settings.pass_through_headers)
-            .map_err(|invalid| ApiSettingsError::PassThroughHeader(invalid.0))?;
+            .map_err(ApiSettingsError::PassThroughHeader)?;
         Ok(Self {
             files,
             batches,
@@ -205,18 +207,21 @@ impl<F: FileService, B: BatchService> Api<F, B> {
 
     /// `POST /v1/batches`: validate and record a batch. `headers` are the
     /// request headers as `(name, value)` pairs; the configured pass-through
-    /// headers among them are captured with the batch.
+    /// headers among them are captured with the batch. `trace` is the trace
+    /// context of the request the adapter serves, stored with the batch as
+    /// the parent of its processing.
     pub async fn create_batch(
         &self,
         owner: &StateOwner,
         body: &[u8],
         headers: &[(&str, &[u8])],
+        trace: Option<TraceContext>,
     ) -> ApiResponse {
         let result = async {
             let request: CreateBatchRequest = parse_json_body(body)?;
             let pass_through = self.pass_through(headers)?;
             self.batches
-                .create(owner, request, pass_through)
+                .create(owner, request, pass_through, trace)
                 .await
                 .map_err(batch_failure(Operation::CreateBatch, None))
         }

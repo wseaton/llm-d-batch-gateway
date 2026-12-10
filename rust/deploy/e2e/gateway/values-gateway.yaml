@@ -1,0 +1,23 @@
+# The gateway variant: layer on top of values-common.yaml and the transport
+# file. Lines go through the Istio gateway to the endpoint picker, which
+# queues them by the objectives of router/values.yaml with the tenant as
+# fairness ID; every component exports spans to Jaeger.
+tracing:
+  otlpEndpoint: http://jaeger:4317
+  sampler:
+    kind: always_on
+
+config:
+  worker:
+    routing:
+      fairness_id_from_tenant: true
+      default_route:
+        queue: batch-rs.requests
+        inference_objective: batch
+      models:
+        e2e-strict:
+          queue: batch-rs.requests
+          inference_objective: batch-strict
+        e2e-ttl:
+          queue: batch-rs.requests
+          inference_objective: batch-ttl

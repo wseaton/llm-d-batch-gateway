@@ -422,3 +422,67 @@ async fn pass_through_headers_are_sealed_at_rest() {
     pool.close().await;
     gateway.stop().await;
 }
+
+/// The stored `(traceparent, tracestate)` of batch `id`.
+async fn stored_trace(postgres: &Postgres, id: &str) -> (Option<String>, Option<String>) {
+    let pool = sqlx::PgPool::connect(&postgres.url).await.unwrap();
+    let stored =
+        sqlx::query_as("SELECT traceparent, tracestate FROM batch_gateway_batches WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    stored
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_stores_the_client_trace_context_when_spans_are_not_exported() {
+    const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let postgres = Postgres::start().await;
+    let mut gateway = Gateway::start(&postgres, Options::default()).await;
+    let file_id = input_file(&gateway, "t1").await;
+    type Stored = (Option<&'static str>, Option<&'static str>);
+    let cases: [(&[(&str, &str)], Stored); 6] = [
+        (
+            &[
+                ("traceparent", PARENT),
+                ("tracestate", "a=1"),
+                ("tracestate", "b=2"),
+            ],
+            (Some(PARENT), Some("a=1,b=2")),
+        ),
+        (
+            &[("TraceParent", PARENT), ("tracestate", "Bad Key=1")],
+            (Some(PARENT), None),
+        ),
+        (
+            &[("traceparent", "00-garbage"), ("tracestate", "a=1")],
+            (None, None),
+        ),
+        (
+            &[("traceparent", PARENT), ("traceparent", PARENT)],
+            (None, None),
+        ),
+        (&[("tracestate", "a=1")], (None, None)),
+        (&[], (None, None)),
+    ];
+    for (headers, expected) in cases {
+        let mut request = gateway.post("t1", "/v1/batches").json(&object!({
+            "input_file_id": file_id,
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        }));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let batch = json(request.send().await.unwrap(), 200).await;
+        let stored = stored_trace(&postgres, batch["id"].as_str().unwrap()).await;
+        assert_eq!(
+            (stored.0.as_deref(), stored.1.as_deref()),
+            expected,
+            "{headers:?}"
+        );
+    }
+    gateway.stop().await;
+}

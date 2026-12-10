@@ -80,7 +80,7 @@ lock service. Table names derive from `files.table` and `batches.table`:
 | Table | Holds |
 |---|---|
 | files (`batch_gateway_files`) | One row per file with its lifecycle state, storage key and cleanup lease; a usage ledger (`_usage`) for tenant quota; a store binding (`_store_binding`) |
-| batches (`batch_gateway_batches`) | One row per batch: status, timestamps, counts, file ids, sealed pass-through headers, and the lease (`worker_id`, `lease_expires_at`, `epoch`) |
+| batches (`batch_gateway_batches`) | One row per batch: status, timestamps, counts, file ids, sealed pass-through headers, the trace context (`traceparent`, `tracestate`, unsealed), and the lease (`worker_id`, `lease_expires_at`, `epoch`) |
 | ledger (`<batches>_req`) | One row per input line: ordinal, `custom_id`, request id, model, state, token, attempts, and the outcome (status code, inline body or spill key, error) |
 | attempts (`<batches>_fin`) | One row per finalization attempt, keyed by batch and epoch |
 
@@ -98,8 +98,8 @@ response bodies over `worker.results.spill_threshold_bytes` (default 256 KiB), u
 
 1. **Create.** `POST /v1/files` streams the upload into the byte store and commits the file row.
    `POST /v1/batches` checks the input file, endpoint and completion window, seals the
-   pass-through headers, and inserts the batch as `validating` with
-   `expires_at = created_at + completion_window`.
+   pass-through headers, records the trace context (see [Trace context](#trace-context)), and
+   inserts the batch as `validating` with `expires_at = created_at + completion_window`.
 2. **Claim.** A worker claims claimable batches, earliest `expires_at` first, with
    `FOR UPDATE SKIP LOCKED`. A batch is claimable when it is not terminal and has no live lease.
    A claim sets `worker_id`, a lease of `worker.lease_ttl_ms` on the database clock, and
@@ -117,8 +117,8 @@ response bodies over `worker.results.spill_threshold_bytes` (default 256 KiB), u
    submit moves the line to `enqueued`. The request queue comes from `worker.routing` by the
    `model` in the line body; a line with no route fails with `model_not_found`. Every request
    carries the batch deadline, the opened pass-through headers, the
-   `x-gateway-inference-objective` header of its route and, by default, the tenant as
-   `x-gateway-inference-fairness-id`. Bodies are carried byte for byte.
+   `x-llm-d-inference-objective` header of its route, by default the tenant as
+   `x-llm-d-inference-fairness-id`, and the trace context. Bodies are carried byte for byte.
 5. **Collect.** Every worker replica runs collectors on the one result route of the deployment
    (`worker.transport.result_queue`), independent of which replica owns the batch
    ([`collector.rs`](../crates/batch-gateway-worker/src/collector.rs)). A receive leases results;
@@ -223,8 +223,42 @@ does not open elsewhere. The catalog stores opaque bytes. The worker opens them 
 claimed batch, drops any header no longer on the allowlist, and never forwards hop-by-hop or
 framing headers. When the headers cannot be opened, a `validating` batch fails and the lines
 of a running batch end with `pass_through_headers_unavailable`. The sealed bytes are cleared when the batch becomes terminal.
+`traceparent`, `tracestate`, `baggage` and the endpoint picker's control headers (`x-llm-d-*`,
+`x-gateway-*`, `x-slo-*`) are reserved: a configuration that allows one fails to load, and the
+worker drops any it finds among stored headers, because it sets them itself.
 Schemes, the envelope format and key handling are in the module rustdoc; operating keys is in
 [operations.md](operations.md#sealing-keys).
+
+## Trace context
+
+One trace per batch, from the client's request to every model server call:
+
+```text
+  client traceparent (optional)
+    └─ POST /v1/batches            api; its context is stored on the batch row
+         └─ process-batch          worker, once per claim, parented on the stored context
+              └─ dispatch          one per chunk of lines
+                   └─ process-request, http-request    llm-d-async, parent from metadata
+                        └─ request ...                 endpoint picker
+                             └─ llm_request            vLLM
+```
+
+The API takes the context of its request span (whose parent is the client's valid
+`traceparent`) and passes it to `BatchService::create` as a validated
+[`TraceContext`](../crates/batch-gateway-core/src/trace_context.rs). With span export off there
+is no span context, and the client's own valid `traceparent` and `tracestate` are stored
+instead; a create without either stores none. The praxis filter stores the context a praxis
+`trace_context` filter queued for the hop, else the client's.
+
+The worker sets the stored context as the remote parent of its `process-batch` span
+([`trace.rs`](../crates/batch-gateway-worker/src/trace.rs)); a batch without one starts a new
+root. Each dispatched request carries the context of its chunk's `dispatch` span, or the stored
+one when spans are not exported, as `traceparent` and `tracestate` in both the llm-d-async
+message `metadata` and its `headers`. llm-d-async with tracing on extracts the parent from
+`metadata` and overwrites the header with its own span; with tracing off it forwards the header
+as given, so the trace id still reaches the endpoint picker and vLLM. Baggage is never sent.
+The context is not secret (two random ids and vendor state), so it is stored unsealed and kept
+after the batch ends.
 
 ## Tenancy
 

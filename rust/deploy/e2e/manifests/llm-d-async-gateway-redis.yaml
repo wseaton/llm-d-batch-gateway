@@ -1,0 +1,121 @@
+# llm-d-async v1.1.0 on the redis-sortedset transport for the gateway variant:
+# the same queues as llm-d-async-redis.yaml, dispatching through the Istio
+# gateway e2e-inference-gateway to the InferencePool e2e-router, with spans
+# exported to Jaeger. Concurrency 256 is far above the pool's 8 slots, so the
+# backlog waits in the endpoint picker's flow-control queue, where fairness
+# and priority act, rather than in the llm-d-async queue, which is drained
+# earliest deadline first.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-d-async
+  labels:
+    app.kubernetes.io/name: llm-d-async
+    app.kubernetes.io/part-of: batch-gateway-e2e
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-d-async
+  labels:
+    app.kubernetes.io/name: llm-d-async
+    app.kubernetes.io/part-of: batch-gateway-e2e
+data:
+  transport.json: |
+    {
+      "result_queue_name": "batch-rs.results",
+      "poll_interval_ms": 200,
+      "batch_size": 32,
+      "queues": [
+        {
+          "queue_name": "batch-rs.requests",
+          "igw_base_url": "http://e2e-inference-gateway-istio:80",
+          "request_path_url": "/v1/chat/completions"
+        }
+      ]
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-d-async
+  labels:
+    app.kubernetes.io/name: llm-d-async
+    app.kubernetes.io/part-of: batch-gateway-e2e
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: llm-d-async
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: llm-d-async
+        app.kubernetes.io/part-of: batch-gateway-e2e
+    spec:
+      serviceAccountName: llm-d-async
+      terminationGracePeriodSeconds: 130
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: llm-d-async
+          image: ghcr.io/llm-d/llm-d-async:v1.1.0
+          args:
+            - --transport=redis-sortedset
+            - --transport-config-file=/etc/llm-d-async/transport.json
+            - --concurrency=256
+            - --drain-timeout=2m
+            - --health-port=8081
+            - --metrics-port=9090
+            - --metrics-endpoint-auth=false
+          env:
+            - name: OTEL_SERVICE_NAME
+              value: llm-d-async
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://jaeger:4317
+            - name: OTEL_EXPORTER_OTLP_INSECURE
+              value: "true"
+            - name: OTEL_TRACES_SAMPLER
+              value: parentbased_always_on
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef: {name: e2e-redis, key: url}
+          ports:
+            - name: health
+              containerPort: 8081
+            - name: metrics
+              containerPort: 9090
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 500m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/llm-d-async
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: llm-d-async

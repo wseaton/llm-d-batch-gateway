@@ -144,6 +144,31 @@ was lost (`rust/crates/batch-gateway-worker/src/dispatch.rs` module docs).
 last write, after `ZADD` and the payload. The script still runs atomically, so the check and the
 set cannot interleave with another submit, and a script that fails part way leaves no guard.
 
+### Install the trace propagator when export is off
+
+**Problem.** A producer that puts W3C trace context in `RequestMessage.metadata`, as the message
+docs suggest ("caller-supplied pass-through data (e.g. tracing IDs)"), loses it whenever the
+processor runs without an OTLP endpoint: nothing extracts it from `metadata` or injects it into
+the inference request. The trace stops at the producer, although the endpoint picker and vLLM
+downstream may be exporting.
+
+**Evidence.** `InitTracer` (`internal/otel/otel.go`) returns when `OTEL_EXPORTER_OTLP_ENDPOINT`
+is empty, before it installs the `TraceContext` and `Baggage` propagator, which it does only on
+the export path. The worker extracts the parent from `metadata` with the global propagator
+(`pkg/asyncworker/worker.go`, around the `process-request` span), and the HTTP client injects
+through `otelhttp.Transport` (`pkg/server/runner.go`), which uses the same global propagator, so
+both are no-ops without it. The Go batch gateway and the endpoint picker install their
+propagators unconditionally. The Rust gateway works around it by writing `traceparent` and
+`tracestate` into the message `headers` as well as `metadata`
+(`rust/crates/batch-gateway-worker/src/dispatch.rs`); with export on, `otelhttp` overwrites that
+header with its own span, so the copy matters only with export off.
+
+**Proposal.** Install `propagation.NewCompositeTextMapPropagator(propagation.TraceContext{},
+propagation.Baggage{})` before the endpoint check. With the no-op tracer provider, extraction
+keeps the remote span context and `otelhttp` re-injects it unchanged, so the trace id reaches
+the inference gateway with no spans exported by the processor. Producers can then drop the
+header copy.
+
 ## praxis
 
 ### Per-metric histogram buckets
