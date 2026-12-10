@@ -10,7 +10,7 @@ use crate::files::{
     model::FileStream,
     store::{
         FileStore, FileStoreError, FileStoreWriter, StoreIdentity,
-        object_store_adapter::ObjectStoreFileStore,
+        object_store_adapter::{ObjectStoreFileStore, ObjectStoreFileWriter},
     },
 };
 
@@ -211,7 +211,7 @@ impl<O: StoreObserver + Clone + 'static> FileStore for ObservedFileStore<O> {
 /// A writer that reports its commit as one store operation.
 struct ObservedWriter<O> {
     /// The writer doing the work.
-    inner: super::object_store_adapter::ObjectStoreFileWriter,
+    inner: ObjectStoreFileWriter,
     /// Where the operation is reported.
     observer: O,
     /// The role writing.

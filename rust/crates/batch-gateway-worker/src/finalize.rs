@@ -91,8 +91,8 @@ pub(crate) async fn write(
 
 /// Create the file of `kind` for the batch owner, counting into `lost` the
 /// completed responses whose body is gone. The finalization attempt is
-/// checked before and after; a file created by an owner that lost the
-/// batch meanwhile is deleted again.
+/// checked after the file is created; a file created by an owner that lost
+/// the batch meanwhile is deleted again.
 async fn create(
     run: &mut BatchRun<'_>,
     kind: FinishedKind,

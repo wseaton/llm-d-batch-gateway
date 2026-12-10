@@ -806,6 +806,40 @@ async fn openssl_tokens_drive_a_full_round_trip() {
 }
 
 #[tokio::test]
+async fn flushed_scripts_are_reloaded_and_each_request_runs_once() {
+    let (_redis, port) = start_redis(&[]).await;
+    let producer = default_producer(port, 30).await;
+    let mut conn = common::redis_client(port).await;
+    let flush = || redis::cmd("SCRIPT").arg("FLUSH").to_owned();
+
+    let _: () = flush().query_async(&mut conn).await.unwrap();
+    let sent = [request("a", None), request("b", None), request("c", None)];
+    submit(&producer, &sent).await;
+    let queued = queued_tokens(&mut conn).await;
+    assert_eq!(queued.len(), 3, "{queued:?}");
+    for one in &sent {
+        assert_eq!(queued[one.id.as_str()], [one.token.to_string()]);
+    }
+
+    for one in &sent {
+        let _: () = conn
+            .lpush("results", result_record(one.id.as_str(), one.token.as_str()))
+            .await
+            .unwrap();
+    }
+    let _: () = flush().query_async(&mut conn).await.unwrap();
+    let mut ids: Vec<String> = receive_now(&producer, 10)
+        .await
+        .iter()
+        .map(|delivery| delivery.result.as_ref().unwrap().id.to_string())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["a", "b", "c"]);
+    let claimed: u64 = conn.hlen("results:result-claimed").await.unwrap();
+    assert_eq!(claimed, 3);
+}
+
+#[tokio::test]
 async fn receive_is_non_destructive_until_ack() {
     let (_redis, port) = start_redis(&[]).await;
     let producer = default_producer(port, 14).await;
