@@ -7,7 +7,7 @@
 //! it concurrently: each scenario has its own batches table and result
 //! route, and all share the request queue, the Go workers and the inference
 //! server. The Redis transport runs every scenario; the SQL transport runs
-//! the happy path.
+//! the happy path, prefix-grouped dispatch and a few others.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +24,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use batch_gateway_core::{
     batches::{
         headers::PassThroughHeaders,
-        ledger::{BatchLedger as _, BatchRequestId, NewLine},
+        ledger::{BatchLedger as _, BatchRequestId, LineSpan, NewLine, PrefixHash},
         model::{BatchInfo, BatchStatus, RequestCounts},
         service::BatchService as _,
     },
@@ -98,6 +98,42 @@ async fn assert_outputs(
         let completion: serde_json::Value = serde_json::from_str(response.body.get()).unwrap();
         assert_eq!(completion["object"], "chat.completion");
     }
+}
+
+/// A chat request body for the served model that starts with the system
+/// prompt `system`.
+fn system_chat(system: &str, content: &str, max_tokens: u32) -> String {
+    format!(
+        r#"{{"model": "{MODEL}", "messages": [{{"role": "system", "content": "{system}"}}, {{"role": "user", "content": "{content}"}}], "max_tokens": {max_tokens}, "min_tokens": {max_tokens}, "ignore_eos": true}}"#
+    )
+}
+
+/// The system prompt of line `i` of a prefix-grouped input: three prompts
+/// and none, interleaved.
+fn prompt_of(i: usize) -> Option<&'static str> {
+    [
+        Some("Answer tersely."),
+        None,
+        Some("Answer formally."),
+        Some("Answer in French."),
+    ]
+    .get(i % 4)
+    .copied()
+    .flatten()
+}
+
+/// Lines with distinct bodies whose system prompts follow [`prompt_of`].
+fn prompted_requests(prefix: &str, count: usize, max_tokens: u32) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| {
+            let content = format!("{prefix} request {i}");
+            let body = match prompt_of(i) {
+                Some(system) => system_chat(system, &content, max_tokens),
+                None => chat(&content, max_tokens),
+            };
+            (format!("{prefix}-{i}"), body)
+        })
+        .collect()
 }
 
 /// Lines with distinct bodies; `prefix` keeps bodies unique across scenarios.
@@ -178,7 +214,7 @@ fn input(lines: &[(String, String)]) -> String {
 async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorder, tag: &str) {
     let scenario = gateway.scenario(&format!("happy_{tag}"), transport).await;
     let worker = scenario.worker().await;
-    let bodies = requests(&format!("happy {tag}"), 6, 8);
+    let bodies = prompted_requests(&format!("happy {tag}"), 6, 8);
     let mut headers = PassThroughHeaders::default();
     headers.insert("X-Batch-Pass", "through-e2e").unwrap();
     headers.insert("X-Not-Allowed", "dropped-e2e").unwrap();
@@ -264,6 +300,87 @@ async fn happy_path(gateway: &Gateway, transport: &Transport, recorder: &Recorde
     assert_eq!(worker.count("results_recorded"), 6);
     assert_eq!(worker.count("output_files_created"), 1);
     assert_eq!(worker.count("pass_through_headers_dropped"), 3);
+    let listener = |name| {
+        worker.value(
+            "batch_gateway_worker_listener_connected",
+            &[("listener", name)],
+        )
+    };
+    assert_eq!(listener("batches"), 1.0);
+    let results = match transport {
+        Transport::Redis { .. } => 0.0,
+        Transport::Sql { .. } => 1.0,
+    };
+    assert_eq!(listener("results"), results);
+    worker.stop().await;
+}
+
+/// The ids of the requests queued on `queue`, in submit order: by score on
+/// the Redis sorted set, by inserting transaction on the SQL table.
+async fn queued_ids(gateway: &Gateway, transport: &Transport, queue: &str) -> Vec<String> {
+    match transport {
+        Transport::Redis { port } => {
+            use redis::AsyncCommands as _;
+            let client = redis::Client::open(format!("redis://127.0.0.1:{port}/0")).unwrap();
+            let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+            let members: Vec<String> = conn.zrange(queue, 0, -1).await.unwrap();
+            members
+                .iter()
+                .map(|member| {
+                    let envelope: serde_json::Value = serde_json::from_str(member).unwrap();
+                    envelope["data"]["id"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        }
+        Transport::Sql { .. } => sqlx::query_scalar(
+            "SELECT id FROM async_requests WHERE queue = $1 ORDER BY xmin::text::bigint, ctid",
+        )
+        .bind(queue)
+        .fetch_all(&gateway.pool)
+        .await
+        .unwrap(),
+    }
+}
+
+/// Lines reach the queue grouped by system prompt, one line per chunk so
+/// each submission is its own transaction: by prompt hash, prompt-less
+/// lines last, then input order.
+async fn prefix_grouped_dispatch(gateway: &Gateway, transport: &Transport, tag: &str) {
+    let mut scenario = gateway.scenario(&format!("prefix_{tag}"), transport).await;
+    let queue = scenario.park();
+    scenario.config["dispatch"] = serde_json::json!({"chunk_size": 1});
+    let bodies = prompted_requests(&format!("prefix {tag}"), 8, 4);
+    let worker = scenario.worker().await;
+    let batch = scenario
+        .create(&input(&bodies), "24h", PassThroughHeaders::default())
+        .await;
+    let mut order: Vec<(PrefixHash, usize)> = (0..bodies.len())
+        .map(|i| (prompt_of(i).map_or(PrefixHash::NONE, PrefixHash::of), i))
+        .collect();
+    order.sort_unstable();
+    let positions: Vec<usize> = order.iter().map(|(_hash, i)| *i).collect();
+    assert_ne!(
+        positions,
+        (0..bodies.len()).collect::<Vec<_>>(),
+        "the prompts reorder the input"
+    );
+    let expected: Vec<String> = positions
+        .iter()
+        .map(|i| {
+            BatchRequestId::derive(&batch.id, &bodies[*i].0)
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let queued = loop {
+        let queued = queued_ids(gateway, transport, &queue).await;
+        if queued.len() >= bodies.len() || tokio::time::Instant::now() > deadline {
+            break queued;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(queued, expected, "{tag}: submit order");
     worker.stop().await;
 }
 
@@ -655,6 +772,7 @@ async fn takeover_after_a_crash(
         3,
         "two claims and the terminal write"
     );
+    assert_eq!(scenario.takeovers(&created.id).await, 1);
     assert_eq!(second.count("batches_claimed"), 1);
     assert_eq!(second.terminal("completed"), 1);
     assert_eq!(
@@ -662,6 +780,71 @@ async fn takeover_after_a_crash(
         0,
         "the input was ingested once"
     );
+    second.stop().await;
+}
+
+/// The fourth takeover fails the batch instead of running it: lines that
+/// did not finish go to the error file as `batch_failed`.
+async fn exhausted_takeovers_fail(gateway: &Gateway, transport: &Transport) {
+    let mut scenario = gateway.scenario("exhausted", transport).await;
+    scenario.park();
+    let first = scenario.worker().await;
+    let bodies = requests("exhausted", 3, 4);
+    let created = scenario
+        .create(&input(&bodies), "24h", PassThroughHeaders::default())
+        .await;
+    tokio::time::timeout(WAIT, async {
+        while scenario.lines_in(&created.id, "enqueued").await < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first worker enqueued every request");
+    first.kill().await;
+    assert_eq!(scenario.takeovers(&created.id).await, 0);
+    scenario
+        .set(&created.id, "takeovers = 3, lease_expires_at = 0")
+        .await;
+
+    let second = scenario.worker().await;
+    let batch = scenario.terminal(&created.id, WAIT).await;
+    assert_eq!(batch.status, BatchStatus::Failed, "{batch:?}");
+    assert_eq!(scenario.takeovers(&created.id).await, 4);
+    assert_eq!(
+        batch
+            .errors
+            .iter()
+            .map(|e| (e.code.as_str(), e.message.as_str()))
+            .collect::<Vec<_>>(),
+        [("processing_failed", "recovery attempts exhausted after 3")]
+    );
+    assert_eq!(
+        batch.request_counts,
+        RequestCounts {
+            total: 3,
+            completed: 0,
+            failed: 3
+        }
+    );
+    assert_eq!(batch.output_file_id, None);
+    let errors = scenario
+        .gateway
+        .read_lines(batch.error_file_id.as_ref().unwrap())
+        .await;
+    assert_eq!(
+        errors
+            .iter()
+            .map(|l| (
+                l.custom_id.as_str(),
+                l.error.as_ref().unwrap().code.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        bodies
+            .iter()
+            .map(|(id, _)| (id.as_str(), "batch_failed"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(second.terminal("failed"), 1);
     second.stop().await;
 }
 
@@ -725,7 +908,7 @@ async fn large_bodies_spill(gateway: &Gateway, transport: &Transport, recorder: 
     assert_outputs(&scenario, recorder, &batch, &bodies).await;
     assert_eq!(worker.count("bodies_spilled"), 3);
     assert_eq!(
-        gateway.spill_dir.count_files("spill-spill"),
+        gateway.store_dir.count_files("spill-spill"),
         0,
         "spilled bodies are deleted with the ledger"
     );
@@ -763,6 +946,11 @@ async fn gc_sweeps_what_crashes_leave(gateway: &Gateway, transport: &Transport) 
                 custom_id: "c".to_owned(),
                 request_id: request_id.clone(),
                 model: None,
+                prefix_hash: PrefixHash::NONE,
+                span: LineSpan {
+                    offset: 0,
+                    length: 2,
+                },
             }],
         )
         .await
@@ -824,7 +1012,7 @@ async fn gc_sweeps_what_crashes_leave(gateway: &Gateway, transport: &Transport) 
     assert_eq!(gc.sweep_stranded_ledgers(10).await.unwrap(), 1);
     assert_eq!(gc.sweep_stranded_ledgers(10).await.unwrap(), 0);
     assert_eq!(scenario.lines_in(&stranded.id, "pending").await, 0);
-    assert_eq!(gateway.spill_dir.count_files("spill-gc"), 0);
+    assert_eq!(gateway.store_dir.count_files("spill-gc"), 0);
 
     assert_eq!(
         gc.sweep_orphaned_outputs(10).await.unwrap(),
@@ -897,6 +1085,9 @@ async fn batches_run_end_to_end_on_both_transports() {
         workers_share_a_result_route(&gateway, &redis, &recorder),
         large_bodies_spill(&gateway, &redis, &recorder),
         gc_sweeps_what_crashes_leave(&gateway, &redis),
+        prefix_grouped_dispatch(&gateway, &redis, "redis"),
+        exhausted_takeovers_fail(&gateway, &redis),
+        prefix_grouped_dispatch(&gateway, &sql, "sql"),
         happy_path(&gateway, &sql, &recorder, "sql"),
         unknown_models_go_to_the_error_file(&gateway, &sql, &recorder, "sql"),
         cancel_mid_flight(&gateway, &sql, &recorder, "sql"),

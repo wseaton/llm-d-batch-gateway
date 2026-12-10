@@ -13,9 +13,11 @@
 use std::{str::FromStr, sync::Arc, time::Duration};
 
 use object_store::{
-    BackoffConfig, ClientOptions, RetryConfig,
+    BackoffConfig, ClientOptions, ObjectStore, RetryConfig,
     aws::{AmazonS3Builder, AmazonS3ConfigKey},
     gcp::{GoogleCloudStorageBuilder, GoogleConfigKey},
+    path::Path,
+    prefix::PrefixStore,
 };
 use serde::Deserialize;
 
@@ -152,6 +154,10 @@ impl HttpClientSettings {
 pub struct S3Settings {
     /// Bucket holding file objects.
     pub bucket: String,
+    /// Key prefix every object is stored under, as `<prefix>/<key>`; the
+    /// bucket root when absent.
+    #[serde(default)]
+    pub prefix: Option<String>,
     /// Region; `AWS_REGION` or `us-east-1` when absent.
     #[serde(default)]
     pub region: Option<String>,
@@ -185,6 +191,10 @@ pub struct S3Settings {
 pub struct GcsSettings {
     /// Bucket holding file objects.
     pub bucket: String,
+    /// Key prefix every object is stored under, as `<prefix>/<key>`; the
+    /// bucket root when absent.
+    #[serde(default)]
+    pub prefix: Option<String>,
     /// Base URL of the JSON and XML APIs, for an emulator.
     #[serde(default)]
     pub base_url: Option<String>,
@@ -249,11 +259,12 @@ impl S3Settings {
     ///
     /// # Errors
     ///
-    /// Returns [`CloudStoreError::InvalidSetting`] for an empty bucket,
-    /// static credentials missing their key ID or secret, or a zero client
-    /// timeout.
+    /// Returns [`CloudStoreError::InvalidSetting`] for an empty bucket, an
+    /// invalid prefix, static credentials missing their key ID or secret, or
+    /// a zero client timeout.
     pub fn validate(&self) -> Result<(), CloudStoreError> {
         require_bucket(&self.bucket)?;
+        prefix_path(self.prefix.as_deref())?;
         self.client.validate()?;
         match (&self.access_key_id, &self.secret_access_key) {
             (Some(_), None) => Err(CloudStoreError::InvalidSetting {
@@ -272,7 +283,8 @@ impl S3Settings {
         }
     }
 
-    /// Build the byte store, identified as `s3://<bucket>`.
+    /// Build the byte store, identified as `s3://<bucket>` or
+    /// `s3://<bucket>/<prefix>`.
     ///
     /// # Errors
     ///
@@ -284,10 +296,11 @@ impl S3Settings {
             .builder(process_env())
             .build()
             .map_err(CloudStoreError::Build)?;
-        Ok(ObjectStoreFileStore::new(
-            Arc::new(store),
+        under_prefix(
+            store,
             StoreIdentity::s3(&self.bucket),
-        ))
+            self.prefix.as_deref(),
+        )
     }
 
     /// The client builder over the environment `env`.
@@ -328,11 +341,12 @@ impl GcsSettings {
     ///
     /// # Errors
     ///
-    /// Returns [`CloudStoreError::InvalidSetting`] for an empty bucket, both a
-    /// key path and an inline key, a key together with `skip_signature`, or a
-    /// zero client timeout.
+    /// Returns [`CloudStoreError::InvalidSetting`] for an empty bucket, an
+    /// invalid prefix, both a key path and an inline key, a key together with
+    /// `skip_signature`, or a zero client timeout.
     pub fn validate(&self) -> Result<(), CloudStoreError> {
         require_bucket(&self.bucket)?;
+        prefix_path(self.prefix.as_deref())?;
         self.client.validate()?;
         let has_key = self.service_account_path.is_some() || self.service_account_key.is_some();
         if self.service_account_path.is_some() && self.service_account_key.is_some() {
@@ -350,7 +364,8 @@ impl GcsSettings {
         Ok(())
     }
 
-    /// Build the byte store, identified as `gs://<bucket>`.
+    /// Build the byte store, identified as `gs://<bucket>` or
+    /// `gs://<bucket>/<prefix>`.
     ///
     /// # Errors
     ///
@@ -362,10 +377,11 @@ impl GcsSettings {
             .builder(process_env())
             .build()
             .map_err(CloudStoreError::Build)?;
-        Ok(ObjectStoreFileStore::new(
-            Arc::new(store),
+        under_prefix(
+            store,
             StoreIdentity::gcs(&self.bucket),
-        ))
+            self.prefix.as_deref(),
+        )
     }
 
     /// The client builder over the environment `env`.
@@ -398,6 +414,38 @@ impl GcsSettings {
         }
         builder
     }
+}
+
+/// The path of key prefix `prefix`: nonempty, without a leading or trailing
+/// `/`, an empty segment, a `.` or `..` segment, or a control character.
+fn prefix_path(prefix: Option<&str>) -> Result<Option<Path>, CloudStoreError> {
+    let Some(prefix) = prefix else {
+        return Ok(None);
+    };
+    let invalid = CloudStoreError::InvalidSetting {
+        field: "prefix",
+        reason: "must be nonempty path segments separated by '/', without '.' or '..'",
+    };
+    if prefix.is_empty() || prefix.starts_with('/') || prefix.ends_with('/') {
+        return Err(invalid);
+    }
+    Path::parse(prefix).map(Some).map_err(|_invalid| invalid)
+}
+
+/// Wrap `store` so every key lives under `prefix`, identified as `identity`
+/// followed by the prefix.
+fn under_prefix(
+    store: impl ObjectStore,
+    identity: StoreIdentity,
+    prefix: Option<&str>,
+) -> Result<ObjectStoreFileStore, CloudStoreError> {
+    Ok(match (prefix_path(prefix)?, prefix) {
+        (Some(path), Some(prefix)) => ObjectStoreFileStore::new(
+            Arc::new(PrefixStore::new(store, path)),
+            identity.with_prefix(prefix),
+        ),
+        _ => ObjectStoreFileStore::new(Arc::new(store), identity),
+    })
 }
 
 /// Reject an empty bucket name.
@@ -502,6 +550,60 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    #[test]
+    fn prefixes_are_validated_and_name_the_store() {
+        for good in ["batch", "a/b", "env-1/batch.files"] {
+            let with = |prefix: &str| Some(prefix.to_owned());
+            S3Settings {
+                prefix: with(good),
+                ..s3()
+            }
+            .validate()
+            .unwrap();
+            assert_eq!(
+                S3Settings {
+                    prefix: with(good),
+                    ..s3()
+                }
+                .build()
+                .unwrap()
+                .identity()
+                .as_str(),
+                format!("s3://files/{good}")
+            );
+            assert_eq!(
+                GcsSettings {
+                    prefix: with(good),
+                    ..gcs()
+                }
+                .build()
+                .unwrap()
+                .identity()
+                .as_str(),
+                format!("gs://files/{good}")
+            );
+        }
+        for bad in ["", "/a", "a/", "a//b", ".", "a/../b", "a/./b", "a\u{1}b"] {
+            let prefix = Some(bad.to_owned());
+            assert_eq!(
+                invalid_field(
+                    S3Settings {
+                        prefix: prefix.clone(),
+                        ..s3()
+                    }
+                    .validate()
+                ),
+                "prefix",
+                "{bad:?}"
+            );
+            assert_eq!(
+                invalid_field(GcsSettings { prefix, ..gcs() }.validate()),
+                "prefix",
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

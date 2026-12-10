@@ -26,8 +26,11 @@ use crate::{
 /// Lowest accepted list `limit`.
 pub const MIN_LIST_LIMIT: u32 = 1;
 
-/// Highest accepted list `limit`, also its default.
+/// Highest accepted list `limit`.
 pub const MAX_LIST_LIMIT: u32 = 10_000;
+
+/// List `limit` when the request has none, as in the Go gateway.
+pub const DEFAULT_LIST_LIMIT: u32 = 20;
 
 /// A request field that violates the Files contract.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -401,7 +404,7 @@ impl ListFilesQuery {
     /// Effective page size.
     #[must_use]
     pub fn effective_limit(&self) -> u32 {
-        self.limit.unwrap_or(MAX_LIST_LIMIT)
+        self.limit.unwrap_or(DEFAULT_LIST_LIMIT)
     }
 }
 
@@ -418,13 +421,14 @@ fn deserialize_limit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Optio
     Ok(limit)
 }
 
-/// The `listFiles` `limit` query schema: integer, default 10000.
+/// The `listFiles` `limit` query schema: integer, default
+/// [`DEFAULT_LIST_LIMIT`].
 #[must_use]
 pub fn list_files_limit_schema() -> RefOr<Schema> {
     RefOr::T(Schema::Object(
         ObjectBuilder::new()
             .schema_type(Type::Integer)
-            .default(Some(Value::from(MAX_LIST_LIMIT)))
+            .default(Some(Value::from(DEFAULT_LIST_LIMIT)))
             .build(),
     ))
 }
@@ -691,7 +695,7 @@ mod tests {
     #[test]
     fn list_query_defaults() {
         let query: ListFilesQuery = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(query.effective_limit(), 10_000);
+        assert_eq!(query.effective_limit(), 20);
         assert_eq!(query.order, SortOrder::Desc);
         assert!(query.purpose.is_none() && query.after.is_none());
     }
@@ -737,7 +741,7 @@ mod tests {
         }
         assert!(!required.contains(&json!("expires_at")));
         let limit = serde_json::to_value(list_files_limit_schema()).unwrap();
-        assert_eq!(limit, json!({"type": "integer", "default": 10000}));
+        assert_eq!(limit, json!({"type": "integer", "default": 20}));
         let order = serde_json::to_value(list_files_order_schema()).unwrap();
         assert_eq!(order["enum"], json!(["asc", "desc"]));
         assert_eq!(order["default"], "desc");

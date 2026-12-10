@@ -16,7 +16,7 @@ use batch_gateway_core::{
     files::{
         catalog::FileCatalog as _,
         contracts::{FilePurpose, UploadPurpose},
-        model::{FileExpiration, FileId, FileInfo, FileListQuery, FileUploadMetadata},
+        model::{FileId, FileInfo, FileListQuery, FileUploadMetadata},
         service::{
             FileReaper as _, FileService as _, FileServiceError, FileUploadSession, NewFileContent,
             ReapReport,
@@ -34,9 +34,6 @@ use common::{Postgres, TempDir, owner, seaweedfs};
 use futures::{
     SinkExt as _, StreamExt as _, TryStreamExt as _, channel::mpsc, future::join_all, stream,
 };
-
-/// Thirty days, the default expiry of `batch` uploads.
-const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
 
 /// Client uploads abandon after a minute; system writes keep the default
 /// hour.
@@ -95,7 +92,7 @@ impl Harness {
         owner: &StateOwner,
         chunks: &[&[u8]],
         purpose: UploadPurpose,
-        expires_after: Option<FileExpiration>,
+        expires_after: Option<Duration>,
     ) -> Result<FileInfo, FileServiceError> {
         let mut session = self
             .service
@@ -171,9 +168,8 @@ async fn upload_retrieve_list_and_download_round_trip() {
     assert_eq!(info.filename, "input.jsonl");
     assert_eq!(info.purpose, FilePurpose::Batch);
     assert_eq!(
-        info.expires_at,
-        Some(info.created_at + THIRTY_DAYS),
-        "batch defaults to 30 days"
+        info.expires_at, None,
+        "the service applies no default; the API layer does"
     );
 
     assert_eq!(h.service.retrieve(&alice, &info.id).await.unwrap(), info);
@@ -188,21 +184,42 @@ async fn upload_retrieve_list_and_download_round_trip() {
     assert_eq!(download.info, info);
 
     let key = h.storage_key(&alice, &info.id).await;
-    assert!(key.starts_with("files/"), "{key}");
+    assert_eq!(
+        key,
+        format!(
+            "t-628b49d96dcde97a430dd4f597705899e09a968f793491e4b704cae33a40d/{}.jsonl",
+            info.id
+        ),
+        "the Go layout: the tenant's SHA-256 folder, then the file ID and extension"
+    );
     assert_eq!(h.dir.files(), [key]);
     assert_eq!(h.pg.usage(&h.catalog, "t1").await, 36);
 
-    let explicit = FileExpiration::try_from(3_600).unwrap();
     let info = h
-        .upload(&alice, &[b"x"], UploadPurpose::UserData, Some(explicit))
+        .upload(
+            &alice,
+            &[b"x"],
+            UploadPurpose::UserData,
+            Some(Duration::from_secs(3_600)),
+        )
         .await
         .unwrap();
     assert_eq!(info.expires_at, Some(info.created_at + 3_600));
+    let ninety_days = 90 * 86_400;
     let info = h
-        .upload(&alice, &[b"x"], UploadPurpose::UserData, None)
+        .upload(
+            &alice,
+            &[b"x"],
+            UploadPurpose::Batch,
+            Some(Duration::from_secs(ninety_days)),
+        )
         .await
         .unwrap();
-    assert_eq!(info.expires_at, None, "only batch files expire by default");
+    assert_eq!(
+        info.expires_at,
+        Some(info.created_at + i64::try_from(ninety_days).unwrap()),
+        "lifetimes past thirty days are kept"
+    );
 }
 
 #[tokio::test]
@@ -444,7 +461,7 @@ async fn delete_hides_immediately_and_the_reaper_removes_bytes_and_row() {
 }
 
 #[tokio::test]
-async fn expired_files_are_hidden_then_reaped() {
+async fn expired_files_stay_visible_until_reaped() {
     let h = Harness::new(1 << 20, config(1 << 20)).await;
     let alice = owner("t1", "alice");
     let info = h
@@ -460,26 +477,31 @@ async fn expired_files_are_hidden_then_reaped() {
         &format!("UPDATE {{f}} SET expires_at = 1 WHERE id = '{}'", info.id),
     )
     .await;
+    let expired = h.service.retrieve(&alice, &info.id).await.unwrap();
+    assert_eq!(expired.expires_at, Some(1));
+    assert_eq!(h.download(&alice, &info.id).await.unwrap(), b"old");
+    assert_eq!(
+        h.service
+            .list(&alice, &list_query())
+            .await
+            .unwrap()
+            .data
+            .len(),
+        2,
+        "an expired file is listed until the reaper marks it"
+    );
+
+    let report = h.service.reap_once().await.unwrap();
+    assert_eq!((report.expired, report.claimed, report.purged), (1, 1, 1));
+    assert!(h.state(&info.id).await.is_none());
     assert!(matches!(
         h.service.retrieve(&alice, &info.id).await,
-        Err(FileServiceError::NotFound)
-    ));
-    assert!(matches!(
-        h.service.content(&alice, &info.id).await,
-        Err(FileServiceError::NotFound)
-    ));
-    assert!(matches!(
-        h.service.delete(&alice, &info.id).await,
         Err(FileServiceError::NotFound)
     ));
     assert_eq!(
         h.service.list(&alice, &list_query()).await.unwrap().data,
         std::slice::from_ref(&keep)
     );
-
-    let report = h.service.reap_once().await.unwrap();
-    assert_eq!((report.expired, report.claimed, report.purged), (1, 1, 1));
-    assert!(h.state(&info.id).await.is_none());
     assert_eq!(h.dir.files(), [h.storage_key(&alice, &keep.id).await]);
 }
 
@@ -977,8 +999,9 @@ async fn a_failed_byte_delete_is_deferred_and_retried() {
         .upload(&alice, &[b"stuck"], UploadPurpose::UserData, None)
         .await
         .unwrap();
+    let key = h.storage_key(&alice, &info.id).await;
     h.service.delete(&alice, &info.id).await.unwrap();
-    let files = h.dir.path().join("files");
+    let files = h.dir.path().join(key.split('/').next().unwrap());
     std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o555)).unwrap();
     let report = h.service.reap_once().await;
     std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o755)).unwrap();

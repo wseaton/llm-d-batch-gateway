@@ -34,7 +34,7 @@ pub enum BatchServiceError {
     /// A request field is missing or invalid.
     #[error(transparent)]
     InvalidField(InvalidField),
-    /// The input file is malformed, missing, expired, deleted or belongs to
+    /// The input file is malformed, missing, reaped, deleted or belongs to
     /// another tenant.
     #[error("input file `{input_file_id}` not found")]
     InputFileNotFound {

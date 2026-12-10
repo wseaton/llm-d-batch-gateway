@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use batch_gateway_config::{
-    secrets::{self, SHARED_SECRET_OVERRIDES, SecretError},
+    secrets::{self, PROXY_TOKEN_VARIABLE, SHARED_SECRET_OVERRIDES, SecretError},
     sections::{ApiLimits, ServiceSettings, SharedConfig, SharedConfigError},
 };
 use batch_gateway_core::{
@@ -124,9 +124,12 @@ impl FilterSettings {
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
         let mut document = without_structural_keys(entry);
-        secrets::apply(&mut document, &SHARED_SECRET_OVERRIDES, env)
+        secrets::apply(&mut document, &SHARED_SECRET_OVERRIDES, &env)
             .map_err(ConfigError::Secret)?;
-        let config: FilterConfig = serde_yaml::from_value(document).map_err(ConfigError::Parse)?;
+        let mut config: FilterConfig =
+            serde_yaml::from_value(document).map_err(ConfigError::Parse)?;
+        config.shared.tenancy.proxy_token =
+            secrets::read(PROXY_TOKEN_VARIABLE, &env).map_err(ConfigError::Secret)?;
         config.validate()
     }
 }
@@ -150,8 +153,13 @@ impl FilterConfig {
             upload_body_limit: usize::try_from(shared.limits.upload_body_limit)
                 .map_err(|_overflow| ConfigError::SizeTooLarge("files.max_file_bytes"))?,
         };
+        let tenancy = self
+            .shared
+            .tenancy
+            .validate(&shared.pass_through_headers)
+            .map_err(ConfigError::Shared)?;
         Ok(FilterSettings {
-            tenancy: shared.tenancy,
+            tenancy,
             limits,
             services: shared.services,
             sealer,
@@ -186,7 +194,9 @@ mod tests {
         secrets::SecretError,
         sections::{FilesystemStoreConfig, SharedConfigError, StoreConfig},
     };
-    use batch_gateway_core::files::service::default::FileServiceConfig;
+    use batch_gateway_core::{
+        api::owner::TenancyError, files::service::default::FileServiceConfig,
+    };
     use serde_yaml::Value;
 
     use crate::config::{ConfigError, FilterSettings, InvalidConfig};
@@ -201,12 +211,30 @@ sealing: {enabled: false}
         parse_with_env(yaml, &[])
     }
 
+    /// Parse `yaml` with the environment `env`, which holds a proxy token
+    /// unless it names one.
     fn parse_with_env(yaml: &str, env: &[(&str, &str)]) -> Result<FilterSettings, ConfigError> {
-        let entry: Value = serde_yaml::from_str(yaml).unwrap();
-        let env: HashMap<String, String> = env
+        let mut env: HashMap<String, String> = env
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect();
+        if !env
+            .keys()
+            .any(|key| key.starts_with("BATCH_GATEWAY_PROXY_TOKEN"))
+        {
+            env.insert(
+                "BATCH_GATEWAY_PROXY_TOKEN".to_owned(),
+                "proxy-token".to_owned(),
+            );
+        }
+        parse_with_exact_env(yaml, &env)
+    }
+
+    fn parse_with_exact_env(
+        yaml: &str,
+        env: &HashMap<String, String>,
+    ) -> Result<FilterSettings, ConfigError> {
+        let entry: Value = serde_yaml::from_str(yaml).unwrap();
         FilterSettings::parse(&entry, |variable| env.get(variable).cloned())
     }
 
@@ -234,7 +262,10 @@ sealing: {enabled: false}
             10 * 1024 * 1024 * 1024
         );
         assert!(settings.services.api.pass_through_headers.is_empty());
-        assert!(settings.services.api.default_file_expiration.is_none());
+        assert_eq!(
+            settings.services.api.default_file_expiration,
+            Some(Duration::from_secs(90 * 86_400))
+        );
         assert_eq!(
             settings.services.store,
             StoreConfig::Filesystem(FilesystemStoreConfig {
@@ -244,10 +275,28 @@ sealing: {enabled: false}
         assert!(
             settings
                 .tenancy
-                .resolve(&[("x-tenant-id", b"acme".as_slice())])
+                .resolve(&[("x-maas-username", b"acme".as_slice())])
+                .is_err(),
+            "the proxy token is required"
+        );
+        assert!(
+            settings
+                .tenancy
+                .resolve(&[
+                    ("x-maas-username", b"acme".as_slice()),
+                    ("x-gateway-token", b"proxy-token".as_slice()),
+                ])
                 .is_ok()
         );
         assert!(settings.tenancy.resolve(&[]).is_err());
+        let error = parse_with_exact_env(MINIMAL, &HashMap::new()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Shared(SharedConfigError::Tenancy(TenancyError::ProxyTokenRequired))
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -332,12 +381,15 @@ sealing: {enabled: false}
                     ConfigError::Shared(SharedConfigError::TenantQuotaTooLarge(_))
                 )
             }),
-            ("files: {default_expires_after: 1}", |e| {
-                matches!(
-                    e,
-                    ConfigError::Shared(SharedConfigError::DefaultExpiration(_))
-                )
-            }),
+            (
+                "tenancy: {proxy_token_header: X-Proxy-Auth}\nbatches: {pass_through_headers: [x-proxy-auth]}",
+                |e| {
+                    matches!(
+                        e,
+                        ConfigError::Shared(SharedConfigError::ProxyTokenPassThrough)
+                    )
+                },
+            ),
             ("batches: {extra_endpoints: [nope]}", |e| {
                 matches!(e, ConfigError::Shared(SharedConfigError::ExtraEndpoint(_)))
             }),

@@ -45,6 +45,7 @@ pub fn all() -> Vec<Box<dyn Scenario>> {
         Box::new(batches::BatchesCreateValidation),
         Box::new(batches::BatchesHappyPath),
         Box::new(batches::BatchesMixedResults),
+        Box::new(batches::BatchesInvalidInput),
         Box::new(batches::BatchesCancelInProgress),
         Box::new(batches::BatchesCancelBeforeStart),
         Box::new(batches::BatchesListPagination),

@@ -91,16 +91,7 @@ async fn s3_store_conformance() {
     assert_eq!(store.identity().as_str(), "s3://files");
     let multipart_keys = common::conformance(&store).await;
 
-    let raw = AmazonS3Builder::new()
-        .with_bucket_name(BUCKET)
-        .with_region("us-east-1")
-        .with_endpoint(&endpoint)
-        .with_allow_http(true)
-        .with_access_key_id(ACCESS_KEY)
-        .with_secret_access_key(SECRET_KEY)
-        .with_crypto_provider(Arc::new(OpensslCryptoProvider))
-        .build()
-        .unwrap();
+    let raw = raw(&endpoint);
     for key in &multipart_keys {
         let meta = raw.head(&Path::from(key.as_str())).await.unwrap();
         let etag = meta.e_tag.unwrap_or_default();
@@ -129,6 +120,58 @@ async fn s3_store_conformance() {
         .await
         .unwrap();
     assert!(listed.is_empty(), "every object was deleted: {listed:?}");
+}
+
+/// The bucket without the byte store's prefix.
+fn raw(endpoint: &str) -> object_store::aws::AmazonS3 {
+    AmazonS3Builder::new()
+        .with_bucket_name(BUCKET)
+        .with_region("us-east-1")
+        .with_endpoint(endpoint)
+        .with_allow_http(true)
+        .with_access_key_id(ACCESS_KEY)
+        .with_secret_access_key(SECRET_KEY)
+        .with_crypto_provider(Arc::new(OpensslCryptoProvider))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_prefix_holds_every_object() {
+    let (_container, endpoint) = seaweedfs().await;
+    let store = S3Settings {
+        prefix: Some("env-1/batch".to_owned()),
+        ..settings(&endpoint)
+    }
+    .build()
+    .unwrap();
+    assert_eq!(store.identity().as_str(), "s3://files/env-1/batch");
+    let key = "t-abc/file-1.jsonl";
+    common::write(&store, key, b"line\n", 2).await;
+    store.copy(key, "spill/batch_1/input").await.unwrap();
+    assert_eq!(common::read_all(&store, key).await.unwrap(), b"line\n");
+
+    let raw = raw(&endpoint);
+    let mut listed: Vec<String> = futures::TryStreamExt::try_collect::<Vec<_>>(raw.list(None))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|meta| meta.location.to_string())
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "env-1/batch/spill/batch_1/input",
+            "env-1/batch/t-abc/file-1.jsonl"
+        ]
+    );
+    store.delete(key).await.unwrap();
+    store.delete("spill/batch_1/input").await.unwrap();
+    let left: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(raw.list(None))
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[tokio::test]

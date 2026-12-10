@@ -1,5 +1,8 @@
 //! Dispatch: submit a batch's undispatched lines through llm-d-async in
-//! ordinal chunks.
+//! chunks, in dispatch order: by model, then system prompt hash, then
+//! ordinal, so requests sharing a prompt prefix reach the queue together.
+//! Bodies are read by range from the batch's input copy; lines recorded
+//! without a span are read from the input file in ordinal order.
 //!
 //! A line's token is persisted (`pending` or `assigned` to `assigned`)
 //! before its request is submitted under it, so the ledger always knows
@@ -36,7 +39,10 @@ use std::{
 };
 
 use batch_gateway_core::{
-    batches::ledger::{BatchRequestId, DispatchLine, DispatchToken, Enqueued, TokenAssignment},
+    batches::ledger::{
+        BatchRequestId, DispatchCursor, DispatchLine, DispatchToken, Enqueued, LineSpan,
+        TokenAssignment,
+    },
     files::service::FileServiceError,
 };
 use llm_d_async_producer::{
@@ -52,7 +58,7 @@ use crate::{
     codes,
     input::{InputLine, InputLines, LineContent, body},
     metrics::Counter,
-    routing::no_route_message,
+    routing::{Route, no_route_message},
     trace,
 };
 
@@ -167,18 +173,28 @@ impl Failures {
     }
 }
 
-/// Request bodies read from the input file in ordinal order.
+/// Request bodies read from the input file in ordinal order, for lines
+/// recorded without a span.
 struct Bodies {
     /// Request lines of the input file; `None` when the file is gone.
     lines: Option<InputLines>,
     /// A line read past the one asked for.
     ahead: Option<InputLine>,
+    /// The last ordinal asked for.
+    last: Option<u64>,
 }
 
 impl Bodies {
+    /// Whether line `ordinal` comes before one already read past, so the
+    /// file must be read again from the start.
+    fn behind(&self, ordinal: u64) -> bool {
+        self.last.is_some_and(|last| ordinal <= last)
+    }
+
     /// The body of line `ordinal`, reading forward; `None` when the line is
     /// missing or unusable.
     async fn body(&mut self, ordinal: u64) -> Result<Option<Box<RawValue>>, FileServiceError> {
+        self.last = Some(ordinal);
         let Some(lines) = &mut self.lines else {
             return Ok(None);
         };
@@ -207,8 +223,8 @@ impl Bodies {
 
 /// How a chunk ended.
 enum Next {
-    /// Continue after this ordinal.
-    After(u64),
+    /// Continue after this line.
+    After(DispatchCursor),
     /// An outcome was unknown: pause before the next pass.
     Pause,
     /// Stop the pass.
@@ -231,7 +247,7 @@ pub(crate) async fn pass(run: &mut BatchRun<'_>) -> Result<(), StepError> {
         let lines = run
             .context
             .ledger
-            .dispatchable(run.id(), after, run.context.settings.chunk_size)
+            .dispatchable(run.id(), after.as_ref(), run.context.settings.chunk_size)
             .await?;
         if lines.is_empty() {
             run.dispatch.resume();
@@ -265,30 +281,76 @@ async fn open(run: &BatchRun<'_>) -> Result<Bodies, StepError> {
                 run.context.settings.ingest.max_line_bytes,
             )),
             ahead: None,
+            last: None,
         }),
         Err(FileServiceError::NotFound) => Ok(Bodies {
             lines: None,
             ahead: None,
+            last: None,
         }),
         Err(error) => Err(error.into()),
     }
 }
 
-/// The body of line `ordinal`: kept from an earlier pass, or read from the
-/// input file, opening it on first use.
-async fn line_body(
-    run: &mut BatchRun<'_>,
+/// The body of span-less line `ordinal`, read from the input file, which is
+/// opened on first use and again when the line comes before the last one
+/// read.
+async fn sequential_body(
+    run: &BatchRun<'_>,
     bodies: &mut Option<Bodies>,
     ordinal: u64,
 ) -> Result<Option<Box<RawValue>>, StepError> {
-    if let Some(body) = run.dispatch.take_body(ordinal) {
-        return Ok(Some(body));
-    }
     let reader = match bodies {
-        Some(reader) => reader,
-        None => bodies.insert(open(run).await?),
+        Some(reader) if !reader.behind(ordinal) => reader,
+        _ => bodies.insert(open(run).await?),
     };
     Ok(reader.body(ordinal).await?)
+}
+
+/// Where a selected line's body comes from.
+enum Source {
+    /// Already known: kept from an earlier pass, read sequentially, or
+    /// missing.
+    Known(Option<Box<RawValue>>),
+    /// To read from the input copy.
+    Span(LineSpan),
+}
+
+/// A routed line selected for a chunk.
+struct Selected<'r> {
+    /// The line.
+    line: DispatchLine,
+    /// Its route.
+    route: &'r Route,
+    /// Its body.
+    source: Source,
+}
+
+/// Fill in the bodies of `selected` read from the input copy.
+async fn read_spans(run: &BatchRun<'_>, selected: &mut [Selected<'_>]) -> Result<(), StepError> {
+    let spans: Vec<LineSpan> = selected
+        .iter()
+        .filter_map(|selected| match selected.source {
+            Source::Span(span) => Some(span),
+            Source::Known(_) => None,
+        })
+        .collect();
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let mut read = run
+        .context
+        .spill
+        .read_spans(run.id(), &spans)
+        .await?
+        .into_iter();
+    for selected in selected {
+        if let Source::Span(_) = selected.source {
+            let bytes = read.next().flatten();
+            selected.source = Source::Known(bytes.and_then(|bytes| body(&bytes)));
+        }
+    }
+    Ok(())
 }
 
 /// Submit one chunk of `lines`, up to the chunk byte budget.
@@ -300,7 +362,7 @@ async fn chunk(
     let context = run.context;
     let settings = &context.settings;
     let mut failures = Failures::default();
-    let Some(mut last) = lines.last().map(|line| line.ordinal) else {
+    let Some(mut last) = lines.last().map(DispatchLine::cursor) else {
         return Ok(Next::Stop);
     };
     let Some(base_headers) = run.headers()?.map(|headers| {
@@ -323,19 +385,13 @@ async fn chunk(
     if run.expired() {
         return Ok(Next::Stop);
     }
-    let created = UnixSeconds::from_system_time(SystemTime::now());
-    let mut fields = BTreeMap::new();
-    if let Some(trace) = trace::outgoing(&tracing::Span::current(), run.trace_context.as_ref()) {
-        trace.insert_into(&mut fields);
-    }
-    let mut assignments = Vec::new();
-    let mut ready = Vec::new();
+    let mut selected = Vec::new();
     let mut bytes = 0_usize;
     for line in lines {
         if bytes >= settings.max_chunk_bytes {
             break;
         }
-        last = line.ordinal;
+        last = line.cursor();
         let Some(route) = context.router.route(line.model.as_deref()) else {
             context.metrics.add(Counter::LinesFailedUnrouted, 1);
             failures.add(
@@ -346,7 +402,36 @@ async fn chunk(
             );
             continue;
         };
-        let Some(payload) = line_body(run, bodies, line.ordinal).await? else {
+        let source = match (run.dispatch.take_body(line.ordinal), line.span) {
+            (Some(body), _) => Source::Known(Some(body)),
+            (None, Some(span)) => Source::Span(span),
+            (None, None) => Source::Known(sequential_body(run, bodies, line.ordinal).await?),
+        };
+        bytes = bytes.saturating_add(match &source {
+            Source::Known(body) => body.as_ref().map_or(0, |body| body.get().len()),
+            Source::Span(span) => usize::try_from(span.length).unwrap_or(usize::MAX),
+        });
+        selected.push(Selected {
+            line,
+            route,
+            source,
+        });
+    }
+    read_spans(run, &mut selected).await?;
+    let created = UnixSeconds::from_system_time(SystemTime::now());
+    let mut fields = BTreeMap::new();
+    if let Some(trace) = trace::outgoing(&tracing::Span::current(), run.trace_context.as_ref()) {
+        trace.insert_into(&mut fields);
+    }
+    let mut assignments = Vec::new();
+    let mut ready = Vec::new();
+    for Selected {
+        line,
+        route,
+        source,
+    } in selected
+    {
+        let Source::Known(Some(payload)) = source else {
             failures.add(
                 codes::INPUT_FILE_UNAVAILABLE,
                 codes::INPUT_FILE_UNAVAILABLE_MESSAGE.to_owned(),
@@ -376,7 +461,6 @@ async fn chunk(
                 next
             }
         };
-        bytes = bytes.saturating_add(payload.get().len());
         let mut headers = base_headers.clone();
         context
             .router
@@ -451,8 +535,12 @@ struct QueueChunk {
 }
 
 /// Submit `ready`, one call per queue, and record the outcomes. `last` is
-/// the last ordinal the chunk handled.
-async fn submit(run: &mut BatchRun<'_>, ready: Vec<Ready>, last: u64) -> Result<Next, StepError> {
+/// the last line the chunk handled.
+async fn submit(
+    run: &mut BatchRun<'_>,
+    ready: Vec<Ready>,
+    last: DispatchCursor,
+) -> Result<Next, StepError> {
     let context = run.context;
     let mut queues: BTreeMap<usize, QueueChunk> = BTreeMap::new();
     for line in ready {

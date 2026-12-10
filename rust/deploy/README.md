@@ -35,7 +35,19 @@ chart mounts the key and sets `VARIABLE_FILE`):
 
 `devSecrets` and `sealing.devKeys` create them from values, for development only. Probes:
 `/health` (liveness, startup) and `/ready` (Postgres and schema) on the observability port,
-which also serves `/metrics` (`serviceMonitor.enabled: true`).
+over HTTPS when `config.observability.tls` is set, which also serves `/metrics`
+(`serviceMonitor.enabled: true`).
+
+## Proxy token
+
+Unless `config.tenancy.default_tenant` is set, every API request must carry the shared token
+of the authenticating proxy in `config.tenancy.proxy_token_header` (default `X-Gateway-Token`),
+or it gets 401, as with the Go gateway. Deployments running the api role refuse to start
+without the token. `proxyToken.secretName` names a Secret whose `proxyToken.key` (default
+`token`) holds it; the chart mounts it into those Deployments only, at
+`proxyToken.mountPath`, and sets `BATCH_GATEWAY_PROXY_TOKEN_FILE`. Create one with
+`openssl rand -hex 32 | tr -d '\n' > token && kubectl create secret generic NAME --from-file=token`.
+For development, `devSecrets: {BATCH_GATEWAY_PROXY_TOKEN: ...}` works too.
 
 ## Tracing
 
@@ -152,9 +164,10 @@ writes `target/e2e/report.json` (per scenario: wall time, request counts, HTTP s
 code counts, token totals). Against any gateway URL:
 
 ```sh
+export E2E_PROXY_TOKEN="$(kubectl -n NS get secret e2e-proxy-token -o jsonpath='{.data.token}' | base64 --decode)"
 cd deploy/e2e/acceptance && uv run python acceptance.py --base-url http://127.0.0.1:18000 --report r.json
 cd difftest/sdk && DIFFTEST_SDK_TARGETS=rust=http://127.0.0.1:18000 DIFFTEST_SDK_TENANT_HEADER=x-tenant-id \
-  uv run pytest -k "not test_batch_runs_to_completion"
+  DIFFTEST_SDK_PROXY_TOKEN="$E2E_PROXY_TOKEN" uv run pytest -k "not test_batch_runs_to_completion"
 ```
 
 The SDK test left out compares completions with the recorded fixtures, which a real model does

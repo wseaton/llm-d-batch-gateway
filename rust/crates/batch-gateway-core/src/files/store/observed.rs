@@ -19,7 +19,7 @@ use crate::files::{
 pub enum StoreOperation {
     /// An object write.
     Store,
-    /// An object read.
+    /// An object read, or a copy of an object.
     Retrieve,
     /// An object deletion.
     Delete,
@@ -175,6 +175,17 @@ impl<O: StoreObserver + Clone + 'static> FileStore for ObservedFileStore<O> {
 
     async fn read(&self, key: &str) -> Result<FileStream<FileStoreError>, FileStoreError> {
         let result = self.inner.read(key).await;
+        report(
+            &self.observer,
+            StoreOperation::Retrieve,
+            self.component,
+            result.as_ref().err(),
+        );
+        result
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FileStoreError> {
+        let result = self.inner.copy(from, to).await;
         report(
             &self.observer,
             StoreOperation::Retrieve,

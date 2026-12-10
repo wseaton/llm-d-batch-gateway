@@ -388,6 +388,26 @@ impl<C: FileCatalog, S: FileStore, R: RandomSource> FileService for DefaultFileS
         })
     }
 
+    async fn copy_content(
+        &self,
+        owner: &StateOwner,
+        id: &FileId,
+        key: &str,
+    ) -> Result<FileInfo, FileServiceError> {
+        let stored = self
+            .catalog
+            .get_ready(owner, id)
+            .await?
+            .ok_or(FileServiceError::NotFound)?;
+        if let Err(error) = self.store.copy(&stored.storage_key, key).await {
+            if matches!(error, FileStoreError::NotFound) {
+                tracing::error!(file_id = %id, "ready file has no bytes in the byte store");
+            }
+            return Err(FileServiceError::Store(error));
+        }
+        Ok(stored.info)
+    }
+
     async fn delete(&self, owner: &StateOwner, id: &FileId) -> Result<(), FileServiceError> {
         if self.catalog.mark_for_deletion(owner, id).await? {
             Ok(())

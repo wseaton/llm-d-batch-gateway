@@ -18,11 +18,11 @@ use crate::{
     files::{
         catalog::{CatalogError, FileCatalog, FileCharge, FileCompletion, NewFile},
         contracts::{FilePurpose, InvalidField},
-        model::{FileExpiration, FileId, FileInfo, FileUploadMetadata},
+        model::{FileId, FileInfo, FileUploadMetadata},
         service::{FileServiceError, FileUploadSession, default::DefaultFileService},
         store::{FileStore, FileStoreWriter},
     },
-    ids::{RandomSource, random_token},
+    ids::RandomSource,
     owner::StateOwner,
 };
 
@@ -241,7 +241,7 @@ impl<'a> Upload<'a> {
     pub(crate) async fn complete(
         mut self,
         purpose: FilePurpose,
-        expires_after: Option<FileExpiration>,
+        expires_after: Option<Duration>,
     ) -> Result<FileInfo, FileServiceError> {
         if self.writer.is_none() {
             return Err(FileServiceError::SessionClosed);
@@ -259,8 +259,6 @@ impl<'a> Upload<'a> {
                 "content is shorter than its declared size",
             )));
         }
-        let expires_after =
-            default_expiration(purpose, expires_after).map(FileExpiration::as_duration);
         let result = self.commit(purpose, expires_after).await;
         if self.writer.is_some()
             || result
@@ -312,19 +310,6 @@ impl FileUploadSession for Upload<'_> {
 
     async fn abort(self: Box<Self>) -> Result<(), FileServiceError> {
         self.abandon().await
-    }
-}
-
-/// The expiration recorded for a file: the explicit one, thirty days for
-/// `batch` files, otherwise none.
-pub(crate) fn default_expiration(
-    purpose: FilePurpose,
-    explicit: Option<FileExpiration>,
-) -> Option<FileExpiration> {
-    match (explicit, purpose) {
-        (Some(expiration), _) => Some(expiration),
-        (None, FilePurpose::Batch) => Some(FileExpiration::MAX),
-        (None, _) => None,
     }
 }
 
@@ -382,18 +367,33 @@ fn new_file<C: FileCatalog, S: FileStore, R: RandomSource>(
     abandon_after: Duration,
 ) -> Result<NewFile, FileServiceError> {
     validate_filename(&filename)?;
-    let random = service.random();
+    let id = FileId::generate(service.random()).map_err(FileServiceError::IdGeneration)?;
     Ok(NewFile {
-        id: FileId::generate(random).map_err(FileServiceError::IdGeneration)?,
+        storage_key: storage_key(owner.tenant_id(), &id, &filename),
+        id,
         owner: owner.clone(),
-        storage_key: format!(
-            "files/{}",
-            random_token(random).map_err(FileServiceError::IdGeneration)?
-        ),
         filename,
         charge,
         abandon_after,
     })
+}
+
+/// Byte-store key of file `id` of `tenant`, as the Go gateway lays it out:
+/// `t-` and the first 61 hex digits of SHA-256 over the tenant ID, then the
+/// file ID with the filename's extension, `.jsonl` when it has none. An
+/// extension holding a control character is replaced by `.jsonl`, since no
+/// object store accepts it in a key.
+fn storage_key(tenant: &str, id: &FileId, filename: &str) -> String {
+    let digest = openssl::sha::sha256(tenant.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let folder = hex.get(..61).unwrap_or(&hex);
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    let extension = name
+        .rfind('.')
+        .and_then(|dot| name.get(dot..))
+        .filter(|ext| !ext.chars().any(|c| c.is_ascii_control()))
+        .unwrap_or(".jsonl");
+    format!("t-{folder}/{id}{extension}")
 }
 
 /// Reject an empty filename or one containing NUL.
@@ -452,36 +452,38 @@ fn log_cleanup_result(result: &Result<(), FileServiceError>) {
 #[cfg(test)]
 mod tests {
     use crate::files::{
-        contracts::FilePurpose,
-        model::FileExpiration,
+        model::FileId,
         service::{
             FileServiceError,
-            upload::{default_expiration, validate_filename},
+            upload::{storage_key, validate_filename},
         },
     };
 
     #[test]
-    fn batch_files_default_to_thirty_days_and_others_never_expire() {
-        assert_eq!(
-            default_expiration(FilePurpose::Batch, None),
-            Some(FileExpiration::MAX)
-        );
-        for purpose in [
-            FilePurpose::BatchOutput,
-            FilePurpose::Assistants,
-            FilePurpose::UserData,
-            FilePurpose::Evals,
+    fn storage_keys_follow_the_go_layout() {
+        let id: FileId = "file-0123456789abcdef0123456789abcdef".parse().unwrap();
+        let folder = "t-2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e";
+        assert_eq!(folder.len(), 63);
+        for (filename, extension) in [
+            ("input.jsonl", ".jsonl"),
+            ("input.txt", ".txt"),
+            ("archive.tar.gz", ".gz"),
+            ("noext", ".jsonl"),
+            ("dir.d/noext", ".jsonl"),
+            ("../client-\u{00e9}.\u{00e9}", ".\u{00e9}"),
+            (".hidden", ".hidden"),
+            ("trailing.", "."),
+            ("bad.\u{7}", ".jsonl"),
         ] {
-            assert_eq!(default_expiration(purpose, None), None, "{purpose:?}");
+            assert_eq!(
+                storage_key("foo", &id, filename),
+                format!("{folder}/{id}{extension}"),
+                "{filename:?}"
+            );
         }
-        let hour = FileExpiration::try_from(3_600).unwrap();
-        assert_eq!(
-            default_expiration(FilePurpose::Batch, Some(hour)),
-            Some(hour)
-        );
-        assert_eq!(
-            default_expiration(FilePurpose::UserData, Some(hour)),
-            Some(hour)
+        assert_ne!(
+            storage_key("bar", &id, "a.jsonl"),
+            storage_key("foo", &id, "a.jsonl")
         );
     }
 

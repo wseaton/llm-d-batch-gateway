@@ -11,6 +11,7 @@ use llm_d_async_producer::{
     sql::{self, SqlConfig, SqlProducer},
     wire::{QueueName, Request, RequestId},
 };
+use tokio::sync::watch;
 
 use crate::config::{ConfigError, TransportConfig};
 
@@ -138,6 +139,8 @@ impl Transports {
                     settings.lease_ttl = Duration::from_millis(postgres.result_lease_ms);
                     settings.poll_interval = Duration::from_millis(postgres.poll_interval_ms);
                     settings.max_connections = postgres.max_connections;
+                    settings.result_notifications =
+                        postgres.result_notifications && producers.is_empty();
                     TransportProducer::Sql(
                         SqlProducer::open(settings, SystemClock, OpensslTokens).await?,
                     )
@@ -164,6 +167,15 @@ impl Transports {
     /// The producer that receives, cancels and acknowledges.
     pub(crate) const fn results(&self) -> &TransportProducer {
         &self.results
+    }
+
+    /// Whether the result listener has a live session; `None` without
+    /// result notifications.
+    pub(crate) fn result_listener_connected(&self) -> Option<watch::Receiver<bool>> {
+        match &self.results {
+            TransportProducer::Redis(_) => None,
+            TransportProducer::Sql(producer) => producer.result_listener_connected(),
+        }
     }
 
     /// Close every producer.

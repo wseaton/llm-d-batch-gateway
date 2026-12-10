@@ -130,14 +130,27 @@ impl From<FileExpiration> for u32 {
     }
 }
 
+/// Ninety days, the default lifetime of uploads and batch output files.
+pub const DEFAULT_FILE_LIFETIME_SECONDS: i64 = 90 * 24 * 60 * 60;
+
+/// The lifetime a configured number of seconds describes: `None`, never
+/// expiring, for zero or less.
+#[must_use]
+pub fn configured_lifetime(seconds: i64) -> Option<Duration> {
+    u64::try_from(seconds)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+}
+
 /// Upload metadata supplied separately from the file bytes. These fields may
 /// arrive after the file part and are consumed at completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileUploadMetadata {
     /// Intended purpose.
     pub purpose: UploadPurpose,
-    /// Requested expiration. `batch` uploads default to thirty days when absent.
-    pub expires_after: Option<FileExpiration>,
+    /// Expiration from creation; `None` never expires.
+    pub expires_after: Option<Duration>,
 }
 
 /// Metadata of a completed, client-visible file.
@@ -175,10 +188,27 @@ pub type FilePage = Page<FileInfo>;
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::{
-        files::model::{FileExpiration, FileId, InvalidFileId},
+        files::model::{
+            DEFAULT_FILE_LIFETIME_SECONDS, FileExpiration, FileId, InvalidFileId,
+            configured_lifetime,
+        },
         ids::OpensslRandom,
     };
+
+    #[test]
+    fn configured_lifetimes_of_zero_or_less_never_expire() {
+        assert_eq!(configured_lifetime(0), None);
+        assert_eq!(configured_lifetime(-1), None);
+        assert_eq!(configured_lifetime(i64::MIN), None);
+        assert_eq!(configured_lifetime(1), Some(Duration::from_secs(1)));
+        assert_eq!(
+            configured_lifetime(DEFAULT_FILE_LIFETIME_SECONDS),
+            Some(Duration::from_secs(7_776_000))
+        );
+    }
 
     #[test]
     fn generated_file_ids_parse_back() {

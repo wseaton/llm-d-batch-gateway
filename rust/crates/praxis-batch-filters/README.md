@@ -76,6 +76,12 @@ environment substitution, so `BATCH_GATEWAY_POSTGRES_URL`,
 `BATCH_GATEWAY_GCS_SERVICE_ACCOUNT_KEY` (or their `_FILE` forms) replace the
 matching settings, as they do in the binary.
 
+Unless `tenancy.default_tenant` is set, every request must carry the shared
+proxy token in `tenancy.proxy_token_header` (default `X-Gateway-Token`), the
+token the authenticating proxy adds, or it gets a 401. The token comes only
+from `BATCH_GATEWAY_PROXY_TOKEN` or `BATCH_GATEWAY_PROXY_TOKEN_FILE`; the
+filters refuse to load without it.
+
 The services start on the first request rather than when the configuration
 loads, because praxis builds filters before its runtime exists. While Postgres
 or the byte store cannot be reached, requests get a 503 `server_error`, and
@@ -118,7 +124,8 @@ When the sections change, the reload builds new services.
 | Unknown route | 404 OpenAI envelope | passed down the chain; the configuration picks the answer |
 | Known path, wrong method | 405 with `Allow` | same |
 | `x-request-id` | generated or echoed | stamped by the filters with the id praxis `request_id` resolved (client-supplied or generated); without that filter, the request id praxis tracks, if any |
-| Owner | trusted tenant header | same (no praxis `StateOwner`) |
+| Owner | trusted tenant header and proxy token | same (no praxis `StateOwner`) |
+| Security headers | `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection` on every response | same, on every response the filters answer |
 | Stored trace parent | the API's `POST /v1/batches` span | the hop span of praxis `trace_context`, else the client's span |
 | `/health` | served | not served; praxis has `/healthy` and `/ready` on its admin address |
 | Metrics | `/metrics` on the observability listener, own registry | praxis admin `/metrics`, praxis recorder; duration is a summary; praxis 413s not counted |

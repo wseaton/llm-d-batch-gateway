@@ -25,6 +25,17 @@ use testcontainers::{
 /// Header carrying the tenant in every test gateway.
 pub const TENANT_HEADER: &str = "x-tenant";
 
+/// The proxy token header, the default.
+pub const PROXY_TOKEN_HEADER: &str = "x-gateway-token";
+
+/// The proxy token every test gateway is configured with.
+pub const PROXY_TOKEN: &str = "test-proxy-token";
+
+/// The environment of a test gateway: only the proxy token.
+pub fn env(name: &str) -> Option<String> {
+    (name == "BATCH_GATEWAY_PROXY_TOKEN").then(|| PROXY_TOKEN.to_owned())
+}
+
 /// A running Postgres container.
 pub struct Postgres {
     /// The container; stop it to make Postgres unreachable.
@@ -245,7 +256,7 @@ impl Gateway {
     pub async fn start(postgres: &Postgres, options: Options) -> Self {
         let dir = TempDir::new();
         let text = config_text(&postgres.url, dir.path(), &options);
-        let config = Config::parse(&text, |_name| None).unwrap();
+        let config = Config::parse(&text, env).unwrap();
         let validated = config.validate().unwrap();
         let running = app::start(&config, validated).await.unwrap();
         let api = running
@@ -273,6 +284,7 @@ impl Gateway {
         self.client
             .request(method, format!("{}{path}", self.api))
             .header(TENANT_HEADER, tenant)
+            .header(PROXY_TOKEN_HEADER, PROXY_TOKEN)
     }
 
     /// `GET` as `tenant`.

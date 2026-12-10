@@ -89,10 +89,19 @@ observability:
 
 tenancy:
   # Header carrying the tenant, set by a trusted proxy in front of the
-  # gateway. Requests without it get 401 unless default_tenant is set.
-  header: x-tenant-id
-  # Tenant of requests without the header. Unset by default.
+  # gateway. Requests without it get 401 unless default_tenant is set. Of a
+  # repeated header the last value counts.
+  header: X-MaaS-Username
+  # Tenant of requests without the header. Unset by default. Setting it
+  # also turns the proxy token check off.
   # default_tenant: anonymous
+  # Header carrying the shared proxy token. Without a default tenant, every
+  # API request must carry the token, or it gets 401. The token itself is
+  # never read from this file: set BATCH_GATEWAY_PROXY_TOKEN, or
+  # BATCH_GATEWAY_PROXY_TOKEN_FILE naming a file that holds it. Startup of
+  # the api role fails without it. The header must not be a pass-through
+  # header.
+  proxy_token_header: X-Gateway-Token
 
 # Required.
 postgres:
@@ -107,7 +116,10 @@ postgres:
   # Time to wait for a pooled connection.
   acquire_timeout: 10
 
-# Required. Exactly one of filesystem, s3 and gcs.
+# Required. Exactly one of filesystem, s3 and gcs. Objects are laid out as
+# the Go gateway does: t-<first 61 hex digits of SHA-256 of the tenant>/
+# <file id><filename extension, .jsonl when none>. Worker spills go under
+# worker.results.spill_prefix of the same store.
 store:
   # A local directory, for a single replica.
   filesystem:
@@ -115,6 +127,7 @@ store:
   # An S3 or S3-compatible bucket:
   # s3:
   #   bucket: batch-files                  # required
+  #   prefix: batch                        # key prefix; the bucket root when unset
   #   region: us-east-1                    # AWS_REGION or us-east-1 when unset
   #   endpoint: http://seaweedfs:8333      # S3-compatible service
   #   allow_http: false
@@ -130,6 +143,7 @@ store:
   # A Google Cloud Storage bucket:
   # gcs:
   #   bucket: batch-files                  # required
+  #   prefix: batch                        # key prefix; the bucket root when unset
   #   base_url: http://fake-gcs:4443       # emulator
   #   allow_http: false
   #   service_account_path: /etc/gcs/key.json
@@ -165,9 +179,9 @@ files:
   cleanup_lease: 300
   # Rows each gc step handles per pass.
   reap_batch_size: 100
-  # Expiration of uploads sent without expires_after, 3600 to 2592000.
-  # Unset: batch uploads expire after 30 days, others never.
-  # default_expires_after: 86400
+  # Expiration in seconds of uploads sent without expires_after, for every
+  # purpose; 0 or less never expires. Default 90 days.
+  default_expires_after: 7776000
 
 batches:
   # Batches table.
@@ -213,6 +227,13 @@ worker:
   lease_renew_interval_ms: 15000
   # Pause between progress checks of a batch waiting for results.
   poll_interval_ms: 1000
+  # LISTEN on the gateway database for the notifications batch create and
+  # cancel send (channels batch_gateway_batch_created and
+  # batch_gateway_batch_cancelled), on one extra connection per process. A
+  # new batch is claimed, and a cancellation seen, without waiting for
+  # claim_interval_ms or lease_renew_interval_ms. Polling continues either
+  # way and takes over while the listener reconnects.
+  batch_notifications: true
   # Pause before the first retry of a step that failed on a transient error;
   # it doubles on every further failure.
   retry_backoff_ms: 1000
@@ -252,12 +273,13 @@ worker:
     # Response bodies larger than this are written to the byte store
     # instead of Postgres.
     spill_threshold_bytes: 262144
-    # Byte-store prefix of spilled bodies, in the files store.
+    # Byte-store prefix, in the files store, of spilled bodies and of the
+    # copy of each running batch's input file.
     spill_prefix: batch-results
   output:
     # Expiration in seconds of output and error files of batches without
-    # output_expires_after.
-    default_expires_after_seconds: 2592000
+    # output_expires_after; 0 or less never expires. Default 90 days.
+    default_expires_after_seconds: 7776000
     # Ledger lines read per output file page.
     page_size: 1000
     # Inline response bytes read per output file page; a page stops after
@@ -300,6 +322,10 @@ worker:
   #   result_lease_ms: 300000
   #   poll_interval_ms: 1000
   #   max_connections: 8
+  #   # LISTEN for the result notifications an llm-d-async worker with
+  #   # notify_results sends, on one extra connection, and receive at once.
+  #   # Polling at poll_interval_ms continues either way.
+  #   result_notifications: false
 
 logging:
   # json or text.

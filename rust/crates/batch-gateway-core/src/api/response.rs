@@ -17,6 +17,14 @@ pub const JSON_CONTENT_TYPE: &str = "application/json";
 /// `Content-Type` of file downloads.
 pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 
+/// Headers set on every API response: `nosniff`, framing denied, and the
+/// legacy XSS filter in blocking mode, as `(lowercase name, value)` pairs.
+pub const SECURITY_HEADERS: [(&str, &str); 3] = [
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("x-xss-protection", "1; mode=block"),
+];
+
 /// A response header name. Names are lowercase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseHeader {

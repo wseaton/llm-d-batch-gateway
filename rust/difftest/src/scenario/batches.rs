@@ -290,6 +290,93 @@ impl Scenario for BatchesMixedResults {
     }
 }
 
+/// Uploads `lines` and creates a batch for them, recording both under `tag`.
+async fn start_invalid(
+    ctx: &mut SideCtx,
+    tag: &str,
+    lines: &[String],
+) -> Result<String, ScenarioError> {
+    let input = ctx
+        .send(upload("input.jsonl", "batch", jsonl(lines)).record(&format!("{tag}-upload")))
+        .await?;
+    let input_id = id_from(&input, &format!("{tag}-upload"))?;
+    let created = ctx
+        .send(
+            Call::post("/v1/batches")
+                .json(json!({
+                    "input_file_id": input_id,
+                    "endpoint": ENDPOINT,
+                    "completion_window": COMPLETION_WINDOW,
+                }))
+                .record(&format!("{tag}-create")),
+        )
+        .await?;
+    id_from(&created, &format!("{tag}-create"))
+}
+
+/// Batches whose input files hold invalid lines.
+pub struct BatchesInvalidInput;
+
+#[async_trait]
+impl Scenario for BatchesInvalidInput {
+    fn name(&self) -> &'static str {
+        "batches-invalid-input"
+    }
+
+    fn summary(&self) -> &'static str {
+        "fail batches whose input has a streaming line, malformed JSON, a duplicate custom_id or a mismatched url"
+    }
+
+    async fn run(&self, ctx: &mut SideCtx) -> Result<(), ScenarioError> {
+        let streaming = json!({
+            "custom_id": "c-stream",
+            "method": "POST",
+            "url": ENDPOINT,
+            "body": {"model": MODEL, "prompt": Prompt::Alpha.text(), "stream": true},
+        })
+        .to_string();
+        let stream_batch = start_invalid(
+            ctx,
+            "stream",
+            &[completion_line("c-ok", MODEL, Prompt::Bravo), streaming],
+        )
+        .await?;
+        let mismatched = json!({
+            "custom_id": "c-chat",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
+        })
+        .to_string();
+        let mixed_batch = start_invalid(
+            ctx,
+            "mixed",
+            &[
+                completion_line("c-ok", MODEL, Prompt::Charlie),
+                "{\"custom_id\": \"c-truncated\"".to_owned(),
+                completion_line("c-ok", MODEL, Prompt::Delta),
+                mismatched,
+            ],
+        )
+        .await?;
+        for (tag, batch_id) in [("stream", stream_batch), ("mixed", mixed_batch)] {
+            ctx.wait_for_batch(Tenant::Primary, &batch_id, &TERMINAL)
+                .await?;
+            let finished = ctx
+                .send(
+                    Call::get(format!("/v1/batches/{batch_id}")).record(&format!("{tag}-finished")),
+                )
+                .await?;
+            for (field, step) in [("/output_file_id", "output"), ("/error_file_id", "errors")] {
+                if let Some(file_id) = finished.str_at(field).map(str::to_owned) {
+                    record_download(ctx, &format!("{tag}-download-{step}"), &file_id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Cancelling a batch whose lines are in flight.
 pub struct BatchesCancelInProgress;
 

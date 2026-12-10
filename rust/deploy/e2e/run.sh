@@ -344,15 +344,17 @@ cmd_test() {
         )
     fi
 
-    local failed=0
+    local failed=0 proxy_token
+    proxy_token="$(kc get secret e2e-proxy-token -o jsonpath='{.data.token}' | base64 --decode)"
     mkdir -p "$(dirname "$report")"
     say "acceptance test against $base_url, report $report"
-    (cd "$here/acceptance" && run uv run python acceptance.py "${acceptance_args[@]}") || failed=1
+    (cd "$here/acceptance" && E2E_PROXY_TOKEN="$proxy_token" run uv run python acceptance.py "${acceptance_args[@]}") || failed=1
 
     if [[ "$skip_sdk" != "true" ]]; then
         say "difftest SDK suite against $base_url"
         (cd "$rust_root/difftest/sdk" && \
             DIFFTEST_SDK_TARGETS="rust=$base_url" DIFFTEST_SDK_TENANT_HEADER=x-tenant-id \
+            DIFFTEST_SDK_PROXY_TOKEN="$proxy_token" \
             run uv run pytest -k "not test_batch_runs_to_completion") || failed=1
     fi
     return "$failed"

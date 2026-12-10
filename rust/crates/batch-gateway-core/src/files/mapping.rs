@@ -196,7 +196,7 @@ mod tests {
             query,
             FileListQuery {
                 purpose: None,
-                limit: 10_000,
+                limit: 20,
                 order: SortOrder::Desc,
                 after: None
             }

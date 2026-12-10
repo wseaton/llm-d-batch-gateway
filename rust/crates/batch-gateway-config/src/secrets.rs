@@ -15,8 +15,41 @@
 //!
 //! An adapter with more secret settings declares its own overrides and
 //! applies them in the same [`apply`] call.
+//!
+//! The proxy token has no setting in the document: it is read only from
+//! [`PROXY_TOKEN_VARIABLE`] or its `_FILE` form, with [`read`].
+
+use std::fmt;
 
 use serde_yaml::{Mapping, Value};
+
+/// The variable holding the proxy token, `tenancy.proxy_token` of
+/// [`crate::sections::TenancyConfig`].
+pub const PROXY_TOKEN_VARIABLE: &str = "BATCH_GATEWAY_PROXY_TOKEN";
+
+/// A secret read from the environment, kept out of `Debug` output.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SecretValue(String);
+
+impl SecretValue {
+    /// The secret.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SecretValue {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
 
 /// One secret setting replaceable from the environment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +152,20 @@ pub fn apply<'a>(
     Ok(applied)
 }
 
+/// The secret in `variable`, or in the file `<variable>_FILE` names
+/// without one trailing newline; `None` when neither is set.
+///
+/// # Errors
+///
+/// Returns [`SecretError`] when both forms are set or the file cannot be
+/// read.
+pub fn read(
+    variable: &'static str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<SecretValue>, SecretError> {
+    Ok(secret_value(variable, &env)?.map(SecretValue))
+}
+
 /// The value of `variable`, or the content of the file `<variable>_FILE`
 /// names without one trailing newline.
 fn secret_value(
@@ -194,7 +241,9 @@ mod tests {
 
     use serde_yaml::Value;
 
-    use crate::secrets::{SHARED_SECRET_OVERRIDES, SecretError, SecretOverride, apply};
+    use crate::secrets::{
+        PROXY_TOKEN_VARIABLE, SHARED_SECRET_OVERRIDES, SecretError, SecretOverride, apply, read,
+    };
 
     const TRANSPORT: [SecretOverride; 2] = [
         SecretOverride {
@@ -254,6 +303,46 @@ mod tests {
 
     fn at<'a>(document: &'a Value, path: &[&str]) -> &'a Value {
         path.iter().fold(document, |node, key| &node[*key])
+    }
+
+    #[test]
+    fn the_proxy_token_is_read_from_either_form() {
+        let env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let none = env(&[]);
+        assert_eq!(
+            read(PROXY_TOKEN_VARIABLE, |name| none.get(name).cloned()).unwrap(),
+            None
+        );
+        let direct = env(&[("BATCH_GATEWAY_PROXY_TOKEN", "t0ken")]);
+        let token = read(PROXY_TOKEN_VARIABLE, |name| direct.get(name).cloned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.expose(), "t0ken");
+        assert_eq!(format!("{token:?}"), "<redacted>");
+        let file = TempFile::new("proxy-token", "from-file\n");
+        let by_file = env(&[("BATCH_GATEWAY_PROXY_TOKEN_FILE", file.path())]);
+        assert_eq!(
+            read(PROXY_TOKEN_VARIABLE, |name| by_file.get(name).cloned())
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "from-file"
+        );
+        let both = env(&[
+            ("BATCH_GATEWAY_PROXY_TOKEN", "a"),
+            ("BATCH_GATEWAY_PROXY_TOKEN_FILE", file.path()),
+        ]);
+        assert!(matches!(
+            read(PROXY_TOKEN_VARIABLE, |name| both.get(name).cloned()),
+            Err(SecretError::Ambiguous {
+                variable: "BATCH_GATEWAY_PROXY_TOKEN"
+            })
+        ));
     }
 
     #[test]

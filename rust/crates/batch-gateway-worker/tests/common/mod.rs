@@ -29,6 +29,7 @@ use batch_gateway_core::{
             BatchService as _,
             default::{BatchServiceConfig, DefaultBatchService},
         },
+        signals::{BatchSignals, SignalSource},
     },
     files::{
         contracts::UploadPurpose,
@@ -46,7 +47,10 @@ use batch_gateway_core::{
     trace_context::TraceContext,
 };
 use batch_gateway_postgres::{
-    batches::{PostgresBatchCatalog, schema::batches_table, worker::PostgresWorkerCatalog},
+    batches::{
+        PostgresBatchCatalog, notify::BatchListener, schema::batches_table,
+        worker::PostgresWorkerCatalog,
+    },
     files::{PostgresFileCatalog, schema::files_table},
     pool::{Database, PostgresSettings, SslMode},
 };
@@ -59,7 +63,7 @@ use batch_gateway_worker::{
 use bytes::Bytes;
 use futures::StreamExt as _;
 use llm_d_async_producer::sql::OpenError;
-use object_store::{ObjectStore, local::LocalFileSystem};
+use object_store::ObjectStore;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -421,6 +425,7 @@ impl Transport {
                 "result_lease_ms": 3000,
                 "poll_interval_ms": 100,
                 "max_connections": 4,
+                "result_notifications": true,
             }),
         }
     }
@@ -430,18 +435,18 @@ impl Transport {
 pub type Files = DefaultFileService<PostgresFileCatalog, ObjectStoreFileStore>;
 
 /// The gateway services shared by every scenario: one Postgres database,
-/// the Files service over a local directory, a sealer, and a directory for
-/// spilled bodies.
+/// the Files service over a local directory, a sealer, and the object store
+/// of that directory, where the worker keeps spilled bodies and input
+/// copies as in production.
 pub struct Gateway {
     pub pool: PgPool,
     pub db: Database,
     pub files: Files,
     pub sealer: EnvelopeSealer,
     pub spill: Arc<dyn ObjectStore>,
-    pub spill_dir: TempDir,
+    pub store_dir: TempDir,
     pub owner: StateOwner,
     tables: AtomicU64,
-    _files_dir: TempDir,
     _keys: TempDir,
 }
 
@@ -462,9 +467,10 @@ impl Gateway {
             connected = settings.connect().await;
         }
         let db = connected.unwrap();
-        let files_dir = TempDir::new();
+        let store_dir = TempDir::new();
         let store =
-            ObjectStoreFileStore::local(files_dir.path(), Duration::from_secs(3_600)).unwrap();
+            ObjectStoreFileStore::local(store_dir.path(), Duration::from_secs(3_600)).unwrap();
+        let spill = store.object_store();
         let file_catalog = PostgresFileCatalog::new(
             db.clone(),
             files_table("files").unwrap(),
@@ -495,18 +501,15 @@ impl Gateway {
             "symmetric": {"active_key": "k1", "keys": [{"id": "k1", "file": key}]},
         }))
         .unwrap();
-        let spill_dir = TempDir::new();
-        let spill = Arc::new(LocalFileSystem::new_with_prefix(spill_dir.path()).unwrap());
         Self {
             pool: db.pool().clone(),
             db,
             files,
             sealer: sealing.build().unwrap(),
             spill,
-            spill_dir,
+            store_dir,
             owner: StateOwner::from_trusted_parts(TENANT, "issuer", "alice").unwrap(),
             tables: AtomicU64::new(0),
-            _files_dir: files_dir,
             _keys: keys,
         }
     }
@@ -679,7 +682,16 @@ impl Scenario<'_> {
         let config: WorkerConfig = serde_json::from_value(self.config.clone()).unwrap();
         let registry = prometheus::Registry::new();
         let metrics = WorkerMetrics::new(&registry).unwrap();
-        let deps = || {
+        let deps = async || {
+            let signals = BatchSignals::new();
+            let signal_source: Option<Box<dyn SignalSource>> = if config.batch_notifications {
+                Some(Box::new(
+                    BatchListener::start(&self.gateway.pool.connect_options(), signals.clone())
+                        .await,
+                ))
+            } else {
+                None
+            };
             let mut deps = WorkerDeps {
                 ownership: Box::new(self.catalog.clone()),
                 ledger: Box::new(self.catalog.clone()),
@@ -688,13 +700,15 @@ impl Scenario<'_> {
                 pass_through_headers: HeaderAllowlist::new(["X-Batch-Pass"]).unwrap(),
                 spill_store: Arc::clone(&self.gateway.spill),
                 metrics: metrics.clone(),
+                signals,
+                signal_source,
             };
             adjust(&mut deps);
             deps
         };
         let mut attempts = 0;
         let worker = loop {
-            match Worker::start(&config, deps()).await {
+            match Worker::start(&config, deps().await).await {
                 Err(WorkerError::Transport(TransportError::Sql(
                     OpenError::SchemaMissing | OpenError::SchemaBehind { .. },
                 ))) if attempts < 100 && matches!(config.transport, TransportConfig::Sql(_)) => {
@@ -834,6 +848,18 @@ impl Scenario<'_> {
     pub async fn ownership(&self, id: &BatchId) -> (i64, Option<String>, bool) {
         sqlx::query_as(AssertSqlSafe(format!(
             "SELECT epoch, worker_id, pass_through_headers IS NULL FROM {} WHERE id = $1",
+            self.batches.table()
+        )))
+        .bind(id.as_str())
+        .fetch_one(&self.gateway.pool)
+        .await
+        .unwrap()
+    }
+
+    /// The takeover count of batch `id`.
+    pub async fn takeovers(&self, id: &BatchId) -> i64 {
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT takeovers FROM {} WHERE id = $1",
             self.batches.table()
         )))
         .bind(id.as_str())

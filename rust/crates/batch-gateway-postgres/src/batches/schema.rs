@@ -10,6 +10,8 @@
 //!   the status without touching the epoch. Zero means never claimed.
 //! * `lease_expires_at`: Unix seconds after which the ownership lapses and
 //!   another worker may claim the batch; null exactly when `worker_id` is.
+//! * `takeovers`: claims made after the previous owner's lease lapsed, added
+//!   by version 3. A released batch is not counted.
 //!
 //! Trace context columns, unsealed and kept after the batch ends:
 //!
@@ -28,11 +30,15 @@ use crate::schema::{
 pub const DEFAULT_BATCHES_TABLE: &str = "batch_gateway_batches";
 
 /// Current batches schema version. Bump it when the DDL changes.
-pub const BATCHES_SCHEMA_VERSION: i64 = 2;
+pub const BATCHES_SCHEMA_VERSION: i64 = 3;
 
 /// The batches schema version before the trace context columns, which
 /// initialization upgrades in place.
 pub const BATCHES_SCHEMA_VERSION_WITHOUT_TRACE: i64 = 1;
+
+/// The batches schema version before the takeover counter, which
+/// initialization upgrades in place.
+pub const BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS: i64 = 2;
 
 /// Suffix of the schema version table, the longest derived name.
 const VERSION_SUFFIX: &str = "_schema_version";
@@ -101,6 +107,13 @@ const TRACE_COLUMNS: ExpectedTable = ExpectedTable {
 /// Suffix of the constraint tying `tracestate` to `traceparent`.
 const TRACE_CHECK_SUFFIX: &str = "_trace_chk";
 
+/// The takeover counter [`BATCHES_SCHEMA_VERSION`] adds to [`BATCHES_TABLE`].
+const TAKEOVER_COLUMNS: ExpectedTable = ExpectedTable {
+    columns: &["takeovers"],
+    primary_key: &["id"],
+    unique_indexes: &[],
+};
+
 /// SQL list of the non-terminal statuses.
 pub(crate) const ACTIVE_STATUSES: &str = "'validating', 'in_progress', 'finalizing', 'cancelling'";
 
@@ -128,7 +141,8 @@ pub(crate) fn claimable_predicate() -> String {
 }
 
 /// The claim statement: lease up to `$3` claimable batches, earliest
-/// deadline first, to worker `$1` for `$2` seconds, bumping their epoch.
+/// deadline first, to worker `$1` for `$2` seconds, bumping their epoch,
+/// and counting a takeover for each whose previous owner's lease lapsed.
 /// Batches locked by another transaction are skipped. Returns
 /// [`OWNED_COLUMNS`] of every claimed batch.
 #[must_use]
@@ -138,20 +152,21 @@ pub fn claim_statement(batches: &TableName) -> String {
         "WITH picked AS MATERIALIZED ( \
            SELECT id FROM {batches} WHERE {claimable} \
            ORDER BY expires_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) \
-         UPDATE {batches} SET worker_id = $1, epoch = epoch + 1, lease_expires_at = {CLOCK} + $2 \
+         UPDATE {batches} SET takeovers = takeovers + (worker_id IS NOT NULL)::int, \
+           worker_id = $1, epoch = epoch + 1, lease_expires_at = {CLOCK} + $2 \
          WHERE id IN (SELECT id FROM picked) AND {claimable} \
          RETURNING {OWNED_COLUMNS}"
     )
 }
 
 /// Columns a worker reads for a batch it owns: the client-visible record,
-/// the owner, the pass-through headers, the trace context, the epoch and the
-/// clock.
+/// the owner, the pass-through headers, the trace context, the epoch, the
+/// takeover count and the clock.
 pub(crate) const OWNED_COLUMNS: &str = "id, endpoint, input_file_id, completion_window, metadata, \
      output_expires_after, status, output_file_id, error_file_id, errors, total_requests, \
      completed_requests, failed_requests, created_at, expires_at, in_progress_at, finalizing_at, \
      completed_at, failed_at, expired_at, cancelling_at, cancelled_at, tenant_id, owner_issuer, \
-     owner_subject, pass_through_headers, traceparent, tracestate, epoch, \
+     owner_subject, pass_through_headers, traceparent, tracestate, epoch, takeovers, \
      floor(extract(epoch FROM statement_timestamp()))::bigint AS clock";
 
 /// Validate a batches table name, leaving room for every derived name.
@@ -211,6 +226,7 @@ pub(crate) fn table_ddl(batches: &TableName) -> String {
          \x20 lease_expires_at     BIGINT,\n\
          \x20 traceparent          TEXT,\n\
          \x20 tracestate           TEXT,\n\
+         \x20 takeovers            BIGINT NOT NULL DEFAULT 0 CHECK (takeovers >= 0),\n\
          \x20 CONSTRAINT {trace_check} CHECK (tracestate IS NULL OR traceparent IS NOT NULL),\n\
          \x20 CHECK ((worker_id IS NULL) = (lease_expires_at IS NULL)),\n\
          \x20 CHECK (expires_at >= created_at),\n\
@@ -246,11 +262,10 @@ pub(crate) fn dependent_ddl(batches: &TableName) -> Vec<String> {
 }
 
 /// The statements that bring a validated table at
-/// [`BATCHES_SCHEMA_VERSION_WITHOUT_TRACE`] to [`BATCHES_SCHEMA_VERSION`]:
-/// add the trace context columns and their constraint, then set the version.
-/// Existing rows have no trace context.
+/// [`BATCHES_SCHEMA_VERSION_WITHOUT_TRACE`] to
+/// [`BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS`]: add the trace context
+/// columns and their constraint. Existing rows have no trace context.
 pub(crate) fn trace_upgrade(batches: &TableName) -> Vec<String> {
-    let versions = version_table(batches);
     let trace_check = batches.derived(TRACE_CHECK_SUFFIX);
     vec![
         format!(
@@ -261,23 +276,43 @@ pub(crate) fn trace_upgrade(batches: &TableName) -> Vec<String> {
             "ALTER TABLE {batches} ADD CONSTRAINT {trace_check} \
              CHECK (tracestate IS NULL OR traceparent IS NOT NULL)"
         ),
-        format!("UPDATE {versions} SET version = {BATCHES_SCHEMA_VERSION}"),
     ]
+}
+
+/// The statements that bring a validated table at
+/// [`BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS`] to
+/// [`BATCHES_SCHEMA_VERSION`]: add the takeover counter, zero for existing
+/// rows.
+pub(crate) fn takeover_upgrade(batches: &TableName) -> Vec<String> {
+    vec![format!(
+        "ALTER TABLE {batches} ADD COLUMN IF NOT EXISTS takeovers BIGINT NOT NULL DEFAULT 0 \
+         CHECK (takeovers >= 0)"
+    )]
+}
+
+/// The statement that records [`BATCHES_SCHEMA_VERSION`] after an upgrade.
+fn set_current_version(batches: &TableName) -> String {
+    format!(
+        "UPDATE {} SET version = {BATCHES_SCHEMA_VERSION}",
+        version_table(batches)
+    )
 }
 
 /// Create the batches table if needed and check it against its contract,
 /// create its indexes, stamp, upgrade or check the schema version, then
-/// check the trace context columns, in one transaction under the schema
+/// check the columns the upgrades add, in one transaction under the schema
 /// lock.
 ///
-/// A table at [`BATCHES_SCHEMA_VERSION_WITHOUT_TRACE`] is upgraded: the
-/// trace context columns are added, empty for existing batches, then the
-/// version is set to [`BATCHES_SCHEMA_VERSION`].
+/// A table at [`BATCHES_SCHEMA_VERSION_WITHOUT_TRACE`] gets the trace
+/// context columns, empty for existing batches; a table at it or at
+/// [`BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS`] gets the takeover counter,
+/// zero for existing batches; then the version is set to
+/// [`BATCHES_SCHEMA_VERSION`].
 ///
 /// # Errors
 ///
 /// Returns [`SchemaError`] for a failed statement, an incompatible existing
-/// table, or a stored version other than these two.
+/// table, or a stored version other than these three.
 pub async fn initialize_batches_schema(
     pool: &PgPool,
     batches: &TableName,
@@ -292,6 +327,12 @@ pub async fn initialize_batches_schema(
         Some(BATCHES_SCHEMA_VERSION) => {}
         Some(BATCHES_SCHEMA_VERSION_WITHOUT_TRACE) => {
             run_ddl(&mut tx, &trace_upgrade(batches)).await?;
+            run_ddl(&mut tx, &takeover_upgrade(batches)).await?;
+            run_ddl(&mut tx, &[set_current_version(batches)]).await?;
+        }
+        Some(BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS) => {
+            run_ddl(&mut tx, &takeover_upgrade(batches)).await?;
+            run_ddl(&mut tx, &[set_current_version(batches)]).await?;
         }
         Some(stored) => {
             return Err(SchemaError::VersionMismatch {
@@ -302,6 +343,7 @@ pub async fn initialize_batches_schema(
         }
     }
     validate_table(&mut tx, batches.as_str(), TRACE_COLUMNS).await?;
+    validate_table(&mut tx, batches.as_str(), TAKEOVER_COLUMNS).await?;
     tx.commit().await.map_err(SchemaError::Database)
 }
 
@@ -312,7 +354,8 @@ mod tests {
     use crate::{
         batches::schema::{
             ACTIVE_STATUSES, DEFAULT_BATCHES_TABLE, TERMINAL_STATUSES, TRACE_CHECK_SUFFIX,
-            VERSION_SUFFIX, batches_table, dependent_ddl, table_ddl, trace_upgrade, version_table,
+            VERSION_SUFFIX, batches_table, dependent_ddl, set_current_version, table_ddl,
+            takeover_upgrade, trace_upgrade, version_table,
         },
         schema::POSTGRES_MAX_IDENTIFIER_LEN,
     };
@@ -353,8 +396,22 @@ mod tests {
                  ADD COLUMN IF NOT EXISTS tracestate TEXT",
                 "ALTER TABLE b1 ADD CONSTRAINT b1_trace_chk \
                  CHECK (tracestate IS NULL OR traceparent IS NOT NULL)",
-                "UPDATE b1_schema_version SET version = 2",
             ]
+        );
+        assert!(
+            table
+                .contains("takeovers            BIGINT NOT NULL DEFAULT 0 CHECK (takeovers >= 0),")
+        );
+        assert_eq!(
+            takeover_upgrade(&batches),
+            [
+                "ALTER TABLE b1 ADD COLUMN IF NOT EXISTS takeovers BIGINT NOT NULL DEFAULT 0 \
+              CHECK (takeovers >= 0)"
+            ]
+        );
+        assert_eq!(
+            set_current_version(&batches),
+            "UPDATE b1_schema_version SET version = 3"
         );
         assert_eq!(
             list,

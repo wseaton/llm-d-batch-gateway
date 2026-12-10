@@ -35,6 +35,13 @@ pub(crate) const DISPATCH_FAILED: &str = "dispatch_failed";
 /// Processing of the batch failed for good.
 pub(crate) const PROCESSING_FAILED: &str = "processing_failed";
 
+/// Most takeovers a batch survives: the claim after this many lapsed
+/// leases fails it instead of running it.
+pub(crate) const MAX_TAKEOVERS: u64 = 3;
+
+/// Message of a batch failed after more than [`MAX_TAKEOVERS`] takeovers.
+pub(crate) const TAKEOVERS_EXHAUSTED_MESSAGE: &str = "recovery attempts exhausted after 3";
+
 /// Message of a batch failed with [`PROCESSING_FAILED`].
 pub(crate) const PROCESSING_FAILED_MESSAGE: &str =
     "the batch could not be processed; requests that finished are in the output and error files";
@@ -67,7 +74,15 @@ pub(crate) const BATCH_CANCELLED_MESSAGE: &str =
 
 #[cfg(test)]
 mod tests {
-    use crate::codes::{MAX_QUOTED_CHARS, excerpt};
+    use crate::codes::{MAX_QUOTED_CHARS, MAX_TAKEOVERS, TAKEOVERS_EXHAUSTED_MESSAGE, excerpt};
+
+    #[test]
+    fn the_takeover_message_names_the_cap() {
+        assert_eq!(
+            TAKEOVERS_EXHAUSTED_MESSAGE,
+            format!("recovery attempts exhausted after {MAX_TAKEOVERS}")
+        );
+    }
 
     #[test]
     fn excerpts_cut_long_text_on_a_character_boundary() {

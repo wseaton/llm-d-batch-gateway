@@ -40,6 +40,9 @@ gc:
 worker:
   claim_interval_ms: 500
   poll_interval_ms: 500
+  # Claim by polling only, as Go's processor does, so a cancel sent right
+  # after create finds the batch unclaimed on both sides.
+  batch_notifications: false
   ingest:
     max_lines: 100
   output:

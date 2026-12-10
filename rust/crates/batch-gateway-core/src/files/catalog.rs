@@ -220,8 +220,9 @@ pub trait FileCatalog: Send + Sync {
     /// for deletion, or [`CatalogError::Backend`] on persistence failure.
     async fn fail_upload(&self, owner: &StateOwner, id: &FileId) -> Result<(), CatalogError>;
 
-    /// Fetch an unexpired ready file and its private byte-store key. Missing,
-    /// expired, pending, failed, deletion-pending and other tenants' files
+    /// Fetch a ready file and its private byte-store key; an expired file
+    /// stays ready until [`FileCatalog::mark_expired_for_deletion`] marks it.
+    /// Missing, pending, failed, deletion-pending and other tenants' files
     /// return `None`.
     ///
     /// # Errors
@@ -233,7 +234,7 @@ pub trait FileCatalog: Send + Sync {
         id: &FileId,
     ) -> Result<Option<StoredFile>, CatalogError>;
 
-    /// List unexpired ready files, ordered by `(created_at, id)` in the
+    /// List ready files, expired ones included, ordered by `(created_at, id)` in the
     /// requested direction. `after` is resolved among all the tenant's rows,
     /// so a file hidden between two pages remains a valid cursor until purged.
     ///

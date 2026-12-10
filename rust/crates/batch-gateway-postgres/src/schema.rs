@@ -321,23 +321,6 @@ pub(crate) async fn stamp_schema_version(
     Ok(())
 }
 
-/// Stamp the schema version on first use, or check it matches.
-pub(crate) async fn check_schema_version(
-    connection: &mut PgConnection,
-    version_table: &str,
-    expected: i64,
-) -> Result<(), SchemaError> {
-    match stored_schema_version(connection, version_table).await? {
-        None => stamp_schema_version(connection, version_table, expected).await,
-        Some(version) if version == expected => Ok(()),
-        Some(stored) => Err(SchemaError::VersionMismatch {
-            table: version_table.to_owned(),
-            stored,
-            expected,
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::schema::{

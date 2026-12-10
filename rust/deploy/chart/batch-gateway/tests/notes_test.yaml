@@ -12,7 +12,35 @@ tests:
       - matchRegexRaw:
           pattern: "port-forward svc/rel-batch-gateway-api 8000:8000"
       - matchRegexRaw:
-          pattern: "x-tenant-id: my-tenant"
+          pattern: "X-MaaS-Username: my-tenant' -H 'X-Gateway-Token: <proxy token>'"
+      - matchRegexRaw:
+          pattern: "WARNING: no proxy token is configured"
+
+  - it: names the mounted proxy token secret
+    set:
+      proxyToken.secretName: gateway-token
+    asserts:
+      - matchRegexRaw:
+          pattern: "Proxy token: secret gateway-token, key token, mounted into Deployments running the api role"
+      - notMatchRegexRaw:
+          pattern: "no proxy token"
+
+  - it: accepts the proxy token from secretFiles
+    set:
+      secretFiles:
+        BATCH_GATEWAY_PROXY_TOKEN: {secretName: t, key: token}
+    asserts:
+      - notMatchRegexRaw:
+          pattern: "no proxy token"
+
+  - it: needs no proxy token with a default tenant
+    set:
+      config.tenancy.default_tenant: anonymous
+    asserts:
+      - matchRegexRaw:
+          pattern: "curl -H 'X-MaaS-Username: my-tenant' http"
+      - notMatchRegexRaw:
+          pattern: "proxy token"
 
   - it: warns when sealing has no key source and lists no secret files
     asserts:
@@ -24,6 +52,7 @@ tests:
   - it: does not warn when sealing is disabled
     set:
       config.sealing.enabled: false
+      proxyToken.secretName: gateway-token
     asserts:
       - notMatchRegexRaw:
           pattern: "WARNING"
@@ -31,6 +60,7 @@ tests:
   - it: names the mounted sealing secret and secret files
     set:
       sealing.secretName: sealing-keys
+      proxyToken.secretName: gateway-token
       secretFiles:
         BATCH_GATEWAY_POSTGRES_URL: {secretName: pg, key: url}
     asserts:

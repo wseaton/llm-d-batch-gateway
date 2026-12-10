@@ -1,11 +1,12 @@
-//! Ingest: validate every line of a batch's input file and record the
-//! lines in the ledger.
+//! Ingest: copy a batch's input file beside its spilled bodies, so the run
+//! does not depend on the file after it starts, then validate every line of
+//! the copy and record the lines in the ledger with their place in it.
 
 use std::collections::HashSet;
 
 use batch_gateway_core::{
     batches::{
-        ledger::{BatchRequestId, NewLine},
+        ledger::{BatchRequestId, LineSpan, NewLine},
         model::BatchErrorEntry,
     },
     files::service::FileServiceError,
@@ -40,17 +41,23 @@ fn entry(code: &str, message: String, param: Option<&str>, line: Option<u64>) ->
     }
 }
 
-/// Validate the input file and record its lines. Recording is idempotent,
-/// so an interrupted ingest is simply repeated.
+/// Copy the input file, then validate the copy and record its lines. Both
+/// are idempotent, so an interrupted ingest is simply repeated; a repeat
+/// after the file was deleted uses the copy already made.
 pub(crate) async fn ingest(run: &BatchRun<'_>) -> Result<Ingested, StepError> {
     let context = &run.context;
     let limits = &context.settings.ingest;
-    let download = match context
+    let copied = context
         .files
-        .content(&run.owner, &run.info.input_file_id)
-        .await
-    {
-        Ok(download) => download,
+        .copy_content(
+            &run.owner,
+            &run.info.input_file_id,
+            &context.spill.input_key(run.id()),
+        )
+        .await;
+    match copied {
+        Ok(_) => {}
+        Err(FileServiceError::NotFound) if context.spill.has_input(run.id()).await? => {}
         Err(FileServiceError::NotFound) => {
             return Ok(Ingested::Invalid(vec![entry(
                 codes::INPUT_FILE_UNAVAILABLE,
@@ -60,8 +67,9 @@ pub(crate) async fn ingest(run: &BatchRun<'_>) -> Result<Ingested, StepError> {
             )]));
         }
         Err(error) => return Err(error.into()),
-    };
-    let mut lines = InputLines::new(download.content, limits.max_line_bytes);
+    }
+    let content = context.spill.read_input(run.id()).await?;
+    let mut lines = InputLines::new(content, limits.max_line_bytes);
     let mut seen = HashSet::new();
     let mut errors = Vec::new();
     let mut pending = Vec::new();
@@ -80,6 +88,10 @@ pub(crate) async fn ingest(run: &BatchRun<'_>) -> Result<Ingested, StepError> {
             break;
         }
         total = total.saturating_add(1);
+        let length = match &line.content {
+            LineContent::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            LineContent::TooLarge => 0,
+        };
         let checked = match &line.content {
             LineContent::Bytes(bytes) => {
                 validate(bytes, &run.info.endpoint).map_err(|error| (error.code, error.message))
@@ -109,6 +121,11 @@ pub(crate) async fn ingest(run: &BatchRun<'_>) -> Result<Ingested, StepError> {
                 custom_id: valid.custom_id,
                 request_id,
                 model: valid.model,
+                prefix_hash: valid.prefix_hash,
+                span: LineSpan {
+                    offset: line.offset,
+                    length,
+                },
             }),
             Ok(_) => {}
             Err((code, message)) => {

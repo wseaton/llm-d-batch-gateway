@@ -120,6 +120,25 @@ checks the variable names and references.
 {{- toJson $files }}
 {{- end }}
 
+{{/*
+The Secret mounted as the proxy token into Deployments running the api role,
+or empty. Fails when the token is also delivered through secretFiles or
+devSecrets.
+*/}}
+{{- define "batch-gateway.proxyTokenSecretName" -}}
+{{- if .Values.proxyToken.secretName }}
+{{- if or (hasKey .Values.secretFiles "BATCH_GATEWAY_PROXY_TOKEN") (hasKey .Values.devSecrets "BATCH_GATEWAY_PROXY_TOKEN") }}
+{{- fail "set one of proxyToken.secretName and BATCH_GATEWAY_PROXY_TOKEN in secretFiles or devSecrets" }}
+{{- end }}
+{{- .Values.proxyToken.secretName }}
+{{- end }}
+{{- end }}
+
+{{/* Whether the observability listener serves TLS, so probes use HTTPS. */}}
+{{- define "batch-gateway.probeScheme" -}}
+{{- if dig "observability" "tls" nil .Values.config }}HTTPS{{ else }}HTTP{{ end }}
+{{- end }}
+
 {{- define "batch-gateway.sealingSecretName" -}}
 {{- if and .Values.sealing.secretName .Values.sealing.devKeys }}
 {{- fail "set one of sealing.secretName and sealing.devKeys" }}

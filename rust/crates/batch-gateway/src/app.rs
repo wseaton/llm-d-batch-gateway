@@ -5,11 +5,13 @@ use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use axum::Router;
 use batch_gateway_config::services::{ServiceSet, ServiceSetError};
 use batch_gateway_core::{
+    batches::signals::{BatchSignals, SignalSource},
     files::store::observed::{ObservedFileStore, StoreComponent},
     sealing::{SealingConfigError, sealer::EnvelopeSealer},
 };
 use batch_gateway_postgres::{
     batches::{
+        notify::BatchListener,
         schema as batch_schema,
         worker::{PostgresWorkerCatalog, schema as worker_schema},
     },
@@ -236,6 +238,16 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         (Some(worker_config), Some(catalog), Some(sealer)) => {
             let worker_metrics = WorkerMetrics::new(metrics.registry())
                 .map_err(|error| StartupError::Metrics(MetricsError(error)))?;
+            let signals = BatchSignals::new();
+            let signal_source: Option<Box<dyn SignalSource>> = if worker_config.batch_notifications
+            {
+                Some(Box::new(
+                    BatchListener::start(&services.db.pool().connect_options(), signals.clone())
+                        .await,
+                ))
+            } else {
+                None
+            };
             let worker = Worker::start(
                 worker_config,
                 WorkerDeps {
@@ -246,6 +258,8 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
                     pass_through_headers: validated.shared.pass_through_headers.clone(),
                     spill_store: Arc::clone(&object_store),
                     metrics: worker_metrics,
+                    signals,
+                    signal_source,
                 },
             )
             .await
@@ -287,7 +301,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
     });
 
     let mut api_address = None;
-    if let (true, Some(sealer)) = (config.roles.contains(&Role::Api), sealer) {
+    if let (Some(tenancy), Some(sealer)) = (&validated.tenancy, sealer) {
         let api = services
             .api_over(sealer, files_of(StoreComponent::Apiserver)?)
             .map_err(StartupError::Services)?;
@@ -295,7 +309,7 @@ pub async fn start(config: &Config, validated: Validated) -> Result<Running, Sta
         api_address = Some(local_address(&listener, config.api.listen)?);
         let router = http::router(ApiState {
             api,
-            tenancy: validated.shared.tenancy.clone(),
+            tenancy: tenancy.clone(),
             metrics: metrics.clone(),
             request_timeout: validated.shared.limits.request_timeout,
             max_json_body_bytes: validated.shared.limits.max_json_body_bytes,

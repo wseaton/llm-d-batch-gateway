@@ -6,6 +6,8 @@
 pub mod default;
 mod upload;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -14,10 +16,7 @@ use crate::{
     files::{
         catalog::CatalogError,
         contracts::{FilePurpose, InvalidField},
-        model::{
-            FileExpiration, FileId, FileInfo, FileListQuery, FilePage, FileStream,
-            FileUploadMetadata,
-        },
+        model::{FileId, FileInfo, FileListQuery, FilePage, FileStream, FileUploadMetadata},
         store::FileStoreError,
     },
     ids::RandomError,
@@ -94,8 +93,8 @@ pub struct NewFileContent {
     pub filename: String,
     /// Recorded purpose.
     pub purpose: FilePurpose,
-    /// Expiration from creation. `batch` files default to thirty days.
-    pub expires_after: Option<FileExpiration>,
+    /// Expiration from creation; `None` never expires.
+    pub expires_after: Option<Duration>,
     /// Exact size of the content, when known in advance. Content of any
     /// other length fails with [`FileServiceError::Content`].
     pub size: Option<u64>,
@@ -200,8 +199,9 @@ pub trait FileService: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`FileServiceError::NotFound`] for missing, hidden, expired or
-    /// other tenants' files, or [`FileServiceError::Catalog`].
+    /// Returns [`FileServiceError::NotFound`] for missing, hidden, reaped or
+    /// other tenants' files, or [`FileServiceError::Catalog`]. An expired
+    /// file is visible until the reaper marks it for deletion.
     async fn retrieve(&self, owner: &StateOwner, id: &FileId)
     -> Result<FileInfo, FileServiceError>;
 
@@ -231,6 +231,22 @@ pub trait FileService: Send + Sync {
         owner: &StateOwner,
         id: &FileId,
     ) -> Result<FileDownload, FileServiceError>;
+
+    /// Copy a visible file's bytes to `key` in the byte store, outside the
+    /// catalog, so they outlive the file; the caller owns the copy and
+    /// deletes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileServiceError::NotFound`] for a file that is not visible,
+    /// [`FileServiceError::Store`] for a missing object or a failed copy, or
+    /// [`FileServiceError::Catalog`].
+    async fn copy_content(
+        &self,
+        owner: &StateOwner,
+        id: &FileId,
+        key: &str,
+    ) -> Result<FileInfo, FileServiceError>;
 
     /// Hide a visible file and mark it for asynchronous deletion. Its bytes
     /// stay charged to the tenant until the reaper removes them. When the

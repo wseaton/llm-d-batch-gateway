@@ -5,6 +5,7 @@
 //! `create`, `request_cancel` and the reads are retried on retryable
 //! failures.
 
+pub mod notify;
 mod request;
 pub mod schema;
 pub mod worker;

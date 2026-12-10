@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use batch_gateway_core::{
-    batches::endpoint::Endpoint,
+    batches::{endpoint::Endpoint, ledger::PrefixHash},
     files::{model::FileStream, service::FileServiceError},
 };
 use futures::StreamExt as _;
@@ -14,8 +14,8 @@ use serde_json::value::RawValue;
 /// One physical line, without its terminator.
 #[derive(Debug, Eq, PartialEq)]
 enum Physical {
-    /// The line's bytes.
-    Bytes(Vec<u8>),
+    /// The line's bytes and the offset of its first byte in the stream.
+    Bytes(Vec<u8>, u64),
     /// The line was longer than the limit.
     TooLarge,
 }
@@ -30,6 +30,10 @@ struct Splitter {
     oversized: bool,
     /// Most bytes in one line.
     max: usize,
+    /// Offset in the stream of the current line's first byte.
+    start: u64,
+    /// Offset in the stream of the next byte fed.
+    position: u64,
 }
 
 impl Splitter {
@@ -39,11 +43,16 @@ impl Splitter {
             buffer: Vec::new(),
             oversized: false,
             max,
+            start: 0,
+            position: 0,
         }
     }
 
     /// Append `segment` to the current line.
     fn extend(&mut self, segment: &[u8]) {
+        self.position = self
+            .position
+            .saturating_add(u64::try_from(segment.len()).unwrap_or(u64::MAX));
         if self.oversized {
             return;
         }
@@ -63,7 +72,7 @@ impl Splitter {
         let line = if self.oversized || self.buffer.len() > self.max {
             Physical::TooLarge
         } else {
-            Physical::Bytes(std::mem::take(&mut self.buffer))
+            Physical::Bytes(std::mem::take(&mut self.buffer), self.start)
         };
         self.oversized = false;
         self.buffer = Vec::new();
@@ -76,6 +85,8 @@ impl Splitter {
             let (segment, rest) = chunk.split_at(at);
             self.extend(segment);
             out.push_back(self.take());
+            self.position = self.position.saturating_add(1);
+            self.start = self.position;
             chunk = rest.get(1..).unwrap_or_default();
         }
         self.extend(chunk);
@@ -103,6 +114,9 @@ pub(crate) struct InputLine {
     pub(crate) ordinal: u64,
     /// One-based physical line number.
     pub(crate) number: u64,
+    /// Offset in the stream of the line's first byte; zero for a line that
+    /// is too large.
+    pub(crate) offset: u64,
     /// The line.
     pub(crate) content: LineContent,
 }
@@ -141,16 +155,17 @@ impl InputLines {
         loop {
             if let Some(physical) = self.ready.pop_front() {
                 self.number = self.number.saturating_add(1);
-                let content = match physical {
-                    Physical::Bytes(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => {
+                let (content, offset) = match physical {
+                    Physical::Bytes(bytes, _) if bytes.iter().all(u8::is_ascii_whitespace) => {
                         continue;
                     }
-                    Physical::Bytes(bytes) => LineContent::Bytes(bytes),
-                    Physical::TooLarge => LineContent::TooLarge,
+                    Physical::Bytes(bytes, offset) => (LineContent::Bytes(bytes), offset),
+                    Physical::TooLarge => (LineContent::TooLarge, 0),
                 };
                 let line = InputLine {
                     ordinal: self.ordinal,
                     number: self.number,
+                    offset,
                     content,
                 };
                 self.ordinal = self.ordinal.saturating_add(1);
@@ -188,6 +203,8 @@ pub(crate) enum LineErrorCode {
     InvalidBody,
     /// `body.model` holds a control character.
     InvalidModel,
+    /// `body.stream` asks for a streamed response.
+    StreamNotSupported,
     /// The line is longer than the limit.
     LineTooLarge,
 }
@@ -203,6 +220,7 @@ impl LineErrorCode {
             Self::InvalidUrl => "invalid_url",
             Self::InvalidBody => "invalid_body",
             Self::InvalidModel => "invalid_model",
+            Self::StreamNotSupported => "stream_not_supported",
             Self::LineTooLarge => "line_too_large",
         }
     }
@@ -216,6 +234,7 @@ impl LineErrorCode {
             Self::InvalidUrl => Some("url"),
             Self::InvalidBody => Some("body"),
             Self::InvalidModel => Some("body.model"),
+            Self::StreamNotSupported => Some("body.stream"),
         }
     }
 }
@@ -256,12 +275,40 @@ struct RawLine<'a> {
     body: Option<&'a RawValue>,
 }
 
-/// The `model` member of a request body.
+/// The members of a request body the gateway reads.
 #[derive(Deserialize)]
-struct BodyModel {
+struct BodyFields<'a> {
     /// `model`, any JSON value.
     #[serde(default)]
     model: Option<serde_json::Value>,
+    /// `stream`, any JSON value.
+    #[serde(borrow, default)]
+    stream: Option<&'a RawValue>,
+    /// `messages`, any JSON value.
+    #[serde(borrow, default)]
+    messages: Option<&'a RawValue>,
+}
+
+/// One chat message, as far as the system prompt hash needs it.
+#[derive(Deserialize)]
+struct Message<'a> {
+    /// `role`.
+    #[serde(default)]
+    role: Option<String>,
+    /// `content`, any JSON value.
+    #[serde(borrow, default)]
+    content: Option<&'a RawValue>,
+}
+
+/// One part of an array message content.
+#[derive(Deserialize)]
+struct ContentPart {
+    /// `type`.
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    /// `text`.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 /// A valid request line.
@@ -271,6 +318,43 @@ pub(crate) struct ValidLine {
     pub(crate) custom_id: String,
     /// `body.model` when it is a non-empty string.
     pub(crate) model: Option<String>,
+    /// Hash of the first non-empty system message.
+    pub(crate) prefix_hash: PrefixHash,
+}
+
+/// The text of a message `content`: a string, or the concatenated `text`
+/// of the `text` parts of an array. Anything else has no text.
+fn message_text(content: Option<&RawValue>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    if let Ok(text) = serde_json::from_str::<String>(content.get()) {
+        return text;
+    }
+    serde_json::from_str::<Vec<ContentPart>>(content.get())
+        .map(|parts| {
+            parts
+                .into_iter()
+                .filter(|part| part.kind.as_deref() == Some("text"))
+                .filter_map(|part| part.text)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The hash of the first `system` message with non-empty text, or
+/// [`PrefixHash::NONE`].
+fn prefix_hash(messages: Option<&RawValue>) -> PrefixHash {
+    messages
+        .and_then(|messages| serde_json::from_str::<Vec<Message<'_>>>(messages.get()).ok())
+        .and_then(|messages| {
+            messages
+                .into_iter()
+                .filter(|message| message.role.as_deref() == Some("system"))
+                .map(|message| message_text(message.content))
+                .find(|text| !text.is_empty())
+        })
+        .map_or(PrefixHash::NONE, |text| PrefixHash::of(&text))
 }
 
 /// A JSON string value, if `raw` is one.
@@ -315,13 +399,22 @@ pub(crate) fn validate(bytes: &[u8], endpoint: &Endpoint) -> Result<ValidLine, L
         .body
         .filter(|body| body.get().starts_with('{'))
         .ok_or_else(|| LineError::new(LineErrorCode::InvalidBody, "body must be a JSON object"))?;
-    let model = serde_json::from_str::<BodyModel>(body.get())
-        .ok()
-        .and_then(|body| body.model)
-        .and_then(|model| match model {
-            serde_json::Value::String(model) if !model.is_empty() => Some(model),
-            _ => None,
-        });
+    let fields = serde_json::from_str::<BodyFields<'_>>(body.get()).ok();
+    if fields
+        .as_ref()
+        .and_then(|fields| fields.stream)
+        .is_some_and(|stream| !matches!(stream.get(), "false" | "null"))
+    {
+        return Err(LineError::new(
+            LineErrorCode::StreamNotSupported,
+            "streaming is not supported in batch requests",
+        ));
+    }
+    let (model, messages) = fields.map_or((None, None), |fields| (fields.model, fields.messages));
+    let model = model.and_then(|model| match model {
+        serde_json::Value::String(model) if !model.is_empty() => Some(model),
+        _ => None,
+    });
     if model
         .as_deref()
         .is_some_and(|model| model.chars().any(char::is_control))
@@ -331,7 +424,11 @@ pub(crate) fn validate(bytes: &[u8], endpoint: &Endpoint) -> Result<ValidLine, L
             "body.model must not contain control characters",
         ));
     }
-    Ok(ValidLine { custom_id, model })
+    Ok(ValidLine {
+        custom_id,
+        model,
+        prefix_hash: prefix_hash(messages),
+    })
 }
 
 /// The `body` of a request line, byte for byte.
@@ -353,6 +450,7 @@ pub(crate) fn body(bytes: &[u8]) -> Option<Box<RawValue>> {
 mod tests {
     use std::collections::VecDeque;
 
+    use batch_gateway_core::batches::ledger::PrefixHash;
     use batch_gateway_core::{
         batches::endpoint::EndpointAllowlist, files::service::FileServiceError,
     };
@@ -374,33 +472,33 @@ mod tests {
         out.into()
     }
 
-    fn bytes(line: &str) -> Physical {
-        Physical::Bytes(line.as_bytes().to_vec())
+    fn bytes(line: &str, offset: u64) -> Physical {
+        Physical::Bytes(line.as_bytes().to_vec(), offset)
     }
 
     #[test]
     fn lines_split_across_chunks_and_terminators() {
         assert_eq!(
             split(&[b"ab", b"c\nd", b"e\r\n", b"\n", b"f"], 10),
-            [bytes("abc"), bytes("de"), bytes(""), bytes("f")]
+            [bytes("abc", 0), bytes("de", 4), bytes("", 8), bytes("f", 9)]
         );
-        assert_eq!(split(&[b"a\n"], 10), [bytes("a")]);
+        assert_eq!(split(&[b"a\n"], 10), [bytes("a", 0)]);
         assert_eq!(split(&[b""], 10), []);
-        assert_eq!(split(&[b"a\r"], 10), [bytes("a")]);
-        assert_eq!(split(&[b"\r\n\r\n"], 10), [bytes(""), bytes("")]);
+        assert_eq!(split(&[b"a\r"], 10), [bytes("a", 0)]);
+        assert_eq!(split(&[b"\r\n\r\n"], 10), [bytes("", 0), bytes("", 2)]);
     }
 
     #[test]
     fn long_lines_are_flagged_without_buffering() {
         assert_eq!(
             split(&[b"12345", b"6\n123", b"45\nx"], 5),
-            [Physical::TooLarge, bytes("12345"), bytes("x")]
+            [Physical::TooLarge, bytes("12345", 7), bytes("x", 13)]
         );
-        assert_eq!(split(&[b"12345\r\n"], 5), [bytes("12345")]);
+        assert_eq!(split(&[b"12345\r\n"], 5), [bytes("12345", 0)]);
         assert_eq!(split(&[b"123456"], 5), [Physical::TooLarge]);
         assert_eq!(
             split(&[b"1234567890", b"1234567890\nok"], 5),
-            [Physical::TooLarge, bytes("ok")]
+            [Physical::TooLarge, bytes("ok", 21)]
         );
     }
 
@@ -421,16 +519,19 @@ mod tests {
                 InputLine {
                     ordinal: 0,
                     number: 3,
+                    offset: 4,
                     content: LineContent::Bytes(b"a".to_vec())
                 },
                 InputLine {
                     ordinal: 1,
                     number: 5,
+                    offset: 0,
                     content: LineContent::TooLarge
                 },
                 InputLine {
                     ordinal: 2,
                     number: 6,
+                    offset: 18,
                     content: LineContent::Bytes(b"c".to_vec())
                 },
             ]
@@ -465,7 +566,8 @@ mod tests {
             validate(line, &endpoint()),
             Ok(ValidLine {
                 custom_id: "r-1".to_owned(),
-                model: Some("m".to_owned())
+                model: Some("m".to_owned()),
+                prefix_hash: PrefixHash::NONE,
             })
         );
         for (body, model) in [
@@ -486,6 +588,93 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    fn hash_of(body: &str) -> PrefixHash {
+        let line = format!(
+            r#"{{"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{body}}}"#
+        );
+        validate(line.as_bytes(), &endpoint()).unwrap().prefix_hash
+    }
+
+    #[test]
+    fn the_prefix_hash_is_the_first_non_empty_system_prompt() {
+        let prompt = PrefixHash::of("You are terse.");
+        for (body, hash) in [
+            (
+                r#"{"messages":[{"role":"system","content":"You are terse."}]}"#,
+                prompt,
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":"hi"},{"role":"system","content":"You are terse."}]}"#,
+                prompt,
+            ),
+            (
+                r#"{"messages":[{"role":"system","content":""},{"role":"system","content":"You are terse."},{"role":"system","content":"other"}]}"#,
+                prompt,
+            ),
+            (
+                r#"{"messages":[{"role":"system","content":[{"type":"text","text":"You are "},{"type":"image_url","text":"x"},{"type":"text","text":"terse."}]}]}"#,
+                prompt,
+            ),
+            (
+                r#"{"messages":[{"role":"system","content":[{"type":"image_url"}]},{"role":"system","content":"You are terse."}]}"#,
+                prompt,
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+                PrefixHash::NONE,
+            ),
+            (
+                r#"{"messages":[{"role":"system","content":7}]}"#,
+                PrefixHash::NONE,
+            ),
+            (r#"{"messages":[{"role":"system"}]}"#, PrefixHash::NONE),
+            (r#"{"messages":"nope"}"#, PrefixHash::NONE),
+            (r#"{"prompt":"You are terse."}"#, PrefixHash::NONE),
+            (r#"{}"#, PrefixHash::NONE),
+        ] {
+            assert_eq!(hash_of(body), hash, "{body}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_non_streaming_request_is_accepted() {
+        for body in [
+            r#"{"stream":false}"#,
+            r#"{"stream":null}"#,
+            r#"{"stream" : false}"#,
+            r#"{}"#,
+        ] {
+            let line = format!(
+                r#"{{"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{body}}}"#
+            );
+            assert!(validate(line.as_bytes(), &endpoint()).is_ok(), "{body}");
+        }
+        for body in [
+            r#"{"stream":true}"#,
+            r#"{"model":"m","stream":true}"#,
+            r#"{"stream":"true"}"#,
+            r#"{"stream":1}"#,
+        ] {
+            let line = format!(
+                r#"{{"custom_id":"a","method":"POST","url":"/v1/chat/completions","body":{body}}}"#
+            );
+            let error = validate(line.as_bytes(), &endpoint()).unwrap_err();
+            assert_eq!(error.code, LineErrorCode::StreamNotSupported, "{body}");
+            assert_eq!(
+                error.message,
+                "streaming is not supported in batch requests"
+            );
+        }
+        assert_eq!(
+            LineErrorCode::StreamNotSupported.as_str(),
+            "stream_not_supported"
+        );
+        assert_eq!(
+            LineErrorCode::StreamNotSupported.param(),
+            Some("body.stream")
+        );
     }
 
     #[test]

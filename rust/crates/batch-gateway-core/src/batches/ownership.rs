@@ -74,6 +74,9 @@ pub struct OwnedBatch {
     pub trace_context: Option<TraceContext>,
     /// The lease the claim granted.
     pub lease: BatchLease,
+    /// Claims of the batch made after the previous owner's lease lapsed,
+    /// this one included; a released batch is not counted.
+    pub takeovers: u64,
     /// Catalog clock when the claim was made.
     pub clock: i64,
 }

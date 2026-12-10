@@ -13,3 +13,4 @@ pub mod metadata;
 pub mod model;
 pub mod ownership;
 pub mod service;
+pub mod signals;

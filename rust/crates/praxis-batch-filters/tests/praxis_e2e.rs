@@ -47,6 +47,7 @@ use testcontainers::{
 use tokio::process::{Child, Command};
 
 const TENANT_HEADER: &str = "x-tenant";
+const PROXY_TOKEN: &str = "e2e-proxy-token";
 const MAX_JSON_BODY_BYTES: usize = 4096;
 const FILES_TABLE: &str = "e2e_files";
 const DEFAULT_TENANT: &str = "anonymous";
@@ -219,6 +220,7 @@ impl Praxis {
         let child = Command::new(praxis_ai_bin())
             .arg("-c")
             .arg(&config)
+            .env("BATCH_GATEWAY_PROXY_TOKEN", PROXY_TOKEN)
             .stdout(Stdio::from(output.try_clone().unwrap()))
             .stderr(Stdio::from(output))
             .kill_on_drop(true)
@@ -278,7 +280,10 @@ impl Praxis {
     }
 
     fn request(&self, method: Method, path: &str, tenant: Option<&str>) -> reqwest::RequestBuilder {
-        let builder = self.client.request(method, format!("{}{path}", self.base));
+        let builder = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .header("x-gateway-token", PROXY_TOKEN);
         match tenant {
             Some(tenant) => builder.header(TENANT_HEADER, tenant),
             None => builder,
@@ -431,7 +436,7 @@ async fn json_of(response: Response) -> (StatusCode, reqwest::header::HeaderMap,
 }
 
 fn owner(tenant: &str) -> StateOwner {
-    Tenancy::new(TENANT_HEADER, None)
+    Tenancy::new(TENANT_HEADER, Some(tenant), None)
         .unwrap()
         .resolve(&[(TENANT_HEADER, tenant.as_bytes())])
         .unwrap()
@@ -552,6 +557,21 @@ async fn files_and_batches_are_served_inside_praxis() {
         "Missing tenant header 'x-tenant'."
     );
 
+    for token in [None, Some("wrong"), Some("")] {
+        let url = format!("{}/v1/files", praxis.base);
+        let mut request = praxis.client.get(url).header(TENANT_HEADER, "acme");
+        if let Some(token) = token {
+            request = request.header("x-gateway-token", token);
+        }
+        let (status, headers, body) = json_of(request.send().await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+        assert_eq!(
+            body["error"]["message"], "Missing or mismatched proxy token",
+            "{token:?}"
+        );
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+    }
+
     let (status, headers, body) = json_of(
         praxis
             .request(Method::GET, "/v1/files", Some("acme"))
@@ -565,6 +585,9 @@ async fn files_and_batches_are_served_inside_praxis() {
     assert_eq!(body["data"], json!([]));
     assert_eq!(headers["content-type"], "application/json");
     assert!(headers.contains_key("x-request-id"), "{headers:?}");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["x-frame-options"], "DENY");
+    assert_eq!(headers["x-xss-protection"], "1; mode=block");
 
     let response = praxis
         .request(Method::GET, "/v1/batches", Some("acme"))
@@ -876,14 +899,32 @@ async fn files_and_batches_are_served_inside_praxis() {
 
     let (status, _headers, body) = json_of(
         praxis
-            .request(Method::GET, "/v1/batches?limit=1", Some("acme"))
+            .request(Method::GET, "/v1/batches?limit=2", Some("acme"))
             .send()
             .await
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"][0]["id"], traced["id"], "newest first");
+    let listed: Vec<(i64, &str)> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|batch| {
+            (
+                batch["created_at"].as_i64().unwrap(),
+                batch["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut newest_first = listed.clone();
+    newest_first.sort_by(|a, b| b.cmp(a));
+    assert_eq!(listed, newest_first, "newest first, then by id");
+    let mut ids: Vec<&str> = listed.iter().map(|(_, id)| *id).collect();
+    ids.sort_unstable();
+    let mut created = vec![batch_id.as_str(), traced["id"].as_str().unwrap()];
+    created.sort_unstable();
+    assert_eq!(ids, created);
 
     let (status, _headers, body) = json_of(
         praxis
@@ -970,7 +1011,7 @@ async fn files_and_batches_are_served_inside_praxis() {
         &[
             ("PUT", "/v1/files", "405", 1.0),
             ("PATCH", "/v1/batches/{batch_id}", "405", 1.0),
-            ("GET", "/v1/files", "401", 1.0),
+            ("GET", "/v1/files", "401", 4.0),
             ("GET", "/v1/files", "200", 3.0),
             ("GET", "/v1/files", "400", 1.0),
             ("GET", "/v1/files/{file_id}", "200", 1.0),
@@ -1110,6 +1151,8 @@ async fn invalid_filter_configuration_fails_validation() {
         .arg("-t")
         .arg("-c")
         .arg(&config)
+        .env("BATCH_GATEWAY_PROXY_TOKEN", PROXY_TOKEN)
+        .env_remove("BATCH_GATEWAY_PROXY_TOKEN_FILE")
         .output()
         .await
         .unwrap();
@@ -1117,6 +1160,22 @@ async fn invalid_filter_configuration_fails_validation() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = Command::new(praxis_ai_bin())
+        .arg("-t")
+        .arg("-c")
+        .arg(&config)
+        .env_remove("BATCH_GATEWAY_PROXY_TOKEN")
+        .env_remove("BATCH_GATEWAY_PROXY_TOKEN_FILE")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("a proxy token is required unless a default tenant is set"),
+        "{stderr}"
     );
 
     std::fs::write(
@@ -1128,6 +1187,7 @@ async fn invalid_filter_configuration_fails_validation() {
         .arg("-t")
         .arg("-c")
         .arg(&config)
+        .env("BATCH_GATEWAY_PROXY_TOKEN", PROXY_TOKEN)
         .output()
         .await
         .unwrap();

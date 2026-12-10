@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 
 use batch_gateway_core::{
     api::{
-        owner::{Tenancy, TenancyError},
+        owner::{DEFAULT_PROXY_TOKEN_HEADER, ProxyToken, Tenancy, TenancyError},
         service::{ApiSettings, ApiSettingsError},
     },
     batches::{
@@ -15,8 +15,7 @@ use batch_gateway_core::{
         service::default::BatchServiceConfig,
     },
     files::{
-        contracts::InvalidField,
-        model::FileExpiration,
+        model::{DEFAULT_FILE_LIFETIME_SECONDS, configured_lifetime},
         service::default::{FileServiceConfig, FileServiceConfigError, MIN_ABANDON_MARGIN},
         store::cloud::{CloudStoreError, GcsSettings, S3Settings},
     },
@@ -29,6 +28,8 @@ use batch_gateway_postgres::{
     schema::{SchemaError, TableName},
 };
 use serde::{Deserialize, de::DeserializeOwned};
+
+use crate::secrets::SecretValue;
 
 /// The shared top-level sections of a configuration document. Adapters
 /// embed it with `#[serde(flatten)]` in a document that denies unknown
@@ -84,18 +85,29 @@ pub struct TenancyConfig {
     /// in front of the gateway.
     pub header: String,
     /// Tenant of requests without the header; such requests are rejected
-    /// with 401 when unset.
+    /// with 401 when unset. Setting it also turns the proxy token check off.
     pub default_tenant: Option<String>,
+    /// Name of the header carrying the proxy token.
+    pub proxy_token_header: String,
+    /// The proxy token, read from [`crate::secrets::PROXY_TOKEN_VARIABLE`]
+    /// and never from the document.
+    #[serde(skip)]
+    pub proxy_token: Option<SecretValue>,
 }
 
 impl Default for TenancyConfig {
     fn default() -> Self {
         Self {
-            header: "x-tenant-id".to_owned(),
+            header: DEFAULT_TENANT_HEADER.to_owned(),
             default_tenant: None,
+            proxy_token_header: DEFAULT_PROXY_TOKEN_HEADER.to_owned(),
+            proxy_token: None,
         }
     }
 }
+
+/// Default name of the trusted tenant header.
+pub const DEFAULT_TENANT_HEADER: &str = "X-MaaS-Username";
 
 /// Where file bytes are stored.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -150,9 +162,9 @@ pub struct FilesConfig {
     pub cleanup_lease: Duration,
     /// Rows each reaper step handles per pass.
     pub reap_batch_size: u32,
-    /// Expiration in seconds of uploads without `expires_after`; when unset,
-    /// `batch` uploads expire after thirty days and others never.
-    pub default_expires_after: Option<u32>,
+    /// Expiration in seconds of uploads without `expires_after`; zero or
+    /// less never expires.
+    pub default_expires_after: i64,
 }
 
 impl Default for FilesConfig {
@@ -170,7 +182,7 @@ impl Default for FilesConfig {
             system_write_timeout: service.system_write_timeout,
             cleanup_lease: service.cleanup_lease,
             reap_batch_size: service.reap_batch_size,
-            default_expires_after: None,
+            default_expires_after: DEFAULT_FILE_LIFETIME_SECONDS,
         }
     }
 }
@@ -219,11 +231,11 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_yaml::Error>
     serde_yaml::from_str(text)
 }
 
-/// The validated shared settings.
+/// The validated shared settings. Owner resolution is validated apart, by
+/// [`TenancyConfig::validate`], since only a process serving the API needs
+/// it.
 #[derive(Clone, Debug)]
 pub struct SharedSettings {
-    /// Owner resolution.
-    pub tenancy: Tenancy,
     /// Request limits of the HTTP adapters.
     pub limits: RequestLimits,
     /// Headers captured at batch creation that the worker forwards.
@@ -279,6 +291,9 @@ pub enum SharedConfigError {
     /// Invalid tenancy settings.
     #[error("invalid tenancy")]
     Tenancy(#[source] TenancyError),
+    /// The proxy token header is a pass-through header.
+    #[error("tenancy.proxy_token_header must not be in batches.pass_through_headers")]
+    ProxyTokenPassThrough,
     /// Invalid files table name.
     #[error("invalid files.table")]
     FilesTable(#[source] SchemaError),
@@ -291,9 +306,6 @@ pub enum SharedConfigError {
     /// The tenant quota does not fit the catalog's usage column.
     #[error("files.tenant_quota_bytes {0} exceeds {max}", max = i64::MAX)]
     TenantQuotaTooLarge(u64),
-    /// The default expiration is out of range.
-    #[error("invalid files.default_expires_after")]
-    DefaultExpiration(#[source] InvalidField),
     /// An extra endpoint is malformed.
     #[error("invalid batches.extra_endpoints")]
     ExtraEndpoint(#[source] EndpointError),
@@ -327,8 +339,6 @@ impl SharedConfig {
             StoreConfig::S3(settings) => settings.validate().map_err(SharedConfigError::Store)?,
             StoreConfig::Gcs(settings) => settings.validate().map_err(SharedConfigError::Store)?,
         }
-        let tenancy = Tenancy::new(&self.tenancy.header, self.tenancy.default_tenant.as_deref())
-            .map_err(SharedConfigError::Tenancy)?;
         let files_table = files_table(&self.files.table).map_err(SharedConfigError::FilesTable)?;
         let batches_table =
             batches_table(&self.batches.table).map_err(SharedConfigError::BatchesTable)?;
@@ -339,12 +349,6 @@ impl SharedConfig {
                 self.files.tenant_quota_bytes,
             ));
         }
-        let default_file_expiration = self
-            .files
-            .default_expires_after
-            .map(FileExpiration::try_from)
-            .transpose()
-            .map_err(SharedConfigError::DefaultExpiration)?;
         let batch_service = BatchServiceConfig {
             endpoints: EndpointAllowlist::new(&self.batches.extra_endpoints)
                 .map_err(SharedConfigError::ExtraEndpoint)?,
@@ -356,12 +360,11 @@ impl SharedConfig {
         };
         let api_settings = ApiSettings {
             pass_through_headers: self.batches.pass_through_headers.clone(),
-            default_file_expiration,
+            default_file_expiration: configured_lifetime(self.files.default_expires_after),
             upload_timeout: self.files.upload_timeout,
         };
         let pass_through_headers = validate_api_settings(&api_settings)?;
         Ok(SharedSettings {
-            tenancy,
             limits: RequestLimits {
                 request_timeout: api.request_timeout,
                 max_json_body_bytes: api.max_json_body_bytes,
@@ -383,6 +386,37 @@ impl SharedConfig {
                 sealing: self.sealing.clone(),
             },
         })
+    }
+}
+
+impl TenancyConfig {
+    /// The owner resolution of a process serving the API, given the
+    /// validated [`SharedSettings::pass_through_headers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SharedConfigError::Tenancy`] for invalid settings, including
+    /// a missing proxy token without a default tenant, or
+    /// [`SharedConfigError::ProxyTokenPassThrough`] when the checked proxy
+    /// token header would be captured as a pass-through header.
+    pub fn validate(
+        &self,
+        pass_through_headers: &HeaderAllowlist,
+    ) -> Result<Tenancy, SharedConfigError> {
+        let proxy_token = self
+            .proxy_token
+            .as_ref()
+            .map(|token| ProxyToken::new(&self.proxy_token_header, token.expose()))
+            .transpose()
+            .map_err(SharedConfigError::Tenancy)?;
+        let tenancy = Tenancy::new(&self.header, self.default_tenant.as_deref(), proxy_token)
+            .map_err(SharedConfigError::Tenancy)?;
+        if let Some(header) = tenancy.proxy_token_header()
+            && pass_through_headers.allows(header)
+        {
+            return Err(SharedConfigError::ProxyTokenPassThrough);
+        }
+        Ok(tenancy)
     }
 }
 
@@ -417,7 +451,10 @@ mod tests {
     use std::time::Duration;
 
     use batch_gateway_core::{
-        api::service::ApiSettingsError,
+        api::{
+            owner::{Tenancy, TenancyError},
+            service::ApiSettingsError,
+        },
         batches::headers::AllowlistError,
         files::{service::default::FileServiceConfig, store::cloud::CloudStoreError},
         sealing::SealingSettings,
@@ -426,9 +463,12 @@ mod tests {
     use serde::Deserialize;
     use serde_yaml::{Mapping, Value};
 
-    use crate::sections::{
-        ApiLimits, BatchesConfig, FilesConfig, SharedConfig, SharedConfigError, SharedSettings,
-        StoreConfig, TenancyConfig, from_str,
+    use crate::{
+        secrets::SecretValue,
+        sections::{
+            ApiLimits, BatchesConfig, FilesConfig, SharedConfig, SharedConfigError, SharedSettings,
+            StoreConfig, TenancyConfig, from_str,
+        },
     };
 
     const EXAMPLE: &str = include_str!("../../batch-gateway/config.example.yaml");
@@ -476,9 +516,22 @@ store: {filesystem: {root: /var/lib/bg}}
         from_str(yaml)
     }
 
-    fn validate(yaml: &str) -> Result<SharedSettings, SharedConfigError> {
+    /// `shared` with the proxy token the environment would supply.
+    fn with_token(shared: &SharedConfig) -> SharedConfig {
+        let mut shared = shared.clone();
+        shared.tenancy.proxy_token = Some(SecretValue::from("proxy-token".to_owned()));
+        shared
+    }
+
+    /// Validate the shared sections, then the tenancy with the proxy token
+    /// the environment would supply.
+    fn validate(yaml: &str) -> Result<(SharedSettings, Tenancy), SharedConfigError> {
         let document = parse(yaml).unwrap();
-        document.shared.validate(&document.api)
+        let settings = document.shared.validate(&document.api)?;
+        let tenancy = with_token(&document.shared)
+            .tenancy
+            .validate(&settings.pass_through_headers)?;
+        Ok((settings, tenancy))
     }
 
     #[test]
@@ -489,15 +542,17 @@ store: {filesystem: {root: /var/lib/bg}}
         assert_eq!(document.api.max_json_body_bytes, 1024 * 1024);
         let shared = &document.shared;
         assert_eq!(shared.tenancy, TenancyConfig::default());
-        assert_eq!(shared.tenancy.header, "x-tenant-id");
+        assert_eq!(shared.tenancy.header, "X-MaaS-Username");
         assert!(shared.tenancy.default_tenant.is_none());
+        assert_eq!(shared.tenancy.proxy_token_header, "X-Gateway-Token");
+        assert!(shared.tenancy.proxy_token.is_none());
         assert_eq!(shared.files, FilesConfig::default());
         assert_eq!(shared.files.table, "batch_gateway_files");
         assert_eq!(shared.files.max_file_bytes, 200 * 1024 * 1024);
         assert_eq!(shared.files.tenant_quota_bytes, 10 * 1024 * 1024 * 1024);
         assert_eq!(shared.files.max_form_overhead_bytes, 64 * 1024);
         assert_eq!(shared.files.abandon_margin, Duration::from_secs(5));
-        assert!(shared.files.default_expires_after.is_none());
+        assert_eq!(shared.files.default_expires_after, 7_776_000);
         assert_eq!(shared.batches, BatchesConfig::default());
         assert_eq!(shared.batches.table, "batch_gateway_batches");
         assert!(shared.batches.extra_endpoints.is_empty());
@@ -513,18 +568,35 @@ store: {filesystem: {root: /var/lib/bg}}
         assert_eq!(shared.postgres.max_connections, 10);
 
         let settings = shared.validate(&document.api).unwrap();
+        assert!(matches!(
+            shared.tenancy.validate(&settings.pass_through_headers),
+            Err(SharedConfigError::Tenancy(TenancyError::ProxyTokenRequired))
+        ));
+        let tenancy = with_token(shared)
+            .tenancy
+            .validate(&settings.pass_through_headers)
+            .unwrap();
         assert_eq!(settings.limits.request_timeout, Duration::from_secs(60));
         assert_eq!(settings.limits.max_json_body_bytes, 1024 * 1024);
         assert_eq!(
             settings.limits.upload_body_limit,
             200 * 1024 * 1024 + 64 * 1024
         );
-        assert_eq!(settings.tenancy.header(), "x-tenant-id");
-        assert!(settings.tenancy.resolve(&[]).is_err());
+        assert_eq!(tenancy.header(), "x-maas-username");
+        assert_eq!(tenancy.proxy_token_header(), Some("x-gateway-token"));
+        assert!(tenancy.resolve(&[]).is_err());
         assert!(
-            settings
-                .tenancy
-                .resolve(&[("x-tenant-id", b"acme".as_slice())])
+            tenancy
+                .resolve(&[("x-maas-username", b"acme".as_slice())])
+                .is_err(),
+            "the proxy token is required"
+        );
+        assert!(
+            tenancy
+                .resolve(&[
+                    ("x-maas-username", b"acme".as_slice()),
+                    ("x-gateway-token", b"proxy-token".as_slice()),
+                ])
                 .is_ok()
         );
         assert!(!settings.pass_through_headers.allows("authorization"));
@@ -534,7 +606,10 @@ store: {filesystem: {root: /var/lib/bg}}
         assert_eq!(services.batches_table.as_str(), "batch_gateway_batches");
         assert_eq!(services.tenant_quota_bytes, 10 * 1024 * 1024 * 1024);
         assert!(services.api.pass_through_headers.is_empty());
-        assert!(services.api.default_file_expiration.is_none());
+        assert_eq!(
+            services.api.default_file_expiration,
+            Some(Duration::from_secs(90 * 86_400))
+        );
         assert_eq!(
             services.api.upload_timeout,
             services.file_service.upload_timeout
@@ -546,7 +621,7 @@ store: {filesystem: {root: /var/lib/bg}}
 
     #[test]
     fn every_key_is_read() {
-        let settings = validate(
+        let (settings, tenancy) = validate(
             "
 api: {request_timeout: 5, max_json_body_bytes: 2048}
 tenancy: {header: X-MaaS-Username, default_tenant: anonymous}
@@ -589,11 +664,8 @@ sealing: {enabled: false, accept_plaintext: true}
         assert_eq!(settings.limits.request_timeout, Duration::from_secs(5));
         assert_eq!(settings.limits.max_json_body_bytes, 2048);
         assert_eq!(settings.limits.upload_body_limit, 1_048_576 + 1_024);
-        assert_eq!(settings.tenancy.header(), "x-maas-username");
-        assert_eq!(
-            settings.tenancy.resolve(&[]).unwrap().tenant_id(),
-            "anonymous"
-        );
+        assert_eq!(tenancy.header(), "x-maas-username");
+        assert_eq!(tenancy.resolve(&[]).unwrap().tenant_id(), "anonymous");
         assert!(settings.pass_through_headers.allows("authorization"));
         let services = &settings.services;
         assert_eq!(services.postgres.ssl_mode, SslMode::Disable);
@@ -624,8 +696,8 @@ sealing: {enabled: false, accept_plaintext: true}
             }
         );
         assert_eq!(
-            services.api.default_file_expiration.map(u32::from),
-            Some(86_400)
+            services.api.default_file_expiration,
+            Some(Duration::from_secs(86_400))
         );
         assert_eq!(services.api.pass_through_headers, ["Authorization"]);
         assert_eq!(services.api.upload_timeout, Duration::from_secs(10));
@@ -633,6 +705,33 @@ sealing: {enabled: false, accept_plaintext: true}
         assert!(services.sealing.accept_plaintext);
         assert!(!format!("{settings:?}").contains("key\""));
         assert!(!format!("{settings:?}").contains("u:p@db"));
+    }
+
+    #[test]
+    fn a_default_tenant_turns_the_proxy_token_off_and_zero_never_expires() {
+        let document = parse(&format!(
+            "{MINIMAL}tenancy: {{default_tenant: anonymous}}\nfiles: {{default_expires_after: 0}}\n"
+        ))
+        .unwrap();
+        let settings = document.shared.validate(&document.api).unwrap();
+        let tenancy = document
+            .shared
+            .tenancy
+            .validate(&settings.pass_through_headers)
+            .unwrap();
+        assert_eq!(tenancy.proxy_token_header(), None);
+        assert_eq!(tenancy.resolve(&[]).unwrap().tenant_id(), "anonymous");
+        assert_eq!(settings.services.api.default_file_expiration, None);
+        let document = parse(&format!("{MINIMAL}files: {{default_expires_after: -5}}\n")).unwrap();
+        let settings = document.shared.validate(&document.api).unwrap();
+        assert_eq!(settings.services.api.default_file_expiration, None);
+        assert!(
+            serde_yaml::from_str::<Document>(&format!(
+                "{MINIMAL}tenancy: {{proxy_token: inline}}\n"
+            ))
+            .is_err(),
+            "the token is never read from the document"
+        );
     }
 
     #[test]
@@ -660,7 +759,7 @@ sealing: {enabled: false, accept_plaintext: true}
     #[test]
     fn each_invalid_setting_has_its_error() {
         type Check = fn(&SharedConfigError) -> bool;
-        let cases: [(&str, Check); 19] = [
+        let cases: [(&str, Check); 20] = [
             ("api: {request_timeout: 0}", |e| {
                 matches!(e, SharedConfigError::ZeroDuration("api.request_timeout"))
             }),
@@ -694,9 +793,13 @@ sealing: {enabled: false, accept_plaintext: true}
                     SharedConfigError::TenantQuotaTooLarge(18_446_744_073_709_551_615)
                 )
             }),
-            ("files: {default_expires_after: 60}", |e| {
-                matches!(e, SharedConfigError::DefaultExpiration(_))
+            ("tenancy: {header: X-Gateway-Token}", |e| {
+                matches!(e, SharedConfigError::Tenancy(TenancyError::SameHeader))
             }),
+            (
+                "tenancy: {proxy_token_header: X-Proxy-Auth}\nbatches: {pass_through_headers: [x-proxy-auth]}",
+                |e| matches!(e, SharedConfigError::ProxyTokenPassThrough),
+            ),
             ("batches: {extra_endpoints: ['v1/x']}", |e| {
                 matches!(e, SharedConfigError::ExtraEndpoint(_))
             }),
@@ -819,6 +922,10 @@ sealing: {enabled: false, accept_plaintext: true}
         assert!(shared.sealing.enabled);
         let settings = shared.validate(&document.api).unwrap();
         assert_eq!(settings.services.file_service, FileServiceConfig::default());
+        with_token(shared)
+            .tenancy
+            .validate(&settings.pass_through_headers)
+            .unwrap();
     }
 
     #[test]
@@ -838,12 +945,16 @@ sealing: {enabled: false, accept_plaintext: true}
             panic!("s3 store expected");
         };
         assert_eq!(settings.bucket, "batch-files");
+        assert_eq!(settings.prefix.as_deref(), Some("batch"));
         document.shared.validate(&document.api).unwrap();
 
         let gcs = block("  # gcs:", "");
         assert!(gcs.contains("skip_signature"), "{gcs}");
         let document = parse(&format!("postgres: {{url: x}}\nstore:\n{gcs}")).unwrap();
-        assert!(matches!(document.shared.store, StoreConfig::Gcs(_)));
+        let StoreConfig::Gcs(settings) = &document.shared.store else {
+            panic!("gcs store expected");
+        };
+        assert_eq!(settings.prefix.as_deref(), Some("batch"));
     }
 
     #[test]

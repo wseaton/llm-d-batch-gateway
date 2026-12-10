@@ -1,11 +1,14 @@
 {{- $secretFiles := include "batch-gateway.secretFiles" . | fromJson }}
 {{- $sealingSecret := include "batch-gateway.sealingSecretName" . }}
+{{- $proxyTokenSecret := include "batch-gateway.proxyTokenSecretName" . }}
+{{- $probeScheme := include "batch-gateway.probeScheme" . }}
 {{- $apiPort := include "batch-gateway.apiPort" . }}
 {{- $observabilityPort := include "batch-gateway.observabilityPort" . }}
-{{- $secretsChecksum := toJson (list .Values.secretFiles .Values.devSecrets .Values.sealing) | sha256sum }}
+{{- $secretsChecksum := toJson (list .Values.secretFiles .Values.devSecrets .Values.sealing .Values.proxyToken) | sha256sum }}
 {{- range $name, $deployment := include "batch-gateway.deployments" . | fromJson }}
 {{- $component := include "batch-gateway.componentName" (dict "root" $ "name" $name) }}
 {{- $hasApi := has "api" $deployment.roles }}
+{{- $mountsProxyToken := and $hasApi $proxyTokenSecret }}
 {{- $preStop := include "batch-gateway.preStopSleepSeconds" (dict "root" $ "deployment" $deployment) | int }}
 {{- $podAnnotations := merge (dict) ($deployment.podAnnotations | default dict) $.Values.podAnnotations }}
 ---
@@ -73,11 +76,15 @@ spec:
           args:
             - --config
             - /etc/batch-gateway/config/config.yaml
-          {{- if or $secretFiles $.Values.extraEnv $deployment.extraEnv }}
+          {{- if or $secretFiles $mountsProxyToken $.Values.extraEnv $deployment.extraEnv }}
           env:
             {{- range $variable, $ref := $secretFiles }}
             - name: {{ $variable }}_FILE
               value: {{ printf "%s/%s" $.Values.secretMountPath $variable }}
+            {{- end }}
+            {{- if $mountsProxyToken }}
+            - name: BATCH_GATEWAY_PROXY_TOKEN_FILE
+              value: {{ printf "%s/%s" $.Values.proxyToken.mountPath $.Values.proxyToken.key }}
             {{- end }}
             {{- with $.Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -99,16 +106,19 @@ spec:
             httpGet:
               path: /health
               port: observability
+              scheme: {{ $probeScheme }}
             {{- toYaml $.Values.probes.startup | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /health
               port: observability
+              scheme: {{ $probeScheme }}
             {{- toYaml $.Values.probes.liveness | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /ready
               port: observability
+              scheme: {{ $probeScheme }}
             {{- toYaml $.Values.probes.readiness | nindent 12 }}
           {{- if gt $preStop 0 }}
           lifecycle:
@@ -136,6 +146,11 @@ spec:
             {{- if $sealingSecret }}
             - name: sealing
               mountPath: {{ $.Values.sealing.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if $mountsProxyToken }}
+            - name: proxy-token
+              mountPath: {{ $.Values.proxyToken.mountPath }}
               readOnly: true
             {{- end }}
             {{- with $.Values.extraVolumeMounts }}
@@ -166,6 +181,15 @@ spec:
           secret:
             secretName: {{ $sealingSecret }}
             defaultMode: 0440
+        {{- end }}
+        {{- if $mountsProxyToken }}
+        - name: proxy-token
+          secret:
+            secretName: {{ $proxyTokenSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ $.Values.proxyToken.key }}
+                path: {{ $.Values.proxyToken.key }}
         {{- end }}
         {{- with $.Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

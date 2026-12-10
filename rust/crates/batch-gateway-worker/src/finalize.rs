@@ -24,7 +24,11 @@ use batch_gateway_core::{
         model::{BatchId, RequestCounts},
         ownership::BatchResults,
     },
-    files::{contracts::FilePurpose, model::FileId, service::NewFileContent},
+    files::{
+        contracts::FilePurpose,
+        model::{FileExpiration, FileId},
+        service::NewFileContent,
+    },
 };
 use bytes::Bytes;
 use futures::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
@@ -115,11 +119,11 @@ async fn create(
             NewFileContent {
                 filename,
                 purpose: FilePurpose::BatchOutput,
-                expires_after: Some(
-                    run.info
-                        .output_expires_after
-                        .unwrap_or(context.settings.output_expiration),
-                ),
+                expires_after: run
+                    .info
+                    .output_expires_after
+                    .map(FileExpiration::as_duration)
+                    .or(context.settings.output_expiration),
                 size: None,
             },
             content,

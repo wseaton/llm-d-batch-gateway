@@ -18,9 +18,9 @@ use batch_gateway_core::{
     batches::{
         catalog::{BatchCatalog as _, NewBatch},
         ledger::{
-            BATCH_CANCELLED, BATCH_EXPIRED, BatchLedger as _, BatchRequestId, DispatchToken,
-            Enqueued, FinishedKind, LedgerProgress, LedgerSummary, LineOutcome, LineResult,
-            NewLine, RecordedLine, ResponseBody, TokenAssignment,
+            BATCH_CANCELLED, BATCH_EXPIRED, BatchLedger as _, BatchRequestId, DispatchCursor,
+            DispatchToken, Enqueued, FinishedKind, LedgerProgress, LedgerSummary, LineOutcome,
+            LineResult, LineSpan, NewLine, PrefixHash, RecordedLine, ResponseBody, TokenAssignment,
         },
         model::{BatchErrorEntry, BatchId, BatchStatus, RequestCounts},
         ownership::{
@@ -181,8 +181,22 @@ fn new_lines(n: u32, count: u64) -> Vec<NewLine> {
             custom_id: format!("c{ordinal}"),
             request_id: BatchRequestId::derive(&bid(n), &format!("c{ordinal}")),
             model: (ordinal % 2 == 0).then(|| "m".to_owned()),
+            prefix_hash: PrefixHash::NONE,
+            span: LineSpan {
+                offset: ordinal * 10,
+                length: 9,
+            },
         })
         .collect()
+}
+
+/// The position just after line `ordinal`.
+fn after(ordinal: u64) -> DispatchCursor {
+    DispatchCursor {
+        model: ordinal.is_multiple_of(2).then(|| "m".to_owned()),
+        prefix_hash: PrefixHash::NONE,
+        ordinal,
+    }
 }
 
 fn ok(body: &str) -> LineOutcome {
@@ -208,9 +222,11 @@ fn error(code: &str) -> LineOutcome {
     }
 }
 
-/// Assign a token to every pending line of `batch` and enqueue them.
+/// Assign a token to every pending line of `batch` and enqueue them,
+/// returning their keys in ordinal order.
 async fn enqueue_all(h: &Harness, batch: &BatchId) -> Vec<(BatchRequestId, DispatchToken)> {
-    let lines = h.worker.dispatchable(batch, None, 10_000).await.unwrap();
+    let mut lines = h.worker.dispatchable(batch, None, 10_000).await.unwrap();
+    lines.sort_by_key(|line| line.ordinal);
     let assignments: Vec<TokenAssignment> = lines
         .iter()
         .map(|line| TokenAssignment {
@@ -424,14 +440,18 @@ async fn lapsed_leases_are_taken_over_and_the_old_owner_is_fenced() {
     let h = Harness::new().await;
     h.create(1, "24h").await;
     let (first, second) = (worker(), worker());
-    let old = h.claim(&first, 1).await.remove(0).lease;
+    let claimed = h.claim(&first, 1).await.remove(0);
+    assert_eq!(claimed.takeovers, 0, "a first claim is no takeover");
+    let old = claimed.lease;
     assert!(
         h.claim(&second, 1).await.is_empty(),
         "a live lease is respected"
     );
     h.exec("UPDATE {b} SET lease_expires_at = floor(extract(epoch FROM now()))::bigint - 1")
         .await;
-    let new = h.claim(&second, 1).await.remove(0).lease;
+    let taken = h.claim(&second, 1).await.remove(0);
+    assert_eq!(taken.takeovers, 1);
+    let new = taken.lease;
     assert_eq!(new.epoch, 2);
     assert_eq!(new.worker, second);
 
@@ -475,8 +495,12 @@ async fn lapsed_leases_are_taken_over_and_the_old_owner_is_fenced() {
         h.worker.renew(&new, TTL).await,
         Err(OwnershipError::Lost)
     ));
-    let again = h.claim(&first, 1).await.remove(0).lease;
-    assert_eq!(again.epoch, 4);
+    let again = h.claim(&first, 1).await.remove(0);
+    assert_eq!(again.lease.epoch, 4);
+    assert_eq!(again.takeovers, 1, "a released batch is no takeover");
+    h.exec("UPDATE {b} SET lease_expires_at = floor(extract(epoch FROM now()))::bigint - 1")
+        .await;
+    assert_eq!(h.claim(&second, 1).await.remove(0).takeovers, 2);
 }
 
 #[tokio::test]
@@ -818,10 +842,22 @@ async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
         .await
         .unwrap();
     let pending = h.worker.dispatchable(&bid(1), None, 10).await.unwrap();
-    assert_eq!(pending.len(), 5);
-    assert_eq!(pending[0].request_id, lines[0].request_id);
-    assert_eq!(pending[0].model.as_deref(), Some("m"));
-    assert_eq!(pending[1].model, None);
+    assert_eq!(
+        pending.iter().map(|l| l.ordinal).collect::<Vec<_>>(),
+        [1, 3, 0, 2, 4],
+        "lines without a model come first, then each model's in ordinal order"
+    );
+    assert_eq!(pending[2].request_id, lines[0].request_id);
+    assert_eq!(pending[2].model.as_deref(), Some("m"));
+    assert_eq!(pending[0].model, None);
+    assert_eq!(
+        pending[2].span,
+        Some(LineSpan {
+            offset: 0,
+            length: 9
+        })
+    );
+    assert_eq!(pending[2].prefix_hash, PrefixHash::NONE);
     assert!(pending.iter().all(|l| l.token.is_none() && l.attempts == 0));
 
     let (t0, t1, t2) = (token(), token(), token());
@@ -870,14 +906,27 @@ async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
             .is_empty(),
         "an assigned line keeps its token"
     );
-    let window = h.worker.dispatchable(&bid(1), Some(0), 2).await.unwrap();
+    let window = h
+        .worker
+        .dispatchable(&bid(1), Some(&after(3)), 2)
+        .await
+        .unwrap();
     assert_eq!(
         window.iter().map(|l| l.ordinal).collect::<Vec<_>>(),
-        [1, 2],
-        "pending and assigned lines interleave in ordinal order"
+        [0, 2],
+        "pending and assigned lines interleave in dispatch order"
     );
-    assert_eq!(window[0].token.as_ref(), Some(&t1));
-    assert_eq!(window[0].attempts, 1);
+    assert_eq!(window[0].token.as_ref(), Some(&t0));
+    assert_eq!(window[1].token, None);
+    let window = h
+        .worker
+        .dispatchable(&bid(1), Some(&after(0)), 1)
+        .await
+        .unwrap();
+    assert_eq!(window[0].ordinal, 2);
+    let first = h.worker.dispatchable(&bid(1), None, 1).await.unwrap();
+    assert_eq!(first[0].token.as_ref(), Some(&t1));
+    assert_eq!(first[0].attempts, 1);
 
     assert_eq!(
         h.worker
@@ -918,7 +967,8 @@ async fn ingest_is_idempotent_and_dispatch_assigns_tokens_once() {
             .unwrap(),
         [1]
     );
-    let line = h.worker.dispatchable(&bid(1), Some(0), 1).await.unwrap();
+    let line = h.worker.dispatchable(&bid(1), None, 1).await.unwrap();
+    assert_eq!(line[0].ordinal, 1);
     assert_eq!(line[0].token.as_ref(), Some(&retoken));
     assert_eq!(line[0].attempts, 2);
     assert_eq!(
@@ -978,18 +1028,33 @@ async fn text_with_nul_never_fails_a_ledger_write() {
             custom_id: "a\0b".to_owned(),
             request_id: BatchRequestId::derive(&bid(1), "a\0b"),
             model: Some("m\0".to_owned()),
+            prefix_hash: PrefixHash::of("p"),
+            span: LineSpan {
+                offset: 0,
+                length: 1,
+            },
         },
         NewLine {
             ordinal: 1,
             custom_id: "c".to_owned(),
             request_id: BatchRequestId::derive(&bid(1), "c"),
             model: None,
+            prefix_hash: PrefixHash::NONE,
+            span: LineSpan {
+                offset: 2,
+                length: 1,
+            },
         },
         NewLine {
             ordinal: 2,
             custom_id: "d".to_owned(),
             request_id: BatchRequestId::derive(&bid(1), "d"),
             model: None,
+            prefix_hash: PrefixHash::NONE,
+            span: LineSpan {
+                offset: 4,
+                length: 1,
+            },
         },
     ];
     h.worker.insert_lines(&bid(1), &lines).await.unwrap();
@@ -998,7 +1063,9 @@ async fn text_with_nul_never_fails_a_ledger_write() {
         .await
         .unwrap();
     let pending = h.worker.dispatchable(&bid(1), None, 10).await.unwrap();
-    assert_eq!(pending[0].model.as_deref(), Some("m\u{fffd}"));
+    assert_eq!(pending[2].ordinal, 0);
+    assert_eq!(pending[2].model.as_deref(), Some("m\u{fffd}"));
+    assert_eq!(pending[2].prefix_hash, PrefixHash::of("p"));
     let keys = enqueue_all(&h, &bid(1)).await;
     assert_eq!(
         h.worker
@@ -1546,7 +1613,7 @@ async fn worker_schema_initialization_is_idempotent_and_versioned() {
     .unwrap();
     assert_eq!(
         indexes,
-        ["_req_disp_idx", "_req_pkey", "_req_tok_idx"]
+        ["_req_disp_idx", "_req_ord_idx", "_req_pkey", "_req_tok_idx"]
             .iter()
             .map(|suffix| table.derived(suffix))
             .collect::<Vec<_>>()
@@ -1610,15 +1677,16 @@ async fn ledger_statements_use_their_indexes() {
     .await;
     let batch = format!("'batch_{:032x}'", 7);
     let disp = h.batches.table().derived("_req_disp_idx");
+    let order = h.batches.table().derived("_req_ord_idx");
     let tok = h.batches.table().derived("_req_tok_idx");
     let pkey = h.batches.table().derived("_req_pkey");
 
     let cases = [
         (
             h.worker.dispatch_statement(),
-            "text, bigint, bigint",
-            format!("{batch}, -1, 100"),
-            &disp,
+            "text, text, bigint, bigint, bigint",
+            format!("{batch}, '', -1, -1, 100"),
+            &order,
         ),
         (h.worker.progress_statement(), "text", batch.clone(), &disp),
         (

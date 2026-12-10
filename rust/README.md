@@ -28,9 +28,10 @@ openssl rand -hex 32 > k1.key && chmod 600 k1.key
 cp crates/batch-gateway/config.example.yaml config.yaml
 # edit config.yaml: postgres.ssl_mode, store, worker.routing, worker.transport, sealing key file
 export BATCH_GATEWAY_POSTGRES_URL=postgres://batch:secret@127.0.0.1:5432/batch
+export BATCH_GATEWAY_PROXY_TOKEN=change-me
 target/release/batch-gateway --config config.yaml --check
 target/release/batch-gateway --config config.yaml
-curl -H 'x-tenant-id: acme' http://127.0.0.1:8000/v1/batches
+curl -H 'X-MaaS-Username: acme' -H 'X-Gateway-Token: change-me' http://127.0.0.1:8000/v1/batches
 ```
 
 The difftest stack builds the images and runs the Go gateway and the Rust gateway side by side,

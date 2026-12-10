@@ -20,9 +20,10 @@ would close some of them.
 - **Origin authentication under `kem`.** Anyone who can write the batches table and knows the
   public key can replace sealed headers with ones that open. The worker still forwards only
   allowlisted headers. Use `symmetric` where database writers are not trusted.
-- **Schema migrations.** Only files version 1 (to 2, filling the usage ledger) and batches
-  version 1 (to 2, adding the trace context columns) are upgraded. Any other stored schema
-  version different from the binary's stops startup; a release that changes another version
+- **Schema migrations.** Only files version 1 (to 2, filling the usage ledger), batches
+  versions 1 and 2 (to 3, adding the trace context columns and the takeover count) and worker
+  tables version 1 (to 2, adding the ledger's dispatch order columns) are upgraded. Any other
+  stored schema version different from the binary's stops startup; a release that changes another version
   needs a manual migration. Writes to the files table from outside the gateway
   leave the usage ledger stale until it is rebuilt (`operations.md`, Storage quota ledger).
 - **TLS certificate reload.** Certificates and keys are read at startup; a renewed certificate
@@ -104,6 +105,101 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
   `invalid_request_error`, and `cancelling_at` is kept on a cancelled batch.
 - **File deletion.** `DELETE /v1/files/{file_id}` marks the file; the gc role deletes its bytes
   on its next pass. Go deletes the object in the request.
+- **Tenant quota.** Each tenant may store `files.tenant_quota_bytes` (default 10 GiB) across all
+  of its files; an upload past it gets 400 "File storage limit exceeded". Go has no quota. Set
+  the limit high to approximate Go.
+- **Proxy token and tenant header.** As in Go, the tenant comes from `X-MaaS-Username` (last
+  value wins) and the api role requires `X-Gateway-Token` to match the shared token in constant
+  time. Differences: a missing or wrong token is 401 with type `invalid_request_error` (Go:
+  `authentication_error`); a missing tenant says "Missing tenant header" (Go: "Missing tenant
+  identity"); the token header cannot be configured as a pass-through header (startup refuses)
+  where Go deletes it from the request; the token is read only from
+  `BATCH_GATEWAY_PROXY_TOKEN` or `BATCH_GATEWAY_PROXY_TOKEN_FILE`.
+- **OPTIONS.** Go's security header middleware answers any `OPTIONS` request with 204. The Rust
+  gateway sends the same security headers on every response but routes `OPTIONS` like any other
+  method, so a known path answers 405.
+- **Invalid input.** Go stops at the first invalid line and fails the batch with no `errors`
+  object. The Rust worker validates the whole file and fails the batch with up to
+  `worker.ingest.max_recorded_errors` (100) entries in `errors`, each with code, message, line
+  and param. It also skips blank lines (Go fails on them), enforces
+  `worker.ingest.max_line_bytes`, rejects control characters in `custom_id`, and treats a line
+  without `body.model` like any unrouted model (`model_not_found` in the error file, or
+  `worker.routing.default_route`) where Go fails the batch. `body.stream: true` fails the batch
+  in both, recorded in Rust as `stream_not_supported` with param `body.stream`.
+- **System prompt hash.** Lines are dispatched grouped by model, then by the FNV-32a hash of the
+  first non-empty system message, with models in byte order of their names, as in Go. Lines
+  sharing a model and hash keep input order; Go's unstable sort leaves their order unspecified.
+  A system message whose content is neither a string nor an array of text parts
+  fails the batch in Go; the Rust worker dispatches that line without a hash.
+- **Error file codes.** llm-d-async `DEADLINE_EXCEEDED` is written as `batch_expired` (Go writes
+  the llm-d-async code verbatim). A 2xx result whose body is not a JSON object is
+  `invalid_response` (Go: `server_error` or `parse_error`), and so is a result with neither
+  status nor error (Go treats it as 200). A submit the transport refuses is retried
+  `worker.dispatch.max_submit_attempts` (5) times and then written as `dispatch_failed`; Go
+  fails the line on the first refusal.
+- **Output lines.** `response.request_id` is the upstream `x-request-id` when llm-d-async
+  returns one (with `result_header_prefixes`), else the `batch_req_*` id; Go always writes the
+  `batch_req_*` id. An empty non-2xx body becomes `{"error":{"message":""}}` (Go: `{}`).
+- **Recovery cap.** As in Go, the fourth recovery of a batch fails it. Rust counts only claims
+  after a lapsed lease (a release on shutdown is not a recovery), fails the batch with
+  `errors` holding `processing_failed` "recovery attempts exhausted after 3", and writes the
+  output and error files with `batch_failed` for the unfinished lines. Go logs the message,
+  sets no `errors`, and writes files only for a batch it can resume.
+- **Batches of a crashed owner.** Go's gc reconciler moves an orphaned batch past its deadline to
+  `failed` and an orphaned `cancelling` batch to `cancelled`, both without files. In Rust the
+  next owner finishes them as `expired` or `cancelled` with output and error files.
+- **File lifetimes.** Uploads, output and error files expire after 90 days by default, as in Go.
+  A configured `files.default_expires_after` or `worker.output.default_expires_after_seconds`
+  of 0 or less means never; Go treats 0 or less as 90 days for uploads. An expired file stays
+  readable, listable and usable as batch input until the gc role marks it for deletion, as in
+  Go. A batch keeps its own copy of its input, so deleting or expiring the input file while the
+  batch runs does not affect it.
+- **File list order.** The default limit is 20 and the default order newest first, as in Go.
+  Files are ordered by creation time; Go orders by id, which follows creation only by chance.
+- **Storage keys.** Objects use Go's layout, `[<prefix>/]t-<61 hex digits of SHA-256 of the
+  tenant>/<file id><ext>`, but the extension is dropped (`.jsonl` used) when the filename's
+  extension contains a control character. The filename itself is kept as sent; Go keeps its
+  base name. The worker's input copies and spilled bodies, under `worker.results.spill_prefix`,
+  have no Go counterpart.
+- **Upload form.** An unknown or repeated multipart field is 400 (Go ignores it). Purposes
+  `assistants_output`, `batch_output` and `fine-tune-results` are refused on upload and `evals`
+  is accepted. An upload over `files.max_file_bytes` is 413, with 64 KiB allowed for the form
+  around the file (Go: 400, with 1 MiB).
+- **Batch create.** `completion_window` takes whole `h`, `m` and `s` parts between
+  `batches.min_completion_window` (1 s) and `batches.max_completion_window` (30 days); Go takes
+  any Go duration, including `1.5h`, `0s` and negative values. `/v1/images/generations`,
+  `/v1/images/edits` and `/v1/videos` are allowed endpoints by default. An integer `after`
+  offset on a list is 404; Go accepts it.
+- **Metadata limits** count characters; Go counts bytes.
+- **Fairness header.** `worker.routing.fairness_id_from_tenant` defaults to on and replaces a
+  client-sent `x-llm-d-inference-fairness-id`; Go's `send_fairness_header` defaults to off and
+  keeps a client-sent value. This follows the flow-control work and may still change.
+- **Notifications.** A worker claims a new batch, and sees a cancellation, within milliseconds
+  through Postgres `LISTEN`/`NOTIFY` (channels `batch_gateway_batch_created` and
+  `batch_gateway_batch_cancelled`, sent in the API's transactions). Go polls only. Polling at
+  `worker.claim_interval_ms` and `worker.lease_renew_interval_ms` remains the fallback, and
+  `worker.batch_notifications: false` restores it alone
+  ([architecture.md](architecture.md#notifications)). With a worker running, a cancel sent right
+  after create therefore usually finds the batch claimed and answers `cancelling`, and the
+  batch ends `cancelled`, possibly after a few lines ran; Go usually answers `cancelled` at once. The
+  difftest runs with notifications off for that reason.
+
+### Operator differences
+
+- **Defaults.** Batch lease 60 s (Go 5 min); concurrent batches per worker 4 (Go 5); gc interval
+  60 s (Go 1 h); header read timeout 30 s (Go 10 s); shutdown timeout 30 s (Go 60 s); upload
+  timeout 600 s (Go 900 s, so an upload taking between 10 and 15 minutes fails here); one
+  observability port, 9090, for every role (Go 8081, 9090 and 9091). S3
+  `virtual_hosted_style_request: false` means path style, the opposite sense of Go's
+  `use_path_style: false`. Unknown keys and zero durations are refused at startup.
+- **Knobs Go has and Rust does not.** pprof (`enable_pprof`), gc `dry_run`,
+  `tls_cipher_suites` and ALPN (the system OpenSSL policy applies), `auto_create_bucket`,
+  `gcs.project_id`, `verify_bucket_on_start`, `terminate_on_observability_failure`, an OTel
+  sampling ratio and the standard `OTEL_*` variables, and Postgres and storage spans.
+- **Chart.** No NetworkPolicy, Gateway API HTTPRoute, TLS secret or cert-manager values. Probes
+  switch to HTTPS when `config.observability.tls` is set.
+- **No result checksums.** Go records a SHA-256 of each checkpointed result line; the Rust
+  worker records none for result lines or spilled bodies.
 
 ## Operational limits
 
@@ -119,17 +215,27 @@ Every HTTP-visible difference the difftest finds is listed with its reason in
 - **Lost receive replies delay results.** When the reply of a receive is lost, the results it
   leased are delivered again only after `worker.transport.result_lease_ms` (5 minutes by
   default).
-- **Results on `sql` are polled.** The producer checks the result table every
-  `worker.transport.poll_interval_ms`; llm-d-async has no notification on insert.
+- **Results on `sql` are polled by default.** The producer checks the result table every
+  `worker.transport.poll_interval_ms`. `worker.transport.result_notifications` adds a `LISTEN`
+  on the channel an llm-d-async worker with `notify_results` notifies; it is off by default
+  because an llm-d-async worker without that setting never notifies, and it has not run against
+  one that does (only against Postgres with the same `pg_notify` call).
 - **Single-tenant upload starts serialize.** Each upload reserves quota in a transaction that
   holds a per-tenant advisory lock with a 1 s lock timeout. Many concurrent uploads from one
   tenant queue on that lock, and one that cannot take it in three attempts answers 500. Other
   tenants are not affected.
-- **Store binding.** The files table is bound to the first bucket or directory it is used with.
-  Moving to another store needs a new `files.table`.
+- **Store binding.** The files table is bound to the first bucket (with its key `prefix`) or
+  directory it is used with. Moving to another store or prefix needs a new `files.table`.
+- **Input copies.** The worker copies each batch's input file into the store under
+  `worker.results.spill_prefix` before ingest and deletes it when the batch ends, so a running
+  batch holds its input twice. The copy needs the worker's spill store to be the files store,
+  which every supported configuration has.
 - **Filesystem store.** Works only with one replica running every role.
-- **Startup needs every dependency.** A process exits if Postgres, the byte store or (for a
-  worker) the transport is unreachable at startup, and relies on its supervisor to restart it.
+- **Startup needs Postgres and the transport.** A process exits if Postgres or (for a worker)
+  the transport is unreachable at startup, and relies on its supervisor to restart it. The S3
+  and GCS stores are not contacted at startup: a wrong bucket, endpoint or credential shows up
+  on the first upload, download or ingest. A filesystem root that cannot be created stops
+  startup.
 - **Trace context without a header copy.** Until llm-d-async installs its propagator when
   export is off ([upstream-proposals.md](upstream-proposals.md#install-the-trace-propagator-when-export-is-off)),
   the worker writes the context into the request `headers` as well as `metadata`. With

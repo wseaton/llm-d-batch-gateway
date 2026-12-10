@@ -411,6 +411,15 @@ impl FileService for GatedFiles {
         self.inner.content(owner, id).await
     }
 
+    async fn copy_content(
+        &self,
+        owner: &StateOwner,
+        id: &FileId,
+        key: &str,
+    ) -> Result<FileInfo, FileServiceError> {
+        self.inner.copy_content(owner, id, key).await
+    }
+
     async fn delete(&self, owner: &StateOwner, id: &FileId) -> Result<(), FileServiceError> {
         self.inner.delete(owner, id).await
     }
@@ -877,7 +886,7 @@ async fn a_lost_spilled_body_becomes_an_error_line() {
         worker.count("bodies_spilled") == 1 && scenario.lines_in(&batch.id, "done").await == 1
     })
     .await;
-    std::fs::remove_dir_all(stack.gateway.spill_dir.path().join("spill-lostbody")).unwrap();
+    std::fs::remove_dir_all(stack.gateway.store_dir.path().join("spill-lostbody")).unwrap();
     upstream.push(vec![ok(&small, &tokens[&small])]).await;
     let batch = scenario.terminal(&batch.id, WAIT).await;
     assert_eq!(batch.status, BatchStatus::Completed, "{batch:?}");

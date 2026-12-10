@@ -370,7 +370,6 @@ async fn unusable_input_files_are_rejected() {
         String::new(),
         foreign.to_string(),
         deleted.to_string(),
-        expired.to_string(),
     ] {
         let error = h
             .create(
@@ -405,6 +404,11 @@ async fn unusable_input_files_are_rejected() {
     );
     assert_eq!(error.to_http_error(None).status, 400);
     assert_eq!(h.batch_rows().await, 0);
+    let accepted = h.create(&a, request(&expired)).await.unwrap();
+    assert_eq!(
+        accepted.input_file_id, expired,
+        "an expired input file is usable until the reaper marks it"
+    );
 }
 
 #[tokio::test]

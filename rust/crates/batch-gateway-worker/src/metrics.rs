@@ -13,8 +13,8 @@ use std::{
 
 use batch_gateway_core::batches::{ledger::BatchRequestId, model::BatchId};
 use prometheus::{
-    CounterVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
-    core::Collector,
+    CounterVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    Opts, Registry, core::Collector,
 };
 use tokio::sync::mpsc;
 
@@ -309,6 +309,8 @@ pub struct WorkerMetrics {
     total_workers: IntGauge,
     /// `active_workers`.
     active_workers: IntGauge,
+    /// `batch_gateway_worker_listener_connected{listener}`.
+    listeners: IntGaugeVec,
     /// `request_errors_by_model_total{model}`.
     request_errors: IntCounterVec,
     /// `model_request_execution_duration_seconds{model}`.
@@ -319,6 +321,25 @@ pub struct WorkerMetrics {
     generation_tokens: CounterVec,
     /// The worker's own counters, in [`Counter`] declaration order.
     counters: Vec<IntCounter>,
+}
+
+/// A Postgres `LISTEN` session of the worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Listener {
+    /// Batch creation and cancellation notifications.
+    Batches,
+    /// llm-d-async result notifications.
+    Results,
+}
+
+impl Listener {
+    /// The `listener` label value.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Batches => "batches",
+            Self::Results => "results",
+        }
+    }
 }
 
 /// Histogram options with exponential buckets.
@@ -379,6 +400,13 @@ impl WorkerMetrics {
             "Batches the worker processes at the same time at most",
         )?;
         let active_workers = IntGauge::new("active_workers", "Batches being processed")?;
+        let listeners = IntGaugeVec::new(
+            Opts::new(
+                "batch_gateway_worker_listener_connected",
+                "1 while a Postgres LISTEN session delivers notifications, 0 while the worker only polls",
+            ),
+            &["listener"],
+        )?;
         let request_errors = IntCounterVec::new(
             Opts::new(
                 "request_errors_by_model_total",
@@ -420,6 +448,7 @@ impl WorkerMetrics {
             Box::new(cancellations.clone()),
             Box::new(total_workers.clone()),
             Box::new(active_workers.clone()),
+            Box::new(listeners.clone()),
             Box::new(request_errors.clone()),
             Box::new(execution.clone()),
             Box::new(prompt_tokens.clone()),
@@ -441,6 +470,7 @@ impl WorkerMetrics {
             cancellations,
             total_workers,
             active_workers,
+            listeners,
             request_errors,
             execution,
             prompt_tokens,
@@ -496,6 +526,13 @@ impl WorkerMetrics {
     pub(crate) fn set_capacity(&self, capacity: usize) {
         self.total_workers
             .set(i64::try_from(capacity).unwrap_or(i64::MAX));
+    }
+
+    /// Record whether `listener` has a live session.
+    pub(crate) fn set_listener_connected(&self, listener: Listener, connected: bool) {
+        self.listeners
+            .with_label_values(&[listener.as_str()])
+            .set(i64::from(connected));
     }
 
     /// Record the number of batches being processed.

@@ -34,9 +34,10 @@ type ExistingRow = (String, String, String, String, String, String, i64, bool);
 /// Columns selected for a client-visible record.
 const RECORD_COLUMNS: &str = "id, bytes, created_at, expires_at, filename, purpose";
 
-/// Visibility predicate: a ready, unexpired file.
+/// Visibility predicate: a ready file. An expired file stays visible until
+/// the reaper marks it for deletion.
 fn visible() -> String {
-    format!("state = 'ready' AND (expires_at IS NULL OR expires_at > {NOW})")
+    "state = 'ready'".to_owned()
 }
 
 /// Whether `e` is a unique-constraint violation (`23505`).
@@ -314,7 +315,7 @@ pub(crate) async fn fail_upload_once(
     })
 }
 
-/// An unexpired ready file of the tenant.
+/// A ready file of the tenant.
 pub(crate) async fn get_ready(
     c: &PostgresFileCatalog,
     owner: &StateOwner,
@@ -489,9 +490,7 @@ mod tests {
                 },
             );
             assert!(
-                sql.contains(&format!(
-                    "> extract(epoch FROM now())::bigint){predicate} ORDER"
-                )),
+                sql.contains(&format!("state = 'ready'{predicate} ORDER")),
                 "{sql}"
             );
             assert!(

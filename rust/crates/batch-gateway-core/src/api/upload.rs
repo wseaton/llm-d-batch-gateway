@@ -5,7 +5,7 @@
 //! file bytes, so the upload session starts when the file part starts and
 //! the form is validated as a whole at its end.
 
-use std::future::Future;
+use std::{future::Future, time::Duration};
 
 use bytes::Bytes;
 
@@ -226,7 +226,7 @@ impl UploadForm {
     }
 
     /// Check the complete form and build the upload metadata. Without
-    /// `expires_after`, `default_expiration` applies.
+    /// `expires_after`, `default_expiration` applies; `None` never expires.
     ///
     /// # Errors
     ///
@@ -234,14 +234,14 @@ impl UploadForm {
     /// `expires_after` with only one of its two fields.
     pub fn finish(
         &self,
-        default_expiration: Option<FileExpiration>,
+        default_expiration: Option<Duration>,
     ) -> Result<FileUploadMetadata, HttpError> {
         if !self.file {
             return Err(missing(UploadField::File));
         }
         let purpose = self.purpose.ok_or_else(|| missing(UploadField::Purpose))?;
         let expires_after = match (self.anchor, self.seconds) {
-            (true, Some(seconds)) => Some(seconds),
+            (true, Some(seconds)) => Some(seconds.as_duration()),
             (false, None) => default_expiration,
             (true, None) => return Err(incomplete_expiration(UploadField::ExpiresSeconds)),
             (false, Some(_seconds)) => {
@@ -297,9 +297,11 @@ pub(crate) fn invalid_text(field: UploadField) -> HttpError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::{
         api::upload::{FormError, UploadField, UploadForm},
-        files::{contracts::UploadPurpose, model::FileExpiration},
+        files::contracts::UploadPurpose,
     };
 
     fn param(error: &crate::error::HttpError) -> Option<&str> {
@@ -352,7 +354,7 @@ mod tests {
 
     #[test]
     fn expiration_needs_both_fields_and_otherwise_defaults() {
-        let default = FileExpiration::try_from(86_400).unwrap();
+        let default = Duration::from_secs(90 * 86_400);
         let mut form = UploadForm::default();
         form.text(UploadField::Purpose, "user_data").unwrap();
         form.file(Some("a")).unwrap();
@@ -366,7 +368,7 @@ mod tests {
         both.text(UploadField::ExpiresAnchor, "created_at").unwrap();
         assert_eq!(
             both.finish(Some(default)).unwrap().expires_after,
-            Some(FileExpiration::try_from(7_200).unwrap())
+            Some(Duration::from_secs(7_200))
         );
 
         let mut anchor_only = form.clone();

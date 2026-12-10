@@ -108,7 +108,7 @@ async fn tenant_isolation_and_same_tenant_visibility() {
 }
 
 #[tokio::test]
-async fn pending_failed_deleted_and_expired_rows_are_hidden() {
+async fn pending_failed_and_deleted_rows_are_hidden_and_expired_ones_are_not() {
     let pg = Postgres::start().await;
     let c = pg.catalog(LIMIT).await;
     let a = owner("t1", "alice");
@@ -125,20 +125,24 @@ async fn pending_failed_deleted_and_expired_rows_are_hidden() {
     c.mark_for_deletion(&a, &fid(4)).await.unwrap();
     ready(&c, &a, &fid(5), 1, FilePurpose::Batch).await;
 
-    for id in [fid(1), fid(2), fid(3), fid(4), fid(9)] {
+    for id in [fid(1), fid(2), fid(4), fid(9)] {
         assert!(
             c.get_ready(&a, &id).await.unwrap().is_none(),
             "{id} must be hidden"
         );
     }
+    assert!(
+        c.get_ready(&a, &fid(3)).await.unwrap().is_some(),
+        "an expired file is visible until the reaper marks it"
+    );
     assert_eq!(
         ids(&c.list_ready(&a, &query(SortOrder::Asc, 10)).await.unwrap()),
-        [fid(5)]
+        [fid(3), fid(5)]
     );
 }
 
 #[tokio::test]
-async fn expiry_is_relative_to_creation_and_hides_on_time() {
+async fn expiry_is_relative_to_creation_and_reaped_on_time() {
     let pg = Postgres::start().await;
     let c = pg.catalog(LIMIT).await;
     let a = owner("t1", "alice");
@@ -175,11 +179,12 @@ async fn expiry_is_relative_to_creation_and_hides_on_time() {
     .await
     .unwrap();
     assert!(
-        c.get_ready(&a, &fid(2)).await.unwrap().is_none(),
-        "expires_at == now is already expired"
+        c.get_ready(&a, &fid(2)).await.unwrap().is_some(),
+        "an expired file stays visible until the reaper marks it"
     );
     assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 1);
     assert_eq!(pg.row(&c, &fid(2)).await.unwrap().0, "deletion_pending");
+    assert!(c.get_ready(&a, &fid(2)).await.unwrap().is_none());
     assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 0);
 }
 
@@ -572,10 +577,20 @@ async fn mark_for_deletion_outcomes() {
         &format!("UPDATE {{f}} SET expires_at = 1 WHERE id = '{}'", fid(3)),
     )
     .await;
-    assert!(!c.mark_for_deletion(&a, &fid(3)).await.unwrap());
+    assert!(
+        c.mark_for_deletion(&a, &fid(3)).await.unwrap(),
+        "an expired file can still be deleted"
+    );
+    assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 0);
+    ready(&c, &a, &fid(4), 10, FilePurpose::UserData).await;
+    pg.exec(
+        &c,
+        &format!("UPDATE {{f}} SET expires_at = 1 WHERE id = '{}'", fid(4)),
+    )
+    .await;
     assert_eq!(c.mark_expired_for_deletion(10).await.unwrap(), 1);
-    assert!(!c.mark_for_deletion(&a, &fid(3)).await.unwrap());
-    assert_eq!(pg.usage(&c, "t1").await, 21, "marking never changes usage");
+    assert!(!c.mark_for_deletion(&a, &fid(4)).await.unwrap());
+    assert_eq!(pg.usage(&c, "t1").await, 31, "marking never changes usage");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1035,10 +1050,15 @@ async fn delete_racing_expiry_marks_once() {
         let (c, a) = (Arc::clone(&c), a.clone());
         deletes.spawn(async move { c.mark_for_deletion(&a, &fid(i)).await.unwrap() });
     }
+    let mut deleted = 0;
     while let Some(outcome) = deletes.join_next().await {
-        assert!(!outcome.unwrap(), "an expired file is not deletable");
+        deleted += u32::from(outcome.unwrap());
     }
-    assert_eq!(sweeper.await.unwrap(), 10);
+    assert_eq!(
+        sweeper.await.unwrap() + deleted,
+        10,
+        "each expired file is marked once, by the client or the reaper"
+    );
     for i in 0..10 {
         assert_eq!(pg.row(&c, &fid(i)).await.unwrap().0, "deletion_pending");
     }

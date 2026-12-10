@@ -81,7 +81,8 @@ async fn file_routes_round_trip() {
     let expires_at = file["expires_at"].as_i64().unwrap();
     assert_eq!(
         expires_at - file["created_at"].as_i64().unwrap(),
-        30 * 24 * 3600
+        90 * 24 * 3600,
+        "the Go gateway's default lifetime"
     );
 
     let retrieved = json(
@@ -437,9 +438,11 @@ async fn declared_length_upload(gateway: &Gateway, length: usize) -> (u16, Value
     let address = gateway.api.trim_start_matches("http://").to_owned();
     let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
     let head = format!(
-        "POST /v1/files HTTP/1.1\r\nhost: {address}\r\n{}: t1\r\n\
+        "POST /v1/files HTTP/1.1\r\nhost: {address}\r\n{}: t1\r\n{}: {}\r\n\
          content-type: multipart/form-data; boundary=b\r\ncontent-length: {length}\r\n\r\n",
-        common::TENANT_HEADER
+        common::TENANT_HEADER,
+        common::PROXY_TOKEN_HEADER,
+        common::PROXY_TOKEN
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     let mut response = Vec::new();
@@ -473,9 +476,11 @@ async fn chunked_upload(gateway: &Gateway, total: usize) -> (u16, Value, usize) 
     let counter = Arc::clone(&sent);
     let writing = tokio::spawn(async move {
         let head = format!(
-            "POST /v1/files HTTP/1.1\r\nhost: {address}\r\n{}: t1\r\n\
+            "POST /v1/files HTTP/1.1\r\nhost: {address}\r\n{}: t1\r\n{}: {}\r\n\
              content-type: multipart/form-data; boundary=b\r\ntransfer-encoding: chunked\r\n\r\n",
-            common::TENANT_HEADER
+            common::TENANT_HEADER,
+            common::PROXY_TOKEN_HEADER,
+            common::PROXY_TOKEN
         );
         writer.write_all(head.as_bytes()).await?;
         let preamble = "--b\r\ncontent-disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
@@ -691,6 +696,15 @@ async fn file_lists_page_in_both_orders() {
         }
         assert_eq!(&walked, expected, "{order}");
     }
+
+    for n in 5..21 {
+        gateway
+            .upload("t1", "batch", &format!("{n}.jsonl"), vec![b'a'; 1])
+            .await;
+    }
+    let first = json(gateway.get("t1", "/v1/files").send().await.unwrap(), 200).await;
+    assert_eq!(ids(&first).len(), 20, "the default limit is 20");
+    assert_eq!(first["has_more"], true);
 
     let cases = [
         (

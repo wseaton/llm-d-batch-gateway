@@ -3,6 +3,12 @@
 //! The worker owns the schema and applies its migrations at startup; this producer never runs DDL.
 //! It writes `async_requests` rows, flags them cancelled, and leases `async_results` rows through
 //! the schema's `async_claim_results` and `async_ack_result` functions.
+//!
+//! With [`SqlConfig::result_notifications`] the producer also listens for the worker's result
+//! notifications (see [`notify`]) and `receive` wakes on them instead of waiting out its poll
+//! interval; polling continues as the fallback.
+
+pub mod notify;
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -12,12 +18,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
+use tokio::sync::watch;
 
 use crate::clock::{Clock, OpensslTokens, SystemClock, TokenSource};
 use crate::producer::{
     Attempt, ConfigError, Delivery, Depth, Lease, LeaseKind, Producer, ProducerError, Received,
     SubmitOutcome, UnparsableReason, UnparsableResult, poll, validate_all,
 };
+use crate::sql::notify::ResultListener;
 use crate::wire::{
     Envelope, PayloadPlacement, QueueName, Request, RequestId, RequestToken, ResultMessage, Route,
 };
@@ -48,11 +56,15 @@ pub struct SqlConfig {
     pub lease_ttl: Duration,
     /// Most connections the producer's pool opens.
     pub max_connections: u32,
+    /// Listen for the result notifications a worker with `notify_results` sends, on one extra
+    /// connection outside the pool, and wake `receive` on them. Polling at
+    /// [`Self::poll_interval`] continues either way.
+    pub result_notifications: bool,
 }
 
 impl SqlConfig {
     /// Settings with the worker's default request queue `request-sql`, a one second poll
-    /// interval, a five minute lease and up to eight connections.
+    /// interval, a five minute lease, up to eight connections and no result notifications.
     pub fn new(url: impl Into<String>, result_queue: QueueName) -> Self {
         Self {
             url: url.into(),
@@ -61,6 +73,7 @@ impl SqlConfig {
             poll_interval: Duration::from_secs(1),
             lease_ttl: Duration::from_secs(300),
             max_connections: 8,
+            result_notifications: false,
         }
     }
 }
@@ -73,6 +86,7 @@ impl fmt::Debug for SqlConfig {
             .field("poll_interval", &self.poll_interval)
             .field("lease_ttl", &self.lease_ttl)
             .field("max_connections", &self.max_connections)
+            .field("result_notifications", &self.result_notifications)
             .finish_non_exhaustive()
     }
 }
@@ -126,6 +140,9 @@ pub enum OpenError {
 /// be acked as long as nobody reclaimed the result. `receive` leases through one statement; if
 /// its reply is lost, the leases it took are stranded until their TTL lapses. An unparsable
 /// record carries the row's id and token.
+///
+/// With result notifications, `receive` subscribes to the listener's wake-ups before each claim,
+/// so a notification that arrives while the claim runs still ends the wait that follows it.
 pub struct SqlProducer<C = SystemClock, T = OpensslTokens> {
     pool: PgPool,
     request_queue: QueueName,
@@ -134,6 +151,7 @@ pub struct SqlProducer<C = SystemClock, T = OpensslTokens> {
     lease_ttl_millis: i64,
     clock: C,
     owners: T,
+    listener: Option<ResultListener>,
 }
 
 impl<C, T> fmt::Debug for SqlProducer<C, T> {
@@ -169,9 +187,14 @@ impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
         let options: PgConnectOptions = config.url.parse()?;
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections)
-            .connect_with(options)
+            .connect_with(options.clone())
             .await?;
         check_schema(&pool).await?;
+        let listener = if config.result_notifications {
+            Some(ResultListener::start(&options, config.result_queue.as_str()).await)
+        } else {
+            None
+        };
         Ok(Self {
             pool,
             request_queue: config.request_queue,
@@ -182,7 +205,15 @@ impl<C: Clock, T: TokenSource> SqlProducer<C, T> {
                 .max(1),
             clock,
             owners,
+            listener,
         })
+    }
+
+    /// Whether the result listener has a live session, updated as sessions come and go;
+    /// `None` without result notifications.
+    #[must_use]
+    pub fn result_listener_connected(&self) -> Option<watch::Receiver<bool>> {
+        self.listener.as_ref().map(ResultListener::connected)
     }
 
     fn rows(&self, requests: &[Request]) -> Result<Rows, ProducerError> {
@@ -305,7 +336,15 @@ impl<C: Clock, T: TokenSource> Producer for SqlProducer<C, T> {
     }
 
     async fn receive(&self, limit: NonZeroUsize, max_wait: Duration) -> Received {
-        poll(max_wait, self.poll_interval, || self.receive_once(limit)).await
+        match &self.listener {
+            Some(listener) => {
+                poll_woken(max_wait, self.poll_interval, listener, || {
+                    self.receive_once(limit)
+                })
+                .await
+            }
+            None => poll(max_wait, self.poll_interval, || self.receive_once(limit)).await,
+        }
     }
 
     async fn renew(&self, lease: &Lease) -> Result<(), ProducerError> {
@@ -358,8 +397,50 @@ impl<C: Clock, T: TokenSource> Producer for SqlProducer<C, T> {
     }
 
     async fn close(&self) -> Result<(), ProducerError> {
+        if let Some(listener) = &self.listener {
+            listener.close().await;
+        }
         self.pool.close().await;
         Ok(())
+    }
+}
+
+/// [`poll`], ending each pause early when `listener` wakes. The wake-up receiver is taken
+/// before every attempt, so a notification during the attempt ends the pause after it.
+async fn poll_woken<F, Fut>(
+    max_wait: Duration,
+    interval: Duration,
+    listener: &ResultListener,
+    mut attempt: F,
+) -> Received
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Attempt>,
+{
+    let give_up = tokio::time::Instant::now() + max_wait;
+    loop {
+        let mut woken = listener.waker();
+        let Attempt {
+            received,
+            retry_now,
+        } = attempt().await;
+        if !received.deliveries.is_empty() || received.error.is_some() {
+            return received;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= give_up {
+            return Received::default();
+        }
+        if !retry_now {
+            tokio::select! {
+                () = tokio::time::sleep(interval.min(give_up - now)) => {}
+                changed = woken.changed() => {
+                    if changed.is_err() {
+                        tokio::time::sleep(interval.min(give_up - now)).await;
+                    }
+                }
+            }
+        }
     }
 }
 

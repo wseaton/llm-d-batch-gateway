@@ -25,6 +25,7 @@ use sqlx::{AssertSqlSafe, Row as _, postgres::PgRow, types::Json};
 use crate::{
     batches::{
         Attempt, Domain, PostgresBatchCatalog,
+        notify::{CANCELLED_CHANNEL, CREATED_CHANNEL, notify},
         schema::{CLOCK, stamp},
     },
     files::{to_i64, to_u64},
@@ -190,6 +191,9 @@ pub(crate) async fn create_once(c: &PostgresBatchCatalog, batch: &NewBatch) -> A
     .map_err(|e| c.backend_error(&e))?;
     if let Some(row) = inserted {
         let record = record_from_row(&row)?;
+        notify(&mut tx, CREATED_CHANNEL, &record.id)
+            .await
+            .map_err(|e| c.backend_error(&e))?;
         tx.commit().await.map_err(|e| c.backend_error(&e))?;
         return Ok(Ok(record));
     }
@@ -329,6 +333,7 @@ pub(crate) async fn request_cancel_once(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;
+    let notifies = updated.is_some();
     let row = match updated {
         Some(row) => row,
         None => {
@@ -349,6 +354,11 @@ pub(crate) async fn request_cancel_once(
         }
     };
     let record = record_from_row(&row)?;
+    if notifies && record.status == BatchStatus::Cancelling {
+        notify(&mut tx, CANCELLED_CHANNEL, &record.id)
+            .await
+            .map_err(|e| c.backend_error(&e))?;
+    }
     tx.commit().await.map_err(|e| c.backend_error(&e))?;
     Ok(match record.status {
         BatchStatus::Cancelling | BatchStatus::Cancelled => Ok(Some(record)),

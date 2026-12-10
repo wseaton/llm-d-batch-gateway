@@ -138,6 +138,15 @@
       "additionalProperties": {"type": "string"}
     },
     "secretMountPath": {"type": "string", "pattern": "^/"},
+    "proxyToken": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secretName": {"type": "string"},
+        "key": {"type": "string", "minLength": 1},
+        "mountPath": {"type": "string", "pattern": "^/"}
+      }
+    },
     "sealing": {
       "type": "object",
       "additionalProperties": false,

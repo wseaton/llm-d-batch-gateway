@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 
 use batch_gateway_core::{
-    files::{contracts::InvalidField, model::FileExpiration},
+    files::model::{DEFAULT_FILE_LIFETIME_SECONDS, configured_lifetime},
     secret::Secret,
 };
 use serde::Deserialize;
@@ -58,6 +58,15 @@ pub struct WorkerConfig {
     pub routing: RoutingConfig,
     /// The llm-d-async transport.
     pub transport: TransportConfig,
+    /// Wake the claim loop when a batch is created, and a running batch
+    /// when its cancellation is requested, by Postgres `LISTEN` on the
+    /// gateway database. Polling continues either way.
+    #[serde(default = "default_batch_notifications")]
+    pub batch_notifications: bool,
+}
+
+const fn default_batch_notifications() -> bool {
+    true
 }
 
 /// Input file limits.
@@ -145,8 +154,8 @@ impl Default for ResultsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     /// Expiration of output and error files of batches that set none, in
-    /// seconds.
-    pub default_expires_after_seconds: u32,
+    /// seconds; zero or less never expires.
+    pub default_expires_after_seconds: i64,
     /// Ledger lines read per output page.
     pub page_size: u32,
     /// Inline response bytes read per output page; a page stops after the
@@ -157,7 +166,7 @@ pub struct OutputConfig {
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
-            default_expires_after_seconds: 2_592_000,
+            default_expires_after_seconds: DEFAULT_FILE_LIFETIME_SECONDS,
             page_size: 1_000,
             page_bytes: 16 << 20,
         }
@@ -236,6 +245,11 @@ pub struct SqlTransportConfig {
     /// Most connections of each producer pool.
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
+    /// Wake result collection on the notifications an llm-d-async worker
+    /// with `notify_results` sends, through one more connection. Polling
+    /// continues either way.
+    #[serde(default)]
+    pub result_notifications: bool,
 }
 
 const fn default_max_concurrent_batches() -> u32 {
@@ -308,9 +322,6 @@ pub enum ConfigError {
     /// A route or the result route names an empty queue.
     #[error("queue names must not be empty")]
     EmptyQueue,
-    /// The default output expiration is out of range.
-    #[error("output.default_expires_after_seconds is invalid")]
-    OutputExpiration(#[source] InvalidField),
     /// The spill prefix is empty or not a valid object path.
     #[error("results.spill_prefix must be a non-empty object path")]
     SpillPrefix,
@@ -353,8 +364,8 @@ pub(crate) struct Settings {
     pub(crate) receive_wait: Duration,
     /// Spill threshold.
     pub(crate) spill_threshold: usize,
-    /// Default output expiration.
-    pub(crate) output_expiration: FileExpiration,
+    /// Default output expiration; `None` never expires.
+    pub(crate) output_expiration: Option<Duration>,
     /// Ledger lines per output page.
     pub(crate) page_size: u32,
     /// Inline bytes per output page.
@@ -471,8 +482,7 @@ impl WorkerConfig {
                 "results.receive_wait_ms",
             )?),
             spill_threshold: self.results.spill_threshold_bytes,
-            output_expiration: FileExpiration::try_from(self.output.default_expires_after_seconds)
-                .map_err(ConfigError::OutputExpiration)?,
+            output_expiration: configured_lifetime(self.output.default_expires_after_seconds),
             page_size: positive(self.output.page_size, "output.page_size")?,
             page_bytes: positive(self.output.page_bytes, "output.page_bytes")?,
             result_lease: Duration::from_millis(positive(
@@ -523,8 +533,33 @@ mod tests {
         assert_eq!(settings.collectors, 1);
         assert_eq!(settings.receive_batch.get(), 100);
         assert_eq!(settings.spill_threshold, 256 << 10);
-        assert_eq!(settings.output_expiration.seconds(), 2_592_000);
+        assert_eq!(
+            settings.output_expiration,
+            Some(Duration::from_secs(7_776_000))
+        );
+        for never in [0, -1] {
+            let mut value = minimal();
+            value["output"] = serde_json::json!({"default_expires_after_seconds": never});
+            let settings = parse(value).unwrap().settings().unwrap();
+            assert_eq!(settings.output_expiration, None, "{never}");
+        }
         assert!(config.routing.fairness_id_from_tenant);
+        assert!(config.batch_notifications);
+        let mut value = minimal();
+        value["batch_notifications"] = false.into();
+        assert!(!parse(value).unwrap().batch_notifications);
+        let mut value = minimal();
+        value["transport"] =
+            serde_json::json!({"kind": "sql", "url": "postgres://h/db", "result_queue": "r"});
+        let TransportConfig::Sql(sql) = parse(value.clone()).unwrap().transport else {
+            panic!("sql transport");
+        };
+        assert!(!sql.result_notifications);
+        value["transport"]["result_notifications"] = true.into();
+        let TransportConfig::Sql(sql) = parse(value).unwrap().transport else {
+            panic!("sql transport");
+        };
+        assert!(sql.result_notifications);
         let TransportConfig::Redis(redis) = &config.transport else {
             panic!("redis transport");
         };
@@ -554,7 +589,7 @@ mod tests {
 
     #[test]
     fn invalid_values_are_rejected() {
-        let cases: [(&str, serde_json::Value, &str); 12] = [
+        let cases: [(&str, serde_json::Value, &str); 11] = [
             ("lease_ttl_ms", 0.into(), "lease_ttl_ms must be positive"),
             ("max_retry_backoff_ms", 10.into(), "max_retry_backoff_ms"),
             ("step_retry_budget_ms", 0.into(), "step_retry_budget_ms"),
@@ -572,11 +607,6 @@ mod tests {
                 "routing",
                 serde_json::json!({"default_route": {"queue": ""}}),
                 "queue names",
-            ),
-            (
-                "output",
-                serde_json::json!({"default_expires_after_seconds": 10}),
-                "default_expires_after_seconds",
             ),
             (
                 "dispatch",

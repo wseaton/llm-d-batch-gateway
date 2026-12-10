@@ -15,7 +15,21 @@ Check that the configuration loads, then watch the rollout:
 Reach the API locally:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "batch-gateway.fullname" . }}-api 8000:{{ .Values.service.api.port }}
-  curl -H '{{ dig "tenancy" "header" "x-tenant-id" .Values.config }}: my-tenant' http://127.0.0.1:8000/v1/files
+{{- if dig "tenancy" "default_tenant" "" .Values.config }}
+  curl -H '{{ dig "tenancy" "header" "X-MaaS-Username" .Values.config }}: my-tenant' http://127.0.0.1:8000/v1/files
+{{- else }}
+  curl -H '{{ dig "tenancy" "header" "X-MaaS-Username" .Values.config }}: my-tenant' -H '{{ dig "tenancy" "proxy_token_header" "X-Gateway-Token" .Values.config }}: <proxy token>' http://127.0.0.1:8000/v1/files
+{{- with include "batch-gateway.proxyTokenSecretName" . }}
+Proxy token: secret {{ . }}, key {{ $.Values.proxyToken.key }}, mounted into Deployments running the api role
+{{- else }}
+{{- if not (or (hasKey $.Values.secretFiles "BATCH_GATEWAY_PROXY_TOKEN") (hasKey $.Values.devSecrets "BATCH_GATEWAY_PROXY_TOKEN")) }}
+
+WARNING: no proxy token is configured and config.tenancy.default_tenant is
+unset. Set proxyToken.secretName, or deliver BATCH_GATEWAY_PROXY_TOKEN
+through secretFiles or extraEnv, or the api role refuses to start.
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $secretFiles := include "batch-gateway.secretFiles" . | fromJson }}
 

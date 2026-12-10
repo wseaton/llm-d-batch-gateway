@@ -21,13 +21,13 @@ What each section needs decided. Everything not named here has a usable default.
 | `roles` | Which of `api`, `worker`, `gc` this process runs. `worker` requires a `worker` section. |
 | `api` | `listen`; `request_timeout` (408 past it, uploads excepted); `max_json_body_bytes`; `shutdown_delay` and `shutdown_timeout` against the orchestrator's grace period; `connections` and `tls` (below). |
 | `observability` | `listen` (must differ from `api.listen`); `readiness_timeout`. |
-| `tenancy` | `header` set by the trusted proxy in front of the gateway. Leave `default_tenant` unset unless every request without the header may share one tenant. |
+| `tenancy` | `header` (default `X-MaaS-Username`) set by the trusted proxy in front of the gateway, and `proxy_token_header` (default `X-Gateway-Token`) carrying the proxy's shared token, read from `BATCH_GATEWAY_PROXY_TOKEN` or `BATCH_GATEWAY_PROXY_TOKEN_FILE` and required by the api role. Leave `default_tenant` unset unless every request without the header may share one tenant; setting it turns the token check off. |
 | `postgres` | `url`, `ssl_mode` (default `verify-full`), `ssl_root_cert`, `max_connections`. |
-| `store` | Exactly one of `filesystem`, `s3`, `gcs`, and its bucket or root. |
-| `files` | `max_file_bytes`, `tenant_quota_bytes`, `upload_timeout`, `default_expires_after`. The abandon and cleanup settings rarely need changing. |
+| `store` | Exactly one of `filesystem`, `s3`, `gcs`, and its bucket or root; `s3` and `gcs` take a key `prefix`. |
+| `files` | `max_file_bytes`, `tenant_quota_bytes`, `upload_timeout`, `default_expires_after` (default 90 days; 0 or less never expires). The abandon and cleanup settings rarely need changing. |
 | `batches` | `extra_endpoints`, the completion window range, `pass_through_headers`. |
 | `gc` | `interval`, `orphaned_output_grace` (see [Garbage collection](#garbage-collection)). |
-| `worker` | `routing` (a queue for every model served), `transport` (kind, URL, `result_queue`), `max_concurrent_batches`, `ingest.max_lines`, `results.spill_threshold_bytes`. |
+| `worker` | `routing` (a queue for every model served), `transport` (kind, URL, `result_queue`), `max_concurrent_batches`, `ingest.max_lines`, `results.spill_threshold_bytes`, `output.default_expires_after_seconds` (default 90 days; 0 or less never expires). `batch_notifications` (default on) and, on `sql`, `transport.result_notifications` (default off) add Postgres `LISTEN` sessions that cut claim, cancel and result latency below the poll intervals. |
 | `logging`, `tracing` | `format` (`json` or `text`), `level` (`RUST_LOG` replaces it); `otlp_endpoint`, `service_name`, `sampler` (see [Tracing](#tracing)). |
 | `sealing` | Scheme and keys (see [Sealing keys](#sealing-keys)). |
 
@@ -156,6 +156,7 @@ Every family is defined in [metrics.md](metrics.md). Signals that mean something
 | `batch_gateway_worker_results_unparsable_total` | non-zero | llm-d-async writing results the producer cannot read (version skew) |
 | `batch_gateway_worker_results_discarded_total` | steady rate | Duplicate deliveries or results of replaced tokens, usually after takeovers |
 | `batch_gateway_worker_pass_through_headers_dropped_total` | non-zero | Stored headers no longer on `batches.pass_through_headers` |
+| `batch_gateway_worker_listener_connected` | 0 for more than a few seconds | The worker cannot hold its `LISTEN` session; it polls, so claims, cancellations and (with `result_notifications`) results wait for their poll intervals |
 | `request_errors_by_model_total` | rising for one model | That model's server failing |
 | `batch_gateway_gc_runs_total{result="error"}` | non-zero | A sweep failing; it retries next pass |
 | `batch_gateway_gc_items_total{outcome="deferred"}` | rising | File byte deletion failing in the object store |
@@ -276,8 +277,16 @@ Transport requirements:
 - Version 13 or newer; older servers are refused at schema initialization.
 - Connections per process: `postgres.max_connections` (default 10), one pool shared by every
   role in the process. A worker on the `sql` transport adds one pool per distinct request queue
-  in `worker.routing`, each up to `worker.transport.max_connections` (default 8). Budget the
+  in `worker.routing`, each up to `worker.transport.max_connections` (default 8). A worker
+  process holds one more connection to the gateway database for `worker.batch_notifications`
+  (`application_name` `batch-gateway-batch-listener`) and, with
+  `worker.transport.result_notifications`, one more to the transport database. Budget the
   server's `max_connections` for every replica plus the llm-d-async processor.
+- Batch create and cancel run `pg_notify` in their transactions, whether or not a worker
+  listens. Postgres takes a database-wide lock on its notification queue while such a
+  transaction commits, so their commits are serialized with each other (not with other
+  transactions). A connection pooler in transaction mode must not sit
+  between the worker and Postgres, since `LISTEN` needs a session.
 - Timeouts are set per transaction: API statements run with `statement_timeout` 30 s and
   `lock_timeout` 1 s, worker statements with 60 s and 5 s, schema initialization with a 30 s
   lock timeout. Retryable failures (serialization, lock timeouts, cancelled statements,
@@ -314,18 +323,22 @@ FROM batch_gateway_files GROUP BY tenant_id HAVING sum(bytes) <> 0` in one trans
 
 ## Object store
 
-- One bucket (or directory) holds input files, output and error files, and spilled bodies under
-  `worker.results.spill_prefix`. Every role and the praxis filters must use the same one.
-- The files table is bound to the first store it is used with (`s3://bucket`, `gs://bucket` or
-  `file://<root>`); a process configured with another store refuses to start. To move stores,
-  use a new `files.table`.
+- One bucket (or directory) holds input files, output and error files, and, under
+  `worker.results.spill_prefix`, a copy of each running batch's input file and spilled bodies.
+  Every role and the praxis filters must use the same one. Size the bucket for one extra copy of
+  every running batch's input; it is deleted when the batch ends.
+- File objects are stored under Go's layout, `[<prefix>/]t-<61 hex digits>/<file id><ext>`.
+  `store.s3.prefix` and `store.gcs.prefix` put every object of the gateway under one key prefix.
+- The files table is bound to the first store it is used with (`s3://bucket[/prefix]`,
+  `gs://bucket[/prefix]` or `file://<root>`); a process configured with another store or prefix
+  refuses to start. To move stores, use a new `files.table`.
 - Buckets must be unversioned, or deleted files keep their bytes. Add a lifecycle rule that
   aborts incomplete multipart uploads; a crash mid-write leaves parts behind.
 - Client timeouts and retries are under `store.s3.client` and `store.gcs.client`.
 
 ## Upgrades and schema versions
 
-Each table group carries a version: files 2, batches 2, worker tables 1. Startup creates
+Each table group carries a version: files 2, batches 3, worker tables 2. Startup creates
 missing tables and indexes (`CREATE ... IF NOT EXISTS`), checks every existing table against
 its expected columns and keys, and stamps the version on first use. Files version 1 (no usage
 ledger) is upgraded at startup in the same transaction: the ledger is created and filled with
@@ -335,7 +348,13 @@ changes rows without the ledger (see [Storage quota ledger](#storage-quota-ledge
 version 1 is upgraded the same way: the nullable `traceparent` and `tracestate` columns and
 their check are added, existing rows keep no trace context, and the version is set to 2. A
 process of the older release that is already running keeps working against the upgraded table
-(the batches it creates carry no trace context) but cannot start again. Any other
+(the batches it creates carry no trace context) but cannot start again. Batches version 1 or 2
+gets the `takeovers` column (0 for existing rows) and moves to 3. Worker tables version 1 gets
+the ledger's `prefix_hash`, `line_offset` and `line_length` columns and the dispatch order index,
+and moves to 2; lines ingested before the upgrade keep no prompt hash and are read from the
+input file itself, so a batch in flight across the upgrade finishes in ordinal order. A worker
+of the older release still running after the upgrade keeps working, but its claims count no
+takeovers and the lines it ingests carry no prompt hash; it cannot start again. Any other
 stored version different from the one the binary writes stops startup with `schema version
 mismatch`; an existing table missing a column or key stops it with a table contract error.
 Concurrent starts serialize on a schema lock, so the upgrade runs once and rolling restarts

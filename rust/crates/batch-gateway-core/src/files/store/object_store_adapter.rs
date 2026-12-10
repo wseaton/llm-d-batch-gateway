@@ -254,6 +254,15 @@ impl FileStore for ObjectStoreFileStore {
         ))
     }
 
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FileStoreError> {
+        let (from, to) = (Self::location(from)?, Self::location(to)?);
+        match self.store.copy(&from, &to).await {
+            Ok(()) => Ok(()),
+            Err(object_store::Error::NotFound { .. }) => Err(FileStoreError::NotFound),
+            Err(error) => Err(FileStoreError::ObjectStore(error)),
+        }
+    }
+
     async fn delete(&self, key: &str) -> Result<(), FileStoreError> {
         let location = Self::location(key)?;
         match self.store.delete(&location).await {

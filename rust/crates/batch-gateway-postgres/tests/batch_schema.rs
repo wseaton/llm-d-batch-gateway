@@ -28,8 +28,9 @@ use batch_gateway_postgres::{
     batches::{
         PostgresBatchCatalog,
         schema::{
-            BATCHES_SCHEMA_VERSION, BATCHES_SCHEMA_VERSION_WITHOUT_TRACE, batches_table,
-            initialize_batches_schema, version_table,
+            BATCHES_SCHEMA_VERSION, BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS,
+            BATCHES_SCHEMA_VERSION_WITHOUT_TRACE, batches_table, initialize_batches_schema,
+            version_table,
         },
         worker::PostgresWorkerCatalog,
     },
@@ -193,6 +194,7 @@ async fn a_table_without_trace_columns_is_upgraded_in_place() {
         vec![(None, None); 3],
         "old batches have no trace context"
     );
+    assert_eq!(takeovers(&pg.pool, &batches).await, [0, 0, 0]);
 
     let trace = TraceContext::from_stored(PARENT, Some("v=1")).unwrap();
     catalog
@@ -224,6 +226,77 @@ async fn a_table_without_trace_columns_is_upgraded_in_place() {
         found,
         [(bid(1), None), (bid(2), None), (bid(4), Some(trace))],
         "upgraded rows claim without a trace context, new rows return theirs"
+    );
+}
+
+async fn takeovers(pool: &PgPool, batches: &TableName) -> Vec<i64> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT takeovers FROM {batches} ORDER BY id"
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// A version 2 table: version 1 with the trace context columns.
+async fn seed_v2(pool: &PgPool, batches: &TableName) {
+    seed_v1(pool, batches).await;
+    exec(
+        pool,
+        batches,
+        "ALTER TABLE {b} ADD COLUMN traceparent TEXT, ADD COLUMN tracestate TEXT;
+         ALTER TABLE {b} ADD CONSTRAINT {b}_trace_chk \
+           CHECK (tracestate IS NULL OR traceparent IS NOT NULL);
+         UPDATE {b} SET traceparent = 'kept' WHERE status = 'completed';
+         UPDATE {b}_schema_version SET version = 2;",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_table_without_takeovers_is_upgraded_in_place() {
+    let pg = Postgres::start().await;
+    let batches = table(&pg, "batches_v2");
+    seed_v2(&pg.pool, &batches).await;
+    assert_eq!(
+        versions(&pg.pool, &batches).await,
+        [BATCHES_SCHEMA_VERSION_WITHOUT_TAKEOVERS]
+    );
+    let worker = PostgresWorkerCatalog::new(pg.db.clone(), batches.clone())
+        .await
+        .unwrap();
+    assert_eq!(versions(&pg.pool, &batches).await, [BATCHES_SCHEMA_VERSION]);
+    assert_eq!(takeovers(&pg.pool, &batches).await, [0, 0, 0]);
+    let kept: Vec<Option<String>> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT traceparent FROM {batches} ORDER BY id"
+    )))
+    .fetch_all(&pg.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, [None, None, Some("kept".to_owned())]);
+    assert!(
+        !try_exec(&pg.pool, &batches, "UPDATE {b} SET takeovers = -1").await,
+        "the counter is never negative"
+    );
+
+    exec(
+        &pg.pool,
+        &batches,
+        "UPDATE {b} SET worker_id = 'gone', lease_expires_at = 1 WHERE status <> 'completed'",
+    )
+    .await;
+    let me = WorkerId::generate(&OpensslRandom).unwrap();
+    let claimed = worker
+        .claim(&me, Duration::from_secs(60), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|owned| owned.takeovers)
+            .collect::<Vec<_>>(),
+        [1, 1],
+        "upgraded rows count takeovers from zero"
     );
 }
 
@@ -291,7 +364,7 @@ async fn a_current_table_missing_its_trace_columns_is_incompatible() {
     exec(
         &pg.pool,
         &batches,
-        "UPDATE {b}_schema_version SET version = 2",
+        &format!("UPDATE {{b}}_schema_version SET version = {BATCHES_SCHEMA_VERSION}"),
     )
     .await;
     let error = initialize_batches_schema(&pg.pool, &batches)

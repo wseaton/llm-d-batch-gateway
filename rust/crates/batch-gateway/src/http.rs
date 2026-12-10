@@ -16,7 +16,7 @@ use batch_gateway_config::services::PostgresApi;
 use batch_gateway_core::{
     api::{
         owner::{OwnerSource, Tenancy},
-        response::{ApiBody, ApiResponse, ResponseHeader},
+        response::{ApiBody, ApiResponse, ResponseHeader, SECURITY_HEADERS},
         routes::{
             HttpMethod, MatchedRoute, Operation, RouteMatch, match_route, method_label, route_label,
         },
@@ -118,9 +118,22 @@ pub fn router(state: ApiState) -> Router {
         .with_state(Arc::new(state))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(metrics, observe))
+        .layer(middleware::map_response(security_headers))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(RequestIds(OpensslRandom)))
         .layer(middleware::from_fn(drop_unusable_request_id))
+}
+
+/// Set [`SECURITY_HEADERS`] on `response`.
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    response
 }
 
 /// Whether a client's request id is kept: 1 to 128 characters of

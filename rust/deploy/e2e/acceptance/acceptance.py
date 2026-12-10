@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import statistics
 import sys
@@ -81,6 +82,8 @@ class Settings:
 
     base_url: str
     tenant_header: str
+    proxy_token_header: str
+    proxy_token: str | None
     model: str
     lines: int
     cancel_lines: int
@@ -108,6 +111,13 @@ class Settings:
     priority_factor: float
     ttl_lines: int
     ttl_window: str
+
+    def identity_headers(self, tenant: str) -> dict[str, str]:
+        """The tenant header with `tenant`, and the proxy token when one is set."""
+        headers = {self.tenant_header: tenant}
+        if self.proxy_token is not None:
+            headers[self.proxy_token_header] = self.proxy_token
+        return headers
 
 
 @dataclass(frozen=True)
@@ -497,7 +507,7 @@ class Gateway:
         self.client = openai.OpenAI(
             base_url=f"{settings.base_url.rstrip('/')}/v1",
             api_key="e2e",
-            default_headers={settings.tenant_header: tenant},
+            default_headers=settings.identity_headers(tenant),
             max_retries=3,
             timeout=120.0,
         )
@@ -1291,6 +1301,11 @@ def parse_args(argv: list[str]) -> Settings:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base-url", required=True, help="gateway base URL, without /v1")
     parser.add_argument("--tenant-header", default="x-tenant-id")
+    parser.add_argument(
+        "--proxy-token-header",
+        default="x-gateway-token",
+        help="header carrying the proxy token read from E2E_PROXY_TOKEN, when set",
+    )
     parser.add_argument("--model", default="Qwen/Qwen2.5-32B-Instruct")
     parser.add_argument("--lines", type=int, default=300, help="lines of the bulk batch")
     parser.add_argument("--cancel-lines", type=int, default=400, help="lines of the cancelled batch")
@@ -1336,6 +1351,8 @@ def parse_args(argv: list[str]) -> Settings:
     return Settings(
         base_url=str(args.base_url),
         tenant_header=str(args.tenant_header),
+        proxy_token_header=str(args.proxy_token_header),
+        proxy_token=os.environ.get("E2E_PROXY_TOKEN") or None,
         model=str(args.model),
         lines=int(args.lines),
         cancel_lines=int(args.cancel_lines),

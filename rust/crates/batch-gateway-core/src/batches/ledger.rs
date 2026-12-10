@@ -137,6 +137,57 @@ pub enum InvalidLedgerValue {
     Token,
 }
 
+/// FNV-32a hash of a line's system prompt, grouping lines that share a
+/// prompt so they are dispatched together. Lines without a system prompt
+/// hold [`PrefixHash::NONE`], which sorts after every hash.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PrefixHash(u32);
+
+impl PrefixHash {
+    /// The hash of a line without a system prompt.
+    pub const NONE: Self = Self(u32::MAX);
+
+    /// The FNV-32a hash of `text`.
+    #[must_use]
+    pub fn of(text: &str) -> Self {
+        const OFFSET_BASIS: u32 = 0x811c_9dc5;
+        const PRIME: u32 = 0x0100_0193;
+        Self(text.bytes().fold(OFFSET_BASIS, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(PRIME)
+        }))
+    }
+
+    /// The hash value.
+    #[must_use]
+    pub const fn value(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<u32> for PrefixHash {
+    fn from(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+/// Where a request line sits in the batch's input: the byte offset of its
+/// first byte and its length, without the line terminator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LineSpan {
+    /// Offset of the first byte.
+    pub offset: u64,
+    /// Bytes in the line.
+    pub length: u64,
+}
+
+impl LineSpan {
+    /// The offset just past the line.
+    #[must_use]
+    pub const fn end(&self) -> u64 {
+        self.offset.saturating_add(self.length)
+    }
+}
+
 /// One validated input line to record at ingest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewLine {
@@ -148,6 +199,22 @@ pub struct NewLine {
     pub request_id: BatchRequestId,
     /// `body.model` of the line, when it is a string.
     pub model: Option<String>,
+    /// Hash of the line's system prompt.
+    pub prefix_hash: PrefixHash,
+    /// Where the line sits in the batch's input copy.
+    pub span: LineSpan,
+}
+
+/// The dispatch order position of a line: model, then prefix hash, then
+/// ordinal. Lines without a model sort first.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DispatchCursor {
+    /// `body.model` of the line.
+    pub model: Option<String>,
+    /// Hash of its system prompt.
+    pub prefix_hash: PrefixHash,
+    /// Its ordinal.
+    pub ordinal: u64,
 }
 
 /// A line that still has to be submitted: `pending`, or `assigned` and
@@ -160,10 +227,27 @@ pub struct DispatchLine {
     pub request_id: BatchRequestId,
     /// `body.model` of the line.
     pub model: Option<String>,
+    /// Hash of the line's system prompt.
+    pub prefix_hash: PrefixHash,
+    /// Where the line sits in the batch's input copy; `None` for a line
+    /// recorded before spans were.
+    pub span: Option<LineSpan>,
     /// The assigned token; `None` while `pending`.
     pub token: Option<DispatchToken>,
     /// Tokens assigned so far.
     pub attempts: u32,
+}
+
+impl DispatchLine {
+    /// The line's position in dispatch order.
+    #[must_use]
+    pub fn cursor(&self) -> DispatchCursor {
+        DispatchCursor {
+            model: self.model.clone(),
+            prefix_hash: self.prefix_hash,
+            ordinal: self.ordinal,
+        }
+    }
 }
 
 /// A token to give a `pending` line, or a replacement for an `assigned`
@@ -349,10 +433,11 @@ pub trait BatchLedger: Send + Sync {
     /// Returns [`LedgerError::Backend`] on persistence failure.
     async fn insert_lines(&self, batch: &BatchId, lines: &[NewLine]) -> Result<(), LedgerError>;
 
-    /// Up to `limit` `pending` and `assigned` lines after ordinal `after`, in
-    /// ordinal order; none unless the batch is `in_progress`, so dispatch
-    /// stops at the first chunk read after a cancellation or another status
-    /// change.
+    /// Up to `limit` `pending` and `assigned` lines after `after`, in
+    /// dispatch order: by model, then prefix hash, then ordinal, so lines
+    /// sharing a system prompt are submitted together. None unless the
+    /// batch is `in_progress`, so dispatch stops at the first chunk read
+    /// after a cancellation or another status change.
     ///
     /// # Errors
     ///
@@ -360,7 +445,7 @@ pub trait BatchLedger: Send + Sync {
     async fn dispatchable(
         &self,
         batch: &BatchId,
-        after: Option<u64>,
+        after: Option<&DispatchCursor>,
         limit: u32,
     ) -> Result<Vec<DispatchLine>, LedgerError>;
 
@@ -509,8 +594,8 @@ mod tests {
     use crate::{
         batches::{
             ledger::{
-                BatchRequestId, DispatchToken, InvalidLedgerValue, LedgerProgress, LedgerSummary,
-                LineOutcome, ResponseBody,
+                BatchRequestId, DispatchCursor, DispatchToken, InvalidLedgerValue, LedgerProgress,
+                LedgerSummary, LineOutcome, LineSpan, PrefixHash, ResponseBody,
             },
             model::BatchId,
         },
@@ -519,6 +604,48 @@ mod tests {
 
     fn batch(n: u8) -> BatchId {
         format!("batch_{n:032x}").parse().unwrap()
+    }
+
+    #[test]
+    fn prefix_hashes_are_fnv_32a() {
+        assert_eq!(PrefixHash::of("").value(), 0x811c_9dc5);
+        assert_eq!(PrefixHash::of("a").value(), 0xe40c_292c);
+        assert_eq!(PrefixHash::of("foobar").value(), 0xbf9c_f968);
+        assert_eq!(PrefixHash::NONE.value(), u32::MAX);
+        assert!(PrefixHash::of("You are a helpful assistant.") < PrefixHash::NONE);
+        assert_eq!(PrefixHash::from(7).value(), 7);
+    }
+
+    #[test]
+    fn dispatch_order_is_model_then_hash_then_ordinal() {
+        let cursor = |model: Option<&str>, hash: u32, ordinal: u64| DispatchCursor {
+            model: model.map(str::to_owned),
+            prefix_hash: PrefixHash::from(hash),
+            ordinal,
+        };
+        let mut cursors = vec![
+            cursor(Some("b"), 1, 0),
+            cursor(Some("a"), 9, 1),
+            cursor(Some("a"), 2, 5),
+            cursor(None, 3, 7),
+            cursor(Some("a"), 2, 3),
+        ];
+        cursors.sort();
+        assert_eq!(
+            cursors,
+            vec![
+                cursor(None, 3, 7),
+                cursor(Some("a"), 2, 3),
+                cursor(Some("a"), 2, 5),
+                cursor(Some("a"), 9, 1),
+                cursor(Some("b"), 1, 0),
+            ]
+        );
+        let span = LineSpan {
+            offset: 10,
+            length: 5,
+        };
+        assert_eq!(span.end(), 15);
     }
 
     #[test]

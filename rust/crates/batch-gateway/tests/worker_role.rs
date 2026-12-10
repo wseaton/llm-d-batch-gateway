@@ -113,7 +113,7 @@ struct Process {
 
 impl Process {
     async fn start(setup: &Setup) -> Self {
-        let config = Config::parse(&setup.config_text(), |_name| None).unwrap();
+        let config = Config::parse(&setup.config_text(), common::env).unwrap();
         let validated = config.validate().unwrap();
         let running = app::start(&config, validated).await.unwrap();
         Self {
@@ -138,6 +138,7 @@ impl Process {
             .client
             .get(format!("{}{path}", self.api))
             .header(TENANT_HEADER, TENANT)
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .send()
             .await
             .unwrap();
@@ -149,6 +150,7 @@ impl Process {
             .client
             .post(format!("{}{path}", self.api))
             .header(TENANT_HEADER, TENANT)
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .json(body)
             .send()
             .await
@@ -161,6 +163,7 @@ impl Process {
             .client
             .get(format!("{}/v1/files/{file_id}/content", self.api))
             .header(TENANT_HEADER, TENANT)
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .send()
             .await
             .unwrap();
@@ -182,6 +185,7 @@ impl Process {
             .client
             .post(format!("{}/v1/files", self.api))
             .header(TENANT_HEADER, TENANT)
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .multipart(form)
             .send()
             .await
@@ -191,6 +195,7 @@ impl Process {
             .client
             .post(format!("{}/v1/batches", self.api))
             .header(TENANT_HEADER, TENANT)
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .header("x-batch-pass", "through-the-binary")
             .header("traceparent", CLIENT_TRACEPARENT)
             .json(&serde_json::json!({

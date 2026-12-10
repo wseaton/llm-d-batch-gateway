@@ -16,8 +16,26 @@ use futures::StreamExt as _;
 use reqwest::Method;
 
 use crate::common::{
-    Gateway, Options, Postgres, TENANT_HEADER, TempDir, assert_error, config_text, json,
+    Gateway, Options, PROXY_TOKEN, PROXY_TOKEN_HEADER, Postgres, TENANT_HEADER, TempDir,
+    assert_error, config_text, json,
 };
+
+/// Assert the security headers every API response carries, with the Go
+/// gateway's values.
+fn assert_security_headers(response: &reqwest::Response) {
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("x-xss-protection", "1; mode=block"),
+    ] {
+        assert_eq!(
+            response.headers().get_all(name).iter().collect::<Vec<_>>(),
+            [value],
+            "{name} on {}",
+            response.url()
+        );
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn routing_and_owner_errors_are_openai_envelopes() {
@@ -82,6 +100,7 @@ async fn routing_and_owner_errors_are_openai_envelopes() {
         gateway
             .client
             .get(format!("{}/v1/files", gateway.api))
+            .header(PROXY_TOKEN_HEADER, PROXY_TOKEN)
             .send()
             .await
             .unwrap(),
@@ -91,21 +110,67 @@ async fn routing_and_owner_errors_are_openai_envelopes() {
         None,
     )
     .await;
-    assert_error(
-        gateway
+    for token in [
+        None,
+        Some("wrong"),
+        Some(""),
+        Some(&PROXY_TOKEN[..PROXY_TOKEN.len() - 1]),
+    ] {
+        let mut request = gateway
             .client
             .get(format!("{}/v1/files", gateway.api))
-            .header(TENANT_HEADER, "a")
-            .header(TENANT_HEADER, "b")
-            .send()
-            .await
-            .unwrap(),
-        401,
-        "invalid_request_error",
-        &format!("The tenant header '{TENANT_HEADER}' must appear once."),
-        None,
-    )
-    .await;
+            .header(TENANT_HEADER, "t1");
+        if let Some(token) = token {
+            request = request.header(PROXY_TOKEN_HEADER, token);
+        }
+        let response = request.send().await.unwrap();
+        assert_security_headers(&response);
+        assert_error(
+            response,
+            401,
+            "invalid_request_error",
+            "Missing or mismatched proxy token",
+            None,
+        )
+        .await;
+    }
+    let last_token_wins = gateway
+        .client
+        .get(format!("{}/v1/files", gateway.api))
+        .header(TENANT_HEADER, "t1")
+        .header(PROXY_TOKEN_HEADER, "wrong")
+        .header(PROXY_TOKEN_HEADER, PROXY_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    json(last_token_wins, 200).await;
+    let mismatched_last = gateway
+        .client
+        .get(format!("{}/v1/files", gateway.api))
+        .header(TENANT_HEADER, "t1")
+        .header(PROXY_TOKEN_HEADER, PROXY_TOKEN)
+        .header(PROXY_TOKEN_HEADER, "wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatched_last.status(), 401);
+
+    let uploaded = gateway.upload("b", "batch", "b.jsonl", b"x".to_vec()).await;
+    let repeated = gateway
+        .client
+        .get(format!("{}/v1/files", gateway.api))
+        .header(TENANT_HEADER, "a")
+        .header(TENANT_HEADER, "b")
+        .header(PROXY_TOKEN_HEADER, PROXY_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_security_headers(&repeated);
+    let listed = json(repeated, 200).await;
+    assert_eq!(
+        listed["data"][0]["id"], uploaded["id"],
+        "the last value of a repeated tenant header wins"
+    );
 
     for (path, message) in [
         (
@@ -127,6 +192,7 @@ async fn routing_and_owner_errors_are_openai_envelopes() {
         .await;
     }
     let undecodable = gateway.get("t1", "/v1/files/%FF").send().await.unwrap();
+    assert_security_headers(&undecodable);
     let body = json(undecodable, 400).await;
     assert_eq!(body["error"]["param"], "file_id");
 
@@ -144,8 +210,10 @@ async fn routing_and_owner_errors_are_openai_envelopes() {
         .send()
         .await
         .unwrap();
+    assert_security_headers(&echoed);
     assert_eq!(echoed.headers()["x-request-id"], "req-123");
     let generated = gateway.get("t1", "/v1/nope").send().await.unwrap();
+    assert_security_headers(&generated);
     let id = generated.headers()["x-request-id"].to_str().unwrap();
     assert_eq!(id.len(), 32);
     assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
@@ -484,6 +552,7 @@ async fn the_shutdown_delay_keeps_accepting_while_not_ready() {
         fresh
             .get(format!("{}/v1/files", gateway.api))
             .header(TENANT_HEADER, "t1")
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .send()
             .await
             .unwrap(),
@@ -522,7 +591,7 @@ async fn a_gc_only_process_starts_without_sealing_keys() {
         },
     );
     let text = &text[..text.find("sealing:").unwrap()];
-    let config = batch_gateway::config::Config::parse(text, |_name| None).unwrap();
+    let config = batch_gateway::config::Config::parse(text, common::env).unwrap();
     let validated = config.validate().unwrap();
     let running = batch_gateway::app::start(&config, validated).await.unwrap();
     assert!(running.api_address().is_none());
@@ -575,6 +644,8 @@ fn run_binary(text: &str, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_batch-gateway"))
         .args(args)
         .env("BATCH_GATEWAY_CONFIG", &path)
+        .env("BATCH_GATEWAY_PROXY_TOKEN", common::PROXY_TOKEN)
+        .env_remove("BATCH_GATEWAY_PROXY_TOKEN_FILE")
         .env_remove("BATCH_GATEWAY_POSTGRES_URL")
         .env_remove("BATCH_GATEWAY_POSTGRES_URL_FILE")
         .output()
@@ -592,6 +663,40 @@ fn check_validates_the_configuration_and_exits() {
     let output = run_binary(&valid, &["--check"]);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty());
+
+    let token_file = dir.path().join("proxy-token");
+    std::fs::write(&token_file, format!("{}\n", common::PROXY_TOKEN)).unwrap();
+    for (variable, value, success) in [
+        ("BATCH_GATEWAY_PROXY_TOKEN", None, false),
+        (
+            "BATCH_GATEWAY_PROXY_TOKEN_FILE",
+            Some(token_file.as_os_str()),
+            true,
+        ),
+    ] {
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, &valid).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_batch-gateway"));
+        command
+            .args(["--check"])
+            .env("BATCH_GATEWAY_CONFIG", &config)
+            .env_remove("BATCH_GATEWAY_POSTGRES_URL")
+            .env_remove("BATCH_GATEWAY_POSTGRES_URL_FILE")
+            .env_remove("BATCH_GATEWAY_PROXY_TOKEN")
+            .env_remove("BATCH_GATEWAY_PROXY_TOKEN_FILE");
+        if let Some(value) = value {
+            command.env(variable, value);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.success(), success, "{variable}: {output:?}");
+        if !success {
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains("a proxy token is required unless a default tenant is set"),
+                "{stderr}"
+            );
+        }
+    }
 
     let without_sealing = valid[..valid.find("sealing:").unwrap()].to_owned();
     let output = run_binary(

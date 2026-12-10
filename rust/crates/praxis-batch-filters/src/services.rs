@@ -160,7 +160,10 @@ mod tests {
 
     fn settings(yaml: &str) -> FilterSettings {
         let entry: Value = serde_yaml::from_str(yaml).unwrap();
-        FilterSettings::parse(&entry, |_variable| None).unwrap()
+        FilterSettings::parse(&entry, |variable| {
+            (variable == "BATCH_GATEWAY_PROXY_TOKEN").then(|| "proxy-token".to_owned())
+        })
+        .unwrap()
     }
 
     const BASE: &str = "

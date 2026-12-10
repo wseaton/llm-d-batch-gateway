@@ -8,6 +8,7 @@ use batch_gateway_core::{
         headers::HeaderAllowlist,
         ledger::BatchLedger,
         ownership::{BatchOwnership, WorkerId},
+        signals::{BatchSignals, SignalSource},
     },
     files::service::FileService,
     ids::{OpensslRandom, RandomError},
@@ -20,7 +21,7 @@ use tracing::Instrument as _;
 use crate::{
     batch, collector,
     config::{ConfigError, Settings, WorkerConfig},
-    metrics::{Counter, Executions, WorkerMetrics},
+    metrics::{Counter, Executions, Listener, WorkerMetrics},
     routing::Router,
     spill::SpillStore,
     trace,
@@ -39,10 +40,19 @@ pub struct WorkerDeps {
     pub sealer: EnvelopeSealer,
     /// Headers forwarded on dispatch; every other opened header is dropped.
     pub pass_through_headers: HeaderAllowlist,
-    /// Byte store of spilled response bodies.
+    /// The object store behind the byte store of `files`, where the worker
+    /// keeps spilled response bodies and the copy of each batch's input
+    /// file under `results.spill_prefix`. The copy is made by a server-side
+    /// copy within this store, so it must be the same store.
     pub spill_store: Arc<dyn ObjectStore>,
     /// Where the worker records its metrics.
     pub metrics: WorkerMetrics,
+    /// Hints that wake the claim loop and running batches before their
+    /// poll intervals; without a sender the worker only polls.
+    pub signals: BatchSignals,
+    /// What sends `signals`; the worker reports whether it is connected and
+    /// closes it on shutdown.
+    pub signal_source: Option<Box<dyn SignalSource>>,
 }
 
 /// A worker failed to start.
@@ -85,12 +95,16 @@ pub(crate) struct Context {
     pub(crate) settings: Settings,
     /// Metrics.
     pub(crate) metrics: WorkerMetrics,
+    /// Hints of created and cancelled batches.
+    pub(crate) signals: BatchSignals,
 }
 
 /// A batch worker.
 pub struct Worker {
     /// Shared state.
     context: Arc<Context>,
+    /// What sends the hints, closed on shutdown.
+    signal_source: Option<Box<dyn SignalSource>>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -132,7 +146,9 @@ impl Worker {
                 router,
                 settings,
                 metrics: deps.metrics,
+                signals: deps.signals,
             }),
+            signal_source: deps.signal_source,
         })
     }
 
@@ -145,13 +161,36 @@ impl Worker {
     /// Process batches until `shutdown` resolves, then release every owned
     /// batch, stop the collectors and close the producers.
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send) {
-        let context = self.context;
+        let Self {
+            context,
+            signal_source,
+        } = self;
         let span = tracing::info_span!("batch_worker", worker_id = %context.worker);
         async move {
             let (stop, stopped) = watch::channel(false);
             let (executions, timer) = context.metrics.execution_timer();
             let mut timers = JoinSet::new();
             timers.spawn(timer);
+            let listeners = [
+                (
+                    Listener::Batches,
+                    signal_source.as_ref().map(|source| source.connected()),
+                ),
+                (
+                    Listener::Results,
+                    context.transports.result_listener_connected(),
+                ),
+            ];
+            for (listener, connected) in listeners {
+                if let Some(connected) = connected {
+                    timers.spawn(report_listener(
+                        context.metrics.clone(),
+                        listener,
+                        connected,
+                        stopped.clone(),
+                    ));
+                }
+            }
             let mut collectors = JoinSet::new();
             for index in 0..context.settings.collectors {
                 collectors.spawn(
@@ -161,6 +200,7 @@ impl Worker {
             }
             let mut batches = JoinSet::new();
             let mut next_claim = Instant::now();
+            let mut created = context.signals.subscribe_created();
             let max = context.settings.max_concurrent_batches.get();
             tokio::pin!(shutdown);
             loop {
@@ -175,9 +215,11 @@ impl Worker {
                     }
                     () = tokio::time::sleep_until(next_claim), if room > 0 => {
                         next_claim = Instant::now() + context.settings.claim_interval;
+                        created.mark_seen();
                         claim(&context, room, &mut batches, &executions, &stopped).await;
                         context.metrics.set_active(batches.len());
                     }
+                    () = created.wait(), if room > 0 => next_claim = Instant::now(),
                 }
             }
             stop.send_replace(true);
@@ -199,10 +241,33 @@ impl Worker {
                 }
             }
             context.transports.close().await;
+            if let Some(source) = &signal_source {
+                source.close().await;
+            }
             tracing::info!("batch worker stopped");
         }
         .instrument(span)
         .await;
+    }
+}
+
+/// Keep the gauge of `listener` in step with `connected` until `stopped`
+/// turns true.
+async fn report_listener(
+    metrics: WorkerMetrics,
+    listener: Listener,
+    mut connected: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<bool>,
+) {
+    loop {
+        metrics.set_listener_connected(listener, *connected.borrow_and_update());
+        tokio::select! {
+            changed = connected.changed() => if changed.is_err() {
+                metrics.set_listener_connected(listener, false);
+                return;
+            },
+            _ = stopped.wait_for(|stop| *stop) => return,
+        }
     }
 }
 
@@ -215,6 +280,7 @@ async fn claim(
     stopped: &watch::Receiver<bool>,
 ) {
     let limit = u32::try_from(room).unwrap_or(u32::MAX);
+    let cancels = context.signals.subscribe_cancelled();
     let claimed = match context
         .ownership
         .claim(&context.worker, context.settings.lease_ttl, limit)
@@ -238,6 +304,7 @@ async fn claim(
                 Arc::clone(context),
                 owned,
                 executions.clone(),
+                cancels.clone(),
                 stopped.clone(),
             )
             .instrument(span),

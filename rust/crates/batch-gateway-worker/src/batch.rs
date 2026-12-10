@@ -36,6 +36,7 @@ use batch_gateway_core::{
             BatchLease, BatchResults, LeaseStatus, OwnedBatch, OwnershipError, TerminalStatus,
             Transition,
         },
+        signals::CancelWaiter,
     },
     files::{catalog::BackendFailure, model::FileId, service::FileServiceError},
     ids::RandomError,
@@ -224,11 +225,14 @@ impl Retry {
 
 /// Process `owned` until it is terminal, ownership is lost, or `stopped`
 /// turns true, then clean up or release it. Submissions and the end of the
-/// run are reported to `executions`.
+/// run are reported to `executions`. A hint on `cancels` naming the batch
+/// renews the lease at once, so a cancellation is seen without waiting for
+/// the next renewal.
 pub(crate) async fn run(
     context: Arc<Context>,
     owned: OwnedBatch,
     executions: Executions,
+    cancels: CancelWaiter,
     mut stopped: watch::Receiver<bool>,
 ) {
     let (renewed, observed) = watch::channel(LeaseStatus {
@@ -250,10 +254,20 @@ pub(crate) async fn run(
         terminated: false,
         finishing: &finishing,
         dispatch: DispatchState::default(),
-        aborting: None,
+        aborting: (owned.takeovers > codes::MAX_TAKEOVERS).then(|| {
+            vec![BatchErrorEntry {
+                code: codes::PROCESSING_FAILED.to_owned(),
+                message: codes::TAKEOVERS_EXHAUSTED_MESSAGE.to_owned(),
+                param: None,
+                line: None,
+            }]
+        }),
     };
     let started = Instant::now();
-    tracing::info!(status = %batch.info.status, "batch claimed");
+    tracing::info!(status = %batch.info.status, takeovers = owned.takeovers, "batch claimed");
+    if batch.aborting.is_some() {
+        tracing::warn!("batch taken over too often, failing it");
+    }
     let ended = tokio::select! {
         biased;
         () = async {
@@ -262,7 +276,7 @@ pub(crate) async fn run(
             }
         } => Ended::Stopped,
         ended = batch.drive() => ended,
-        () = keep_lease(&context, &lease, renewed, &finishing) => Ended::Lost,
+        () = keep_lease(&context, &lease, renewed, cancels, &finishing) => Ended::Lost,
     };
     let metrics = &context.metrics;
     let ran = batch.info.timestamps.in_progress_at.is_some();
@@ -308,19 +322,29 @@ async fn keep_lease(
     context: &Context,
     lease: &BatchLease,
     renewed: watch::Sender<LeaseStatus>,
+    cancels: CancelWaiter,
     finishing: &AtomicBool,
 ) {
-    lose_lease(context, lease, renewed).await;
+    lose_lease(context, lease, renewed, cancels).await;
     while finishing.load(Ordering::Acquire) {
         tokio::time::sleep(context.settings.renew_interval).await;
     }
 }
 
-/// Renew `lease` until ownership is lost, publishing every renewal.
-async fn lose_lease(context: &Context, lease: &BatchLease, renewed: watch::Sender<LeaseStatus>) {
+/// Renew `lease` until ownership is lost, publishing every renewal, every
+/// renewal interval and at each cancellation hint naming the batch.
+async fn lose_lease(
+    context: &Context,
+    lease: &BatchLease,
+    renewed: watch::Sender<LeaseStatus>,
+    mut cancels: CancelWaiter,
+) {
     let mut last_renewal = tokio::time::Instant::now();
     loop {
-        tokio::time::sleep(context.settings.renew_interval).await;
+        tokio::select! {
+            () = tokio::time::sleep(context.settings.renew_interval) => {}
+            () = cancels.wait_for(&lease.batch) => {}
+        }
         match context
             .ownership
             .renew(lease, context.settings.lease_ttl)

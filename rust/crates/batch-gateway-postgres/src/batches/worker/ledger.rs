@@ -8,9 +8,10 @@ use std::{
 use batch_gateway_core::{
     batches::{
         ledger::{
-            BATCH_CANCELLED, BATCH_EXPIRED, BATCH_FAILED, BatchRequestId, DispatchLine,
-            DispatchToken, Enqueued, FinishedKind, FinishedLine, LedgerProgress, LedgerSummary,
-            LineOutcome, LineResult, NewLine, RecordedLine, ResponseBody, TokenAssignment,
+            BATCH_CANCELLED, BATCH_EXPIRED, BATCH_FAILED, BatchRequestId, DispatchCursor,
+            DispatchLine, DispatchToken, Enqueued, FinishedKind, FinishedLine, LedgerProgress,
+            LedgerSummary, LineOutcome, LineResult, LineSpan, NewLine, PrefixHash, RecordedLine,
+            ResponseBody, TokenAssignment,
         },
         model::{BatchId, BatchStatus},
     },
@@ -57,12 +58,27 @@ pub(crate) async fn insert_lines(
         .iter()
         .map(|line| line.model.as_deref().map(storable))
         .collect();
+    let prefix_hash: Vec<i64> = lines
+        .iter()
+        .map(|line| i64::from(line.prefix_hash.value()))
+        .collect();
+    let offset = lines
+        .iter()
+        .map(|line| to_i64(line.span.offset, "line_offset"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let length = lines
+        .iter()
+        .map(|line| to_i64(line.span.length, "line_length"))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut tx = c.begin().await?;
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {ledger} (batch_id, ordinal, custom_id, request_id, model, state) \
-         SELECT $1, d.ordinal, d.custom_id, d.request_id, d.model, 'pending' \
-         FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[]) \
-              AS d(ordinal, custom_id, request_id, model) \
+        "INSERT INTO {ledger} (batch_id, ordinal, custom_id, request_id, model, state, \
+                               prefix_hash, line_offset, line_length) \
+         SELECT $1, d.ordinal, d.custom_id, d.request_id, d.model, 'pending', \
+                d.prefix_hash, d.line_offset, d.line_length \
+         FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::bigint[], \
+                     $7::bigint[], $8::bigint[]) \
+              AS d(ordinal, custom_id, request_id, model, prefix_hash, line_offset, line_length) \
          WHERE EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 AND b.status = 'validating') \
          ON CONFLICT (batch_id, ordinal) DO NOTHING",
         ledger = c.ledger,
@@ -73,27 +89,36 @@ pub(crate) async fn insert_lines(
     .bind(custom_id)
     .bind(request_id)
     .bind(model)
+    .bind(prefix_hash)
+    .bind(offset)
+    .bind(length)
     .execute(&mut *tx)
     .await
     .map_err(|e| c.backend_error(&e))?;
     tx.commit().await.map_err(|e| c.backend_error(&e))
 }
 
-/// The dispatch scan: `pending` and `assigned` lines in ordinal order. Each
-/// state is read through the dispatch index in order and the two short
-/// lists are merged.
+/// The SQL sort key of a line's model: the empty string for none, compared
+/// bytewise.
+const MODEL_KEY: &str = "(COALESCE(model, '') COLLATE \"C\")";
+
+/// The dispatch scan: `pending` and `assigned` lines in dispatch order,
+/// after the position `($2, $3, $4)`. Each state is read through the order
+/// index and the two short lists are merged.
 pub(crate) fn dispatch_sql(ledger: &str, batches: &str) -> String {
     let part = |state: &str| {
         format!(
-            "(SELECT ordinal, request_id, model, token, attempts FROM {ledger} \
-              WHERE batch_id = $1 AND state = '{state}' AND ordinal > $2 \
-              ORDER BY ordinal LIMIT $3)"
+            "(SELECT ordinal, request_id, model, prefix_hash, line_offset, line_length, token, \
+                     attempts, {MODEL_KEY} AS model_key FROM {ledger} \
+              WHERE batch_id = $1 AND state = '{state}' \
+                AND ({MODEL_KEY}, prefix_hash, ordinal) > ($2 COLLATE \"C\", $3, $4) \
+              ORDER BY {MODEL_KEY}, prefix_hash, ordinal LIMIT $5)"
         )
     };
     format!(
         "SELECT l.* FROM ({} UNION ALL {}) l \
          WHERE EXISTS (SELECT 1 FROM {batches} b WHERE b.id = $1 AND b.status = 'in_progress') \
-         ORDER BY l.ordinal LIMIT $3",
+         ORDER BY l.model_key COLLATE \"C\", l.prefix_hash, l.ordinal LIMIT $5",
         part("pending"),
         part("assigned")
     )
@@ -103,14 +128,24 @@ pub(crate) fn dispatch_sql(ledger: &str, batches: &str) -> String {
 pub(crate) async fn dispatchable(
     c: &PostgresWorkerCatalog,
     batch: &BatchId,
-    after: Option<u64>,
+    after: Option<&DispatchCursor>,
     limit: u32,
 ) -> Result<Vec<DispatchLine>, CatalogBackendError> {
     let decode = |e: sqlx::Error| invalid(e.to_string());
+    let (model, prefix_hash, ordinal) = match after {
+        Some(cursor) => (
+            cursor.model.as_deref().map(storable).unwrap_or_default(),
+            i64::from(cursor.prefix_hash.value()),
+            to_i64(cursor.ordinal, "ordinal")?,
+        ),
+        None => (Cow::Borrowed(""), -1, -1),
+    };
     let mut tx = c.begin().await?;
     let rows = sqlx::query(AssertSqlSafe(dispatch_sql(&c.ledger, c.batches.as_str())))
         .bind(batch.as_str())
-        .bind(after_ordinal(after)?)
+        .bind(model)
+        .bind(prefix_hash)
+        .bind(ordinal)
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await
@@ -120,10 +155,24 @@ pub(crate) async fn dispatchable(
         .map(|row| {
             let ordinal: i64 = row.try_get("ordinal").map_err(decode)?;
             let attempts: i32 = row.try_get("attempts").map_err(decode)?;
+            let prefix_hash: i64 = row.try_get("prefix_hash").map_err(decode)?;
+            let offset: Option<i64> = row.try_get("line_offset").map_err(decode)?;
+            let length: Option<i64> = row.try_get("line_length").map_err(decode)?;
+            let span = match (offset, length) {
+                (Some(offset), Some(length)) => Some(LineSpan {
+                    offset: to_u64(offset, "line_offset")?,
+                    length: to_u64(length, "line_length")?,
+                }),
+                _ => None,
+            };
             Ok(DispatchLine {
                 ordinal: to_u64(ordinal, "ordinal")?,
                 request_id: request_id(row)?,
                 model: row.try_get("model").map_err(decode)?,
+                prefix_hash: u32::try_from(prefix_hash)
+                    .map(PrefixHash::from)
+                    .map_err(|_range| invalid("stored prefix hash is out of range"))?,
+                span,
                 token: row
                     .try_get::<Option<String>, _>("token")
                     .map_err(decode)?

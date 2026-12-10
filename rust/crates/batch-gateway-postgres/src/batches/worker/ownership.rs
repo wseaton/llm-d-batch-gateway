@@ -60,6 +60,7 @@ fn owned_from_row(row: &PgRow, worker: &WorkerId) -> Result<OwnedBatch, CatalogB
     let traceparent: Option<String> = row.try_get("traceparent").map_err(decode)?;
     let tracestate: Option<String> = row.try_get("tracestate").map_err(decode)?;
     let epoch: i64 = row.try_get("epoch").map_err(decode)?;
+    let takeovers: i64 = row.try_get("takeovers").map_err(decode)?;
     Ok(OwnedBatch {
         lease: BatchLease {
             batch: info.id.clone(),
@@ -76,6 +77,7 @@ fn owned_from_row(row: &PgRow, worker: &WorkerId) -> Result<OwnedBatch, CatalogB
                 })
                 .ok()
         }),
+        takeovers: to_u64(takeovers, "takeovers")?,
         clock: row.try_get("clock").map_err(decode)?,
     })
 }

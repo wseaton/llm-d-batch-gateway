@@ -19,6 +19,9 @@ secretFiles:
 sealing:
   secretName: e2e-sealing
 
+proxyToken:
+  secretName: e2e-proxy-token
+
 config:
   tenancy:
     header: x-tenant-id

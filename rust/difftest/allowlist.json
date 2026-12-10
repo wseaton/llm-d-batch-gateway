@@ -63,6 +63,12 @@
       "reason": "Go re-marshals the request body with sorted keys before dispatch, so the inference server reports a different column than for the byte-for-byte body the Rust gateway sends."
     },
     {
+      "scenario": "batches-invalid-input",
+      "step": "*",
+      "path": "/body/errors",
+      "reason": "Go stops at the first invalid line and fails the batch without an errors object (internal/processor/worker/preprocessor.go); the Rust worker validates every line and records up to worker.ingest.max_recorded_errors entries with code, message, line and param."
+    },
+    {
       "scenario": "*",
       "step": "*",
       "path": "/body/expires_at",
@@ -998,8 +1004,8 @@
         "status": "success"
       },
       "left": 7,
-      "right": 2,
-      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+      "right": 1,
+      "reason": "Go's processor retrieves each input file and reads back every result object to merge; the Rust worker retrieves each input file once, as the copy it keeps under its spill prefix, and builds the output and error files from the dispatch ledger."
     },
     {
       "check": "delta",
@@ -1037,8 +1043,8 @@
         "status": "success"
       },
       "left": 5,
-      "right": 2,
-      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
+      "right": 1,
+      "reason": "Go's processor retrieves each input file and reads back every result object to merge; the Rust worker retrieves each input file once, as the copy it keeps under its spill prefix, and builds the output and error files from the dispatch ledger."
     },
     {
       "check": "delta",
@@ -1072,19 +1078,6 @@
       "scenario": "batches-cancel-in-progress",
       "series": {
         "component": "processor",
-        "operation": "retrieve",
-        "status": "success"
-      },
-      "left": 1,
-      "right": 2,
-      "reason": "Go's processor stores every result line as its own object and reads them back to merge; the Rust worker writes each output and error file once from the dispatch ledger."
-    },
-    {
-      "check": "delta",
-      "family": "file_storage_operations_total",
-      "scenario": "batches-cancel-in-progress",
-      "series": {
-        "component": "processor",
         "operation": "store",
         "status": "success"
       },
@@ -1104,6 +1097,19 @@
       "left": 3,
       "right": 0,
       "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "batches-list-pagination",
+      "series": {
+        "component": "processor",
+        "operation": "retrieve",
+        "status": "success"
+      },
+      "left": 6,
+      "right": 3,
+      "reason": "Go's processor retrieves each input file and reads back every result object to merge; the Rust worker retrieves each input file once, as the copy it keeps under its spill prefix, and builds the output and error files from the dispatch ledger."
     },
     {
       "check": "delta",
@@ -1171,6 +1177,19 @@
       "left": 1,
       "right": 0,
       "reason": "Go's processor stores each result as its own object and deletes them by prefix after merging; the Rust worker keeps results in the dispatch ledger and has no prefix delete."
+    },
+    {
+      "check": "delta",
+      "family": "file_storage_operations_total",
+      "scenario": "cross-tenant-isolation",
+      "series": {
+        "component": "processor",
+        "operation": "retrieve",
+        "status": "success"
+      },
+      "left": 2,
+      "right": 1,
+      "reason": "Go's processor retrieves each input file and reads back every result object to merge; the Rust worker retrieves each input file once, as the copy it keeps under its spill prefix, and builds the output and error files from the dispatch ledger."
     },
     {
       "check": "delta",

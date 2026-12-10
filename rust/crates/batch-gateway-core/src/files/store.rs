@@ -82,6 +82,12 @@ impl StoreIdentity {
         Self(format!("gs://{bucket}"))
     }
 
+    /// The identity of the objects under key prefix `prefix` of this store.
+    #[must_use]
+    pub fn with_prefix(self, prefix: &str) -> Self {
+        Self(format!("{}/{prefix}", self.0))
+    }
+
     /// The URI.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -153,6 +159,14 @@ pub trait FileStore: Send + Sync {
     /// Returns [`FileStoreError::NotFound`] for a missing object, or another
     /// [`FileStoreError`] if the object cannot be opened.
     async fn read(&self, key: &str) -> Result<FileStream<FileStoreError>, FileStoreError>;
+
+    /// Copy the object under `from` to `to`, replacing any object there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileStoreError::NotFound`] when `from` is missing, or
+    /// another [`FileStoreError`] if the copy fails.
+    async fn copy(&self, from: &str, to: &str) -> Result<(), FileStoreError>;
 
     /// Physically remove `key`. Deleting an absent object succeeds, so reapers
     /// can retry safely.

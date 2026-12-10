@@ -21,9 +21,9 @@ use async_trait::async_trait;
 use batch_gateway_core::{
     batches::{
         ledger::{
-            BatchLedger, BatchRequestId, DispatchLine, DispatchToken, Enqueued, FinishedKind,
-            FinishedLine, LedgerError, LedgerProgress, LedgerSummary, LineResult, NewLine,
-            RecordedLine, TokenAssignment,
+            BatchLedger, BatchRequestId, DispatchCursor, DispatchLine, DispatchToken, Enqueued,
+            FinishedKind, FinishedLine, LedgerError, LedgerProgress, LedgerSummary, LineResult,
+            NewLine, RecordedLine, TokenAssignment,
         },
         model::{BatchId, BatchInfo},
         ownership::{
@@ -84,8 +84,9 @@ impl PostgresWorkerCatalog {
         claim_statement(&self.batches)
     }
 
-    /// The dispatch scan, for plan inspection. Parameters: `$1` batch, `$2`
-    /// ordinal to start after (-1 for none), `$3` limit.
+    /// The dispatch scan, for plan inspection. Parameters: `$1` batch, then
+    /// the position to start after: `$2` model (empty for none), `$3`
+    /// prefix hash and `$4` ordinal (-1 for none), then `$5` limit.
     #[must_use]
     pub fn dispatch_statement(&self) -> String {
         ledger::dispatch_sql(&self.ledger, self.batches.as_str())
@@ -218,7 +219,7 @@ impl BatchLedger for PostgresWorkerCatalog {
     async fn dispatchable(
         &self,
         batch: &BatchId,
-        after: Option<u64>,
+        after: Option<&DispatchCursor>,
         limit: u32,
     ) -> Result<Vec<DispatchLine>, LedgerError> {
         ledgered(ledger::dispatchable(self, batch, after, limit).await)

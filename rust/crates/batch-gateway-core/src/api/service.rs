@@ -27,7 +27,7 @@ use crate::{
     error::HttpError,
     files::{
         contracts::{DeleteFileResponse, ListFilesQuery, ListFilesResponse, OpenAiFile},
-        model::{FileExpiration, FileId, FileInfo, FileListQuery, FileStream},
+        model::{FileId, FileInfo, FileListQuery, FileStream},
         service::{FileDownload, FileService, FileServiceError, FileUploadSession},
     },
     owner::StateOwner,
@@ -46,10 +46,9 @@ pub struct ApiSettings {
     /// Request headers captured at batch creation and forwarded on every
     /// request dispatched for the batch. Matched case-insensitively.
     pub pass_through_headers: Vec<String>,
-    /// Expiration of uploads that do not send `expires_after`. When `None`,
-    /// the Files service default applies (thirty days for `batch` uploads,
-    /// none otherwise).
-    pub default_file_expiration: Option<FileExpiration>,
+    /// Expiration of uploads that do not send `expires_after`; `None`
+    /// never expires.
+    pub default_file_expiration: Option<Duration>,
     /// Deadline for reading a whole upload form, from the first part.
     pub upload_timeout: Duration,
 }
@@ -76,8 +75,8 @@ pub struct Api<F, B> {
     batches: B,
     /// Headers captured at batch creation.
     pass_through_headers: HeaderAllowlist,
-    /// Expiration of uploads without `expires_after`.
-    default_file_expiration: Option<FileExpiration>,
+    /// Expiration of uploads without `expires_after`; `None` never expires.
+    default_file_expiration: Option<Duration>,
     /// Deadline for reading a whole upload form.
     upload_timeout: Duration,
 }
@@ -343,7 +342,7 @@ impl Upload<'_> {
     /// Validate the complete form and finish the session.
     async fn complete(
         mut self,
-        default_expiration: Option<FileExpiration>,
+        default_expiration: Option<Duration>,
     ) -> Result<FileInfo, HttpError> {
         let metadata = match self.form.finish(default_expiration) {
             Ok(metadata) => metadata,

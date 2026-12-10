@@ -7,7 +7,9 @@
 //!
 //! Secrets can stay out of the file: the variables of
 //! [`batch_gateway_config::secrets`] replace the shared secret settings, and
-//! these replace the worker transport URL. The `_FILE` form names a file
+//! these replace the worker transport URL. The proxy token of the api role
+//! has no setting: it is read only from `BATCH_GATEWAY_PROXY_TOKEN` or its
+//! `_FILE` form. The `_FILE` form names a file
 //! whose content is the secret, with one trailing newline removed. Setting
 //! both forms of one variable is an error, and an override of a
 //! `worker.transport` secret requires the matching kind in the file.
@@ -25,9 +27,10 @@ use std::{
 };
 
 use batch_gateway_config::{
-    secrets::{self, SHARED_SECRET_OVERRIDES, SecretError, SecretOverride},
+    secrets::{self, PROXY_TOKEN_VARIABLE, SHARED_SECRET_OVERRIDES, SecretError, SecretOverride},
     sections::{self, ApiLimits, SharedConfig, SharedConfigError, SharedSettings},
 };
+use batch_gateway_core::api::owner::Tenancy;
 use batch_gateway_worker::config::{ConfigError as WorkerConfigError, WorkerConfig};
 use serde::Deserialize;
 use serde_yaml::Value;
@@ -361,6 +364,8 @@ pub struct InvalidSampleRatio(f64);
 pub struct Validated {
     /// The shared settings.
     pub shared: SharedSettings,
+    /// Owner resolution, when the api role runs.
+    pub tenancy: Option<Tenancy>,
     /// The worker settings, when the worker role runs.
     pub worker: Option<WorkerConfig>,
     /// The worker sweeps, when the gc role runs and a worker is configured.
@@ -489,11 +494,15 @@ impl Config {
         let overrides = SHARED_SECRET_OVERRIDES
             .iter()
             .chain(&WORKER_SECRET_OVERRIDES);
-        if secrets::apply(&mut document, overrides, env).map_err(ConfigError::Secret)? {
-            serde_yaml::from_value(document).map_err(ConfigError::Parse)
-        } else {
-            sections::from_str(text).map_err(ConfigError::Parse)
-        }
+        let mut config: Self =
+            if secrets::apply(&mut document, overrides, &env).map_err(ConfigError::Secret)? {
+                serde_yaml::from_value(document).map_err(ConfigError::Parse)?
+            } else {
+                sections::from_str(text).map_err(ConfigError::Parse)?
+            };
+        config.shared.tenancy.proxy_token =
+            secrets::read(PROXY_TOKEN_VARIABLE, &env).map_err(ConfigError::Secret)?;
+        Ok(config)
     }
 
     /// Check every setting and derive the typed values the roles use.
@@ -536,6 +545,12 @@ impl Config {
             .shared
             .validate(&self.api.limits)
             .map_err(ConfigError::Shared)?;
+        let tenancy = self
+            .roles
+            .contains(&Role::Api)
+            .then(|| self.shared.tenancy.validate(&shared.pass_through_headers))
+            .transpose()
+            .map_err(ConfigError::Shared)?;
         let worker_gc = self.worker_gc()?;
         let worker = if self.roles.contains(&Role::Worker) {
             Some(self.worker.clone().ok_or(ConfigError::WorkerMissing)?)
@@ -544,6 +559,7 @@ impl Config {
         };
         Ok(Validated {
             shared,
+            tenancy,
             worker,
             worker_gc,
         })
@@ -611,7 +627,7 @@ mod tests {
         secrets::SecretError,
         sections::{BatchesConfig, FilesConfig, SharedConfigError, StoreConfig, TenancyConfig},
     };
-    use batch_gateway_core::files::store::cloud::CloudStoreError;
+    use batch_gateway_core::{api::owner::TenancyError, files::store::cloud::CloudStoreError};
     use batch_gateway_worker::config::{ConfigError as WorkerConfigError, TransportConfig};
 
     use crate::config::{Config, ConfigError, LogFormat, Role, SamplerConfig, WorkerGcSettings};
@@ -635,21 +651,23 @@ store:
     result_queue: results
 ";
 
-    fn no_env(_name: &str) -> Option<String> {
-        None
+    /// An environment holding only the proxy token.
+    fn token_env(name: &str) -> Option<String> {
+        (name == "BATCH_GATEWAY_PROXY_TOKEN").then(|| "proxy-token".to_owned())
     }
 
+    /// An environment holding `pairs` and the proxy token.
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: BTreeMap<String, String> = pairs
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        move |name| map.get(name).cloned()
+        move |name| map.get(name).cloned().or_else(|| token_env(name))
     }
 
     #[test]
     fn a_minimal_file_gets_defaults() {
-        let config = Config::parse(MINIMAL, no_env).unwrap();
+        let config = Config::parse(MINIMAL, token_env).unwrap();
         assert_eq!(
             config.roles.iter().copied().collect::<Vec<_>>(),
             [Role::Api]
@@ -660,7 +678,9 @@ store:
             config.observability.listen,
             SocketAddr::from(([0, 0, 0, 0], 9090))
         );
-        assert_eq!(config.shared.tenancy.header, "x-tenant-id");
+        assert_eq!(config.shared.tenancy.header, "X-MaaS-Username");
+        assert_eq!(config.shared.tenancy.proxy_token_header, "X-Gateway-Token");
+        assert!(config.shared.tenancy.proxy_token.is_some());
         assert_eq!(config.shared.files.max_file_bytes, 200 * 1024 * 1024);
         assert_eq!(config.shared.files.table, "batch_gateway_files");
         assert_eq!(config.shared.batches.table, "batch_gateway_batches");
@@ -678,14 +698,41 @@ store:
             validated.shared.limits.upload_body_limit,
             200 * 1024 * 1024 + 64 * 1024
         );
-        assert_eq!(validated.shared.tenancy.header(), "x-tenant-id");
+        let tenancy = validated.tenancy.as_ref().unwrap();
+        assert_eq!(tenancy.header(), "x-maas-username");
+        assert_eq!(tenancy.proxy_token_header(), Some("x-gateway-token"));
         assert!(
-            validated
-                .shared
-                .services
-                .api
-                .default_file_expiration
-                .is_none()
+            tenancy
+                .resolve(&[
+                    ("x-maas-username", b"acme".as_slice()),
+                    ("x-gateway-token", b"proxy-token".as_slice()),
+                ])
+                .is_ok()
+        );
+        let anonymous = Config::parse(MINIMAL, |_name| None).unwrap();
+        assert!(matches!(
+            anonymous.validate(),
+            Err(ConfigError::Shared(SharedConfigError::Tenancy(
+                TenancyError::ProxyTokenRequired
+            )))
+        ));
+        let background = Config::parse(
+            &format!(
+                "{}{WORKER}",
+                MINIMAL.replace("roles: [api]", "roles: [worker, gc]")
+            ),
+            |_name| None,
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert!(
+            background.tenancy.is_none(),
+            "roles without the api need no proxy token"
+        );
+        assert_eq!(
+            validated.shared.services.api.default_file_expiration,
+            Some(Duration::from_secs(90 * 86_400))
         );
     }
 
@@ -707,7 +754,7 @@ store:
             format!("{MINIMAL}tracing:\n  sampler: {{kind: always_on, ratio: 1}}\n"),
         ] {
             assert!(
-                matches!(Config::parse(&text, no_env), Err(ConfigError::Parse(_))),
+                matches!(Config::parse(&text, token_env), Err(ConfigError::Parse(_))),
                 "{text}"
             );
         }
@@ -737,7 +784,7 @@ store:
                 "line 9",
             ),
         ] {
-            let Err(ConfigError::Parse(error)) = Config::parse(&text, no_env) else {
+            let Err(ConfigError::Parse(error)) = Config::parse(&text, token_env) else {
                 panic!("{text}");
             };
             let message = error.to_string();
@@ -835,11 +882,13 @@ store:
                 },
             ),
             (
-                format!("{MINIMAL}files:\n  default_expires_after: 60\n"),
+                format!(
+                    "{MINIMAL}tenancy:\n  proxy_token_header: X-Proxy-Auth\nbatches:\n  pass_through_headers: [x-proxy-auth]\n"
+                ),
                 |e| {
                     matches!(
                         e,
-                        ConfigError::Shared(SharedConfigError::DefaultExpiration(_))
+                        ConfigError::Shared(SharedConfigError::ProxyTokenPassThrough)
                     )
                 },
             ),
@@ -914,7 +963,7 @@ store:
             ),
         ];
         for (text, expected) in cases {
-            let error = Config::parse(&text, no_env)
+            let error = Config::parse(&text, token_env)
                 .unwrap()
                 .validate()
                 .unwrap_err();
@@ -933,7 +982,7 @@ store:
             .map(|line| format!("{}\n", line.replacen("  # ", "  ", 1)))
             .collect();
         assert!(tls.contains("client_ca_file"), "{tls}");
-        let config = Config::parse(&format!("{MINIMAL}api:\n{tls}"), no_env).unwrap();
+        let config = Config::parse(&format!("{MINIMAL}api:\n{tls}"), token_env).unwrap();
         config.validate().unwrap();
         let tls = config.api.tls.unwrap();
         assert_eq!(tls.min_version, crate::config::TlsVersion::Tls12);
@@ -943,7 +992,7 @@ store:
 
     #[test]
     fn the_example_file_is_valid() {
-        let config = Config::parse(include_str!("../config.example.yaml"), no_env).unwrap();
+        let config = Config::parse(include_str!("../config.example.yaml"), token_env).unwrap();
         let validated = config.validate().unwrap();
         assert_eq!(config.roles.len(), 3);
         assert_eq!(config.api, crate::config::ApiConfig::default());
@@ -951,7 +1000,13 @@ store:
             config.observability,
             crate::config::ObservabilityConfig::default()
         );
-        assert_eq!(config.shared.tenancy, TenancyConfig::default());
+        assert_eq!(
+            config.shared.tenancy,
+            TenancyConfig {
+                proxy_token: config.shared.tenancy.proxy_token.clone(),
+                ..TenancyConfig::default()
+            }
+        );
         assert_eq!(config.shared.files, FilesConfig::default());
         assert_eq!(config.shared.batches, BatchesConfig::default());
         assert_eq!(config.gc, crate::config::GcConfig::default());
@@ -1190,7 +1245,7 @@ tracing:
   service_name: gw
   sampler: {kind: parent_based_ratio, ratio: 0.25}
 ";
-        let config = Config::parse(text, no_env).unwrap();
+        let config = Config::parse(text, token_env).unwrap();
         let validated = config.validate().unwrap();
         assert_eq!(config.roles.len(), 3);
         assert!(config.api.shutdown_delay.is_zero());
@@ -1203,13 +1258,8 @@ tracing:
         assert!(matches!(config.shared.store, StoreConfig::S3(_)));
         assert_eq!(validated.shared.limits.upload_body_limit, 1_048_576 + 1_024);
         assert_eq!(
-            validated
-                .shared
-                .services
-                .api
-                .default_file_expiration
-                .map(u32::from),
-            Some(86_400)
+            validated.shared.services.api.default_file_expiration,
+            Some(Duration::from_secs(86_400))
         );
         assert_eq!(
             validated.shared.services.api.pass_through_headers,
@@ -1328,7 +1378,10 @@ tracing:
             .unwrap()),
             ("sql", "postgres://secret@p/a".to_owned())
         );
-        assert_eq!(url(Config::parse(&redis, no_env).unwrap()).1, "redis://r/0");
+        assert_eq!(
+            url(Config::parse(&redis, token_env).unwrap()).1,
+            "redis://r/0"
+        );
 
         for (text, variable, kind) in [
             (&redis, "BATCH_GATEWAY_WORKER_SQL_URL", "sql"),
@@ -1369,21 +1422,24 @@ tracing:
     #[test]
     fn worker_sweeps_run_only_in_the_gc_role() {
         let only_worker = format!("{}{WORKER}", MINIMAL.replace("[api]", "[worker]"));
-        let validated = Config::parse(&only_worker, no_env)
+        let validated = Config::parse(&only_worker, token_env)
             .unwrap()
             .validate()
             .unwrap();
         assert!(validated.worker.is_some());
         assert!(validated.worker_gc.is_none());
         let gc_only = format!("{}{WORKER}", MINIMAL.replace("[api]", "[gc]"));
-        let validated = Config::parse(&gc_only, no_env).unwrap().validate().unwrap();
+        let validated = Config::parse(&gc_only, token_env)
+            .unwrap()
+            .validate()
+            .unwrap();
         assert!(validated.worker.is_none());
         assert_eq!(
             validated.worker_gc.map(|gc| gc.spill_prefix),
             Some("batch-results".to_owned())
         );
         let gc_without_worker = MINIMAL.replace("[api]", "[gc]");
-        let validated = Config::parse(&gc_without_worker, no_env)
+        let validated = Config::parse(&gc_without_worker, token_env)
             .unwrap()
             .validate()
             .unwrap();

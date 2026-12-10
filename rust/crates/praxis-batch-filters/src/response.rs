@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use batch_gateway_core::{
-    api::response::{ApiBody, ApiResponse, ResponseHeader},
+    api::response::{ApiBody, ApiResponse, ResponseHeader, SECURITY_HEADERS},
     files::{model::FileStream, service::FileServiceError},
 };
 use bytes::Bytes;
@@ -39,6 +39,12 @@ pub(crate) fn terminal(
     };
     request.respond(status);
     let mut headers = header_map(response.headers);
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
     if let Some(id) = request_id.and_then(|id| HeaderValue::from_str(id).ok()) {
         headers.insert(REQUEST_ID_HEADER, id);
     }
@@ -168,6 +174,9 @@ mod tests {
         assert_eq!(terminal.headers["allow"], "GET, POST");
         assert_eq!(terminal.headers["x-request-id"], "req-1");
         assert_eq!(terminal.headers["content-type"], "application/json");
+        assert_eq!(terminal.headers["x-content-type-options"], "nosniff");
+        assert_eq!(terminal.headers["x-frame-options"], "DENY");
+        assert_eq!(terminal.headers["x-xss-protection"], "1; mode=block");
         let body: serde_json::Value =
             serde_json::from_slice(terminal.body.as_ref().unwrap()).unwrap();
         assert_eq!(body["error"]["type"], "invalid_request_error");
@@ -193,7 +202,8 @@ mod tests {
             panic!("expected a terminal response");
         };
         assert_eq!(terminal.status, 500);
-        assert_eq!(terminal.headers.len(), 1);
+        assert_eq!(terminal.headers.len(), 4);
+        assert_eq!(terminal.headers["content-type"], "text/plain");
         assert!(terminal.headers.get("x-request-id").is_none());
         assert!(terminal.headers.get("content-disposition").is_none());
     }
@@ -217,6 +227,7 @@ mod tests {
         };
         assert_eq!(streaming.status, 200);
         assert_eq!(streaming.headers["content-length"], "3");
+        assert_eq!(streaming.headers["x-content-type-options"], "nosniff");
         let mut body = Vec::new();
         while let Some(chunk) = streaming.body.next_chunk().await.unwrap() {
             assert!(!chunk.is_empty());

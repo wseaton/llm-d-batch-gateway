@@ -103,6 +103,19 @@ devSecrets: {}
 
 secretMountPath: /etc/batch-gateway/secrets
 
+# The shared token the authenticating proxy sends in
+# config.tenancy.proxy_token_header (default X-Gateway-Token). Deployments
+# running the api role refuse to start without it unless
+# config.tenancy.default_tenant is set. The key of the named Secret is
+# mounted into those Deployments only, and BATCH_GATEWAY_PROXY_TOKEN_FILE
+# points to it. For development, put BATCH_GATEWAY_PROXY_TOKEN in devSecrets
+# instead.
+proxyToken:
+  # Existing Secret holding the token.
+  secretName: ""
+  key: token
+  mountPath: /etc/batch-gateway/proxy-token
+
 sealing:
   # Existing Secret whose keys are the key files named in config.sealing.
   secretName: ""

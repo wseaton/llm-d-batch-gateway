@@ -10,14 +10,17 @@
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use batch_gateway_config::{
-    secrets::{self, SHARED_SECRET_OVERRIDES},
+    secrets::{self, PROXY_TOKEN_VARIABLE, SHARED_SECRET_OVERRIDES},
     sections::{ApiLimits, SharedConfig, SharedSettings},
     services::{ServiceSet, ServiceSetError},
 };
-use batch_gateway_core::files::{
-    contracts::{FilePurpose, UploadPurpose},
-    model::FileUploadMetadata,
-    service::FileService as _,
+use batch_gateway_core::{
+    api::owner::Tenancy,
+    files::{
+        contracts::{FilePurpose, UploadPurpose},
+        model::FileUploadMetadata,
+        service::FileService as _,
+    },
 };
 use bytes::Bytes;
 use futures::TryStreamExt as _;
@@ -81,19 +84,25 @@ async fn postgres() -> (ContainerAsync<GenericImage>, String) {
     )
 }
 
-/// Parse `yaml` with the environment `env` and validate it.
-fn settings(yaml: &str, env: &[(&str, &str)]) -> SharedSettings {
+/// Parse `yaml` with the environment `env` and validate it and the tenancy
+/// of an API process.
+fn settings(yaml: &str, env: &[(&str, &str)]) -> (SharedSettings, Tenancy) {
     let env: BTreeMap<String, String> = env
         .iter()
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
         .collect();
+    let lookup = |name: &str| env.get(name).cloned();
     let mut document: Value = serde_yaml::from_str(yaml).unwrap();
-    secrets::apply(&mut document, &SHARED_SECRET_OVERRIDES, |name| {
-        env.get(name).cloned()
-    })
-    .unwrap();
-    let document: Document = serde_yaml::from_value(document).unwrap();
-    document.shared.validate(&document.api).unwrap()
+    secrets::apply(&mut document, &SHARED_SECRET_OVERRIDES, lookup).unwrap();
+    let mut document: Document = serde_yaml::from_value(document).unwrap();
+    document.shared.tenancy.proxy_token = secrets::read(PROXY_TOKEN_VARIABLE, lookup).unwrap();
+    let settings = document.shared.validate(&document.api).unwrap();
+    let tenancy = document
+        .shared
+        .tenancy
+        .validate(&settings.pass_through_headers)
+        .unwrap();
+    (settings, tenancy)
 }
 
 /// Start the services, retrying while the fresh container still refuses
@@ -125,13 +134,21 @@ sealing: {{enabled: false}}
 ",
         root.0.display()
     );
-    let settings = settings(&yaml, &[("BATCH_GATEWAY_POSTGRES_URL", &url)]);
+    let (settings, tenancy) = settings(
+        &yaml,
+        &[
+            ("BATCH_GATEWAY_POSTGRES_URL", &url),
+            ("BATCH_GATEWAY_PROXY_TOKEN", "proxy-token"),
+        ],
+    );
     let services = start(&settings).await;
     assert!(root.0.is_dir(), "the filesystem store creates its root");
 
-    let owner = settings
-        .tenancy
-        .resolve(&[("x-maas-username", b"acme".as_slice())])
+    let owner = tenancy
+        .resolve(&[
+            ("x-maas-username", b"acme".as_slice()),
+            ("x-gateway-token", b"proxy-token".as_slice()),
+        ])
         .unwrap();
     let content = b"{\"custom_id\":\"1\"}\n";
     let mut session = services
@@ -167,9 +184,11 @@ sealing: {{enabled: false}}
     let api = services.api(sealer).unwrap();
     let retrieved = api.retrieve_file(&owner, info.id.as_str()).await;
     assert_eq!(retrieved.status, 200);
-    let other = settings
-        .tenancy
-        .resolve(&[("x-maas-username", b"other".as_slice())])
+    let other = tenancy
+        .resolve(&[
+            ("x-maas-username", b"other".as_slice()),
+            ("x-gateway-token", b"proxy-token".as_slice()),
+        ])
         .unwrap();
     assert_eq!(
         api.retrieve_file(&other, info.id.as_str()).await.status,
@@ -177,23 +196,36 @@ sealing: {{enabled: false}}
     );
     assert_eq!(api.list_batches(&owner, None).await.status, 200);
 
-    let stored: Vec<_> = std::fs::read_dir(root.0.join("files"))
+    let folder = root
+        .0
+        .join("t-822b33ad87c148a0a20a5ba7cd5ebcaa68d36a18e7aad165554903f52ca82");
+    let stored: Vec<_> = std::fs::read_dir(folder)
         .unwrap()
-        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().into_string().unwrap(),
+                entry.metadata().unwrap().len(),
+            )
+        })
         .collect();
-    assert_eq!(stored, [18], "one object holds the upload");
+    assert_eq!(
+        stored,
+        [(format!("{}.jsonl", info.id), 18)],
+        "one object in the tenant's folder holds the upload"
+    );
     services.db.close().await;
 }
 
 #[tokio::test]
 async fn an_unreachable_database_fails_the_start() {
     let root = TempDir::new("unreachable");
-    let settings = settings(
+    let (settings, _tenancy) = settings(
         &format!(
             "postgres: {{url: 'postgres://u:secret@127.0.0.1:1/db', ssl_mode: disable, acquire_timeout: 1}}\nstore: {{filesystem: {{root: '{}'}}}}\n",
             root.0.display()
         ),
-        &[],
+        &[("BATCH_GATEWAY_PROXY_TOKEN", "proxy-token")],
     );
     let Err(error) = ServiceSet::start(&settings.services).await else {
         panic!("the start must fail");

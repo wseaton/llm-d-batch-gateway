@@ -197,16 +197,42 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].startupProbe.httpGet
-          value: {path: /health, port: observability}
+          value: {path: /health, port: observability, scheme: HTTP}
       - equal:
           path: spec.template.spec.containers[0].livenessProbe.httpGet
-          value: {path: /health, port: observability}
+          value: {path: /health, port: observability, scheme: HTTP}
       - equal:
           path: spec.template.spec.containers[0].readinessProbe.httpGet
-          value: {path: /ready, port: observability}
+          value: {path: /ready, port: observability, scheme: HTTP}
       - equal:
           path: spec.template.spec.containers[0].readinessProbe.periodSeconds
           value: 5
+
+  - it: probes over HTTPS when the observability listener serves TLS
+    set:
+      config.observability.tls:
+        cert_file: /tls/tls.crt
+        key_file: /tls/tls.key
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet.scheme
+          value: HTTPS
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.scheme
+          value: HTTPS
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.scheme
+          value: HTTPS
+
+  - it: keeps HTTP probes when only the api listener serves TLS
+    set:
+      config.api.tls:
+        cert_file: /tls/tls.crt
+        key_file: /tls/tls.key
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.scheme
+          value: HTTP
 
   - it: applies probe timing from values
     set:
@@ -563,6 +589,79 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "set one of sealing.secretName and sealing.devKeys"
+
+  - it: mounts the proxy token only into Deployments running the api role
+    set:
+      proxyToken.secretName: gateway-token
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BATCH_GATEWAY_PROXY_TOKEN_FILE
+            value: /etc/batch-gateway/proxy-token/token
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: proxy-token
+            secret:
+              secretName: gateway-token
+              defaultMode: 0440
+              items:
+                - {key: token, path: token}
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: proxy-token
+            mountPath: /etc/batch-gateway/proxy-token
+            readOnly: true
+        documentIndex: 0
+      - notExists:
+          path: spec.template.spec.containers[0].env
+        documentIndex: 1
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: proxy-token
+          any: true
+        documentIndex: 2
+
+  - it: takes the proxy token key and mount path from values
+    set:
+      proxyToken.secretName: gateway-token
+      proxyToken.key: shared
+      proxyToken.mountPath: /run/token
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BATCH_GATEWAY_PROXY_TOKEN_FILE
+            value: /run/token/shared
+        documentIndex: 0
+
+  - it: mounts the proxy token into a combined Deployment
+    set:
+      proxyToken.secretName: gateway-token
+      deployments.api.enabled: false
+      deployments.worker.enabled: false
+      deployments.gc.enabled: false
+      deployments.combined.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BATCH_GATEWAY_PROXY_TOKEN_FILE
+            value: /etc/batch-gateway/proxy-token/token
+
+  - it: rejects the proxy token from two sources
+    set:
+      proxyToken.secretName: gateway-token
+      devSecrets:
+        BATCH_GATEWAY_PROXY_TOKEN: dev
+    asserts:
+      - failedTemplate:
+          errorPattern: "set one of proxyToken.secretName and BATCH_GATEWAY_PROXY_TOKEN"
 
   - it: has no sealing volume without a sealing source
     asserts:

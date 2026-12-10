@@ -91,6 +91,11 @@ mkdir "$sealing"
 random_hex "$sealing/k1.key" 32
 create e2e-sealing "$sealing"
 
+proxy_token="$workdir/e2e-proxy-token"
+mkdir "$proxy_token"
+random_hex "$proxy_token/token" 32
+create e2e-proxy-token "$proxy_token"
+
 if [[ -n "$pull_secret_from" ]]; then
     source_namespace="${pull_secret_from%%/*}"
     source_name="${pull_secret_from#*/}"

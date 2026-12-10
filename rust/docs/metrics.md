@@ -123,6 +123,7 @@ buckets and the moment it moves are the same; deviations in what can happen are 
 | `batch_gateway_worker_bodies_spilled_total` | counter | | a response body is spilled to the object store |
 | `batch_gateway_worker_output_files_created_total` | counter | | an output or error file is created |
 | `batch_gateway_worker_pass_through_headers_dropped_total` | counter | | an opened pass-through header is not on the allowlist |
+| `batch_gateway_worker_listener_connected` | gauge | `listener` (`batches`, `results`) | a Postgres `LISTEN` session of the worker connects (1) or drops (0); absent when the listener is off (`worker.batch_notifications`, `worker.transport.result_notifications`). At 0 the worker still polls; claims and cancellations wait for their poll intervals |
 
 ## Semantics
 

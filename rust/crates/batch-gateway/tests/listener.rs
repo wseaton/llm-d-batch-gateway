@@ -388,6 +388,7 @@ async fn tls_serves_http1_and_http2_and_drains_on_shutdown() {
         let response = client
             .get(format!("{api}/v1/files"))
             .header(TENANT_HEADER, "t1")
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .send()
             .await
             .unwrap();
@@ -443,6 +444,7 @@ async fn tls_serves_http1_and_http2_and_drains_on_shutdown() {
         http2
             .post(format!("{api}/v1/files"))
             .header(TENANT_HEADER, "t1")
+            .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
             .multipart(form)
             .send()
             .await
@@ -454,6 +456,7 @@ async fn tls_serves_http1_and_http2_and_drains_on_shutdown() {
     let response = http2
         .get(format!("{api}/v1/files/{id}/content"))
         .header(TENANT_HEADER, "t1")
+        .header(common::PROXY_TOKEN_HEADER, common::PROXY_TOKEN)
         .send()
         .await
         .unwrap();
@@ -530,6 +533,8 @@ fn check(text: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_batch-gateway"))
         .args(["--check"])
         .env("BATCH_GATEWAY_CONFIG", &path)
+        .env("BATCH_GATEWAY_PROXY_TOKEN", common::PROXY_TOKEN)
+        .env_remove("BATCH_GATEWAY_PROXY_TOKEN_FILE")
         .env_remove("BATCH_GATEWAY_POSTGRES_URL")
         .env_remove("BATCH_GATEWAY_POSTGRES_URL_FILE")
         .output()
