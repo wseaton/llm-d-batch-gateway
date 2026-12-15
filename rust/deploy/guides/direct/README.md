@@ -30,7 +30,7 @@ Use the image, database, storage, credentials and namespace setup in the
 [standalone guide](../batch-serving/README.md). Skip its Redis Secret and
 llm-d-async deployment. The inference endpoint must accept the batch's model name
 and endpoint path. This path is tested locally with real PostgreSQL and HTTP
-servers; direct mode has not yet been qualified on Waldorf.
+servers; direct mode has not yet been qualified on the qualification cluster.
 
 ## Deploy
 

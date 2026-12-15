@@ -118,6 +118,6 @@ those precise in-process crash tests.
 
 This is local protocol and state-machine coverage. It does not qualify Kubernetes
 network policies, cloud object stores, real model performance, partitions or node
-loss. Keep the Waldorf qualification suite for those deployment properties. Mixed
+loss. Keep the cluster qualification suite for those deployment properties. Mixed
 Go/Rust active ownership and live queued/direct mode switching remain unsupported;
 use the documented drained migration/cutover procedures.
